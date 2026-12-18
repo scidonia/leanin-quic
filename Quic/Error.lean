@@ -3,7 +3,8 @@
 
 `Bytes` is the pure byte-list representation used by every codec in this milestone. `CodecError`
 classifies wire-level refusals, `StreamError` classifies stream and flow-control refusals,
-`ConnectionIdError` classifies connection-ID issue, retirement and routing refusals, and
+`ConnectionIdError` classifies connection-ID issue and retirement transitions; routing and
+stateless-reset token lookup return `Option` rather than `ConnectionIdError`, and
 `TransportParameterError` classifies transport-parameter validation refusals. They are plain
 inductive types with decidable equality and `Repr` instances so check executables can compare and
 print them. Error constructors name refusal classes and never carry connection-ID or
@@ -46,11 +47,13 @@ inductive StreamError where
   | streamIdBoundExceeded
   deriving Repr, DecidableEq, BEq
 
-/-- Refusals produced by connection-ID issue, retirement and routing transitions. -/
+/-- Refusals produced by connection-ID issue and retirement transitions. Routing and
+stateless-reset token lookup return `Option`, not this type. -/
 inductive ConnectionIdError where
   | invalidCidLength
   | invalidTokenLength
   | duplicateConnectionId
+  | duplicateStatelessResetToken
   | unknownSequence
   | alreadyRetired
   | sequenceExhausted

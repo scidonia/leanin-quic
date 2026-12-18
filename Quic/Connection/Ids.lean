@@ -10,16 +10,19 @@ stateless-reset token explicitly; the core stores, validates and compares them a
 
 Issuing a connection ID (`ConnectionIds.issue`) requires a connection ID of 1 to 20 bytes
 (RFC 9000 §19.15 `NEW_CONNECTION_ID`), an absent token or a token of exactly 16 bytes
-(RFC 9000 §10.3), a connection ID not previously issued under any other sequence number, an
-active-entry count below the manager's `activeLimit`, and a sequence number below `2^62`. A
-refusal returns a typed `ConnectionIdError` and leaves the manager unchanged, so a refused issue
-does not consume a sequence number or an active-entry slot.
+(RFC 9000 §10.3), a connection ID not previously issued under any other sequence number, a
+stateless-reset token not previously issued to any active or retired entry (RFC 9000 §10.3
+forbids reusing a stateless-reset token for multiple connection IDs), an active-entry count
+below the manager's `activeLimit`, and a sequence number below `2^62`. A refusal returns a
+typed `ConnectionIdError` and leaves the manager unchanged, so a refused issue does not consume
+a sequence number or an active-entry slot.
 
 Retiring a sequence number (`ConnectionIds.retire`) is terminal: the entry keeps its sequence
-number and connection-ID bytes but moves to `.retired` and drops its stateless-reset token.
-Retired entries remain recorded so their sequence numbers and connection-ID bytes are never
-reissued. Unknown sequences are refused with `.unknownSequence`; already-retired sequences are
-refused with `.alreadyRetired`.
+number, connection-ID bytes and issued stateless-reset token value while moving to `.retired`.
+Retired entries remain recorded so their sequence numbers, connection-ID bytes and issued token
+values are never reused. The retained token is history for non-reuse detection only: it is not
+lookup-valid after retirement. Unknown sequences are refused with `.unknownSequence`;
+already-retired sequences are refused with `.alreadyRetired`.
 
 Active routing (`ConnectionIds.route`) and stateless-reset token lookup
 (`ConnectionIds.lookupResetToken`, `ConnectionIds.resetTokenOf`) resolve only `.active` entries.
@@ -36,7 +39,8 @@ inductive ConnectionIdStatus where
   deriving Repr, DecidableEq, BEq
 
 /-- One issued connection ID: its sequence number, bytes, optional stateless-reset token and
-status. A retired entry has `status = .retired` and carries no token. -/
+status. A retired entry has `status = .retired` and retains its issued stateless-reset token
+value as history for non-reuse detection; reset-token observation and lookup remain active-only. -/
 structure ConnectionIdEntry where
   sequence : Nat
   connectionId : Bytes
@@ -72,6 +76,14 @@ def hasConnectionId : List ConnectionIdEntry → Bytes → Bool
   | e :: rest, cid =>
       if e.connectionId = cid then true else hasConnectionId rest cid
 
+/-- Whether any entry, active or retired, was issued the supplied stateless-reset token value. -/
+def hasResetToken : List ConnectionIdEntry → Bytes → Bool
+  | [], _ => false
+  | e :: rest, token =>
+      match e.statelessResetToken with
+      | some bound => if bound = token then true else hasResetToken rest token
+      | none => hasResetToken rest token
+
 def tokenShapeValid : Option Bytes → Bool
   | none => true
   | some token => decide (token.length = 16)
@@ -87,7 +99,7 @@ def retireEntry : List ConnectionIdEntry → Nat → List ConnectionIdEntry
   | [], _ => []
   | e :: rest, sequence =>
       if e.sequence = sequence then
-        { e with status := .retired, statelessResetToken := none } :: rest
+        { e with status := .retired } :: rest
       else
         e :: retireEntry rest sequence
 
@@ -136,8 +148,10 @@ Refusals, checked in this order, leave `m` unchanged:
 2. `.invalidTokenLength` when a token is supplied whose length is not 16 bytes
    (RFC 9000 §10.3);
 3. `.duplicateConnectionId` when `cid` matches any previously issued entry, active or retired;
-4. `.activeLimitExceeded` when the active-entry count has reached `m.activeLimit`;
-5. `.sequenceExhausted` when `m.nextSeq` has reached `sequenceLimit` (`2^62`).
+4. `.duplicateStatelessResetToken` when a supplied token value was already issued to any
+   active or retired entry (RFC 9000 §10.3);
+5. `.activeLimitExceeded` when the active-entry count has reached `m.activeLimit`;
+6. `.sequenceExhausted` when `m.nextSeq` has reached `sequenceLimit` (`2^62`).
 
 A successful issue returns the new sequence number and appends an `.active` entry, advancing
 `nextSeq` by one. -/
@@ -149,6 +163,8 @@ def issue (m : ConnectionIds) (cid : Bytes) (token : Option Bytes := none) :
     .error .invalidTokenLength
   else if hasConnectionId m.entries cid then
     .error .duplicateConnectionId
+  else if token.elim false (hasResetToken m.entries) then
+    .error .duplicateStatelessResetToken
   else if m.activeLimit ≤ activeCount m then
     .error .activeLimitExceeded
   else if sequenceLimit ≤ m.nextSeq then
@@ -168,7 +184,8 @@ def issue (m : ConnectionIds) (cid : Bytes) (token : Option Bytes := none) :
 
 An unknown sequence is refused with `.unknownSequence` and an already-retired sequence with
 `.alreadyRetired`. A successful retirement is terminal: the entry stays in place with status
-`.retired` and no stateless-reset token, while `nextSeq` and every other entry are preserved. -/
+`.retired` and retains its issued stateless-reset token value as history, while `nextSeq` and
+every other entry are preserved. -/
 def retire (m : ConnectionIds) (sequence : Nat) : Except ConnectionIdError ConnectionIds :=
   match findEntry m.entries sequence with
   | none => .error .unknownSequence
@@ -192,9 +209,10 @@ def resetTokenOf (m : ConnectionIds) (sequence : Nat) : Option Bytes :=
       | .active, some token => some token
       | _, _ => none
 
-/-- Look up the active entry bound to a stateless-reset token. Retired entries and tokens not
-bound to any active entry resolve to `none`. If several active entries carry the same token, the
-earliest issued match is returned. -/
+/-- Look up the active entry bound to a stateless-reset token. Retired entries (even though
+they retain their issued token value as history) and tokens not bound to any active entry
+resolve to `none`. If several active entries carry the same token, the earliest issued match is
+returned. -/
 def lookupResetToken (m : ConnectionIds) (token : Bytes) : Option ConnectionIdEntry :=
   lookupResetTokenList m.entries token
 

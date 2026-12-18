@@ -19,9 +19,16 @@ def TokenShapeOk (token : Option Bytes) : Prop :=
 def HasConnectionId (m : ConnectionIds) (cid : Bytes) : Prop :=
   ∃ e ∈ m.entries, e.connectionId = cid
 
+def HasResetToken (m : ConnectionIds) (token : Bytes) : Prop :=
+  ∃ e ∈ m.entries, e.statelessResetToken = some token
+
+def TokenPreviouslyIssued (m : ConnectionIds) (token : Option Bytes) : Prop :=
+  ∃ t, token = some t ∧ HasResetToken m t
+
 /-- Structural invariant of a connection-ID manager: unique sequence numbers below
-`nextSeq`, unique 1-20 byte connection IDs, shaped tokens absent on retired entries, an
-active-entry count within the limit, and `nextSeq` within the 62-bit sequence space. -/
+`nextSeq`, unique 1-20 byte connection IDs, shaped tokens on every entry, distinct issued
+token values across active and retired entries, an active-entry count within the limit, and
+`nextSeq` within the 62-bit sequence space. -/
 def WellFormed (m : ConnectionIds) : Prop :=
   (m.entries.map (fun e => e.sequence)).Nodup
     ∧ (∀ e ∈ m.entries, e.sequence < m.nextSeq)
@@ -29,9 +36,8 @@ def WellFormed (m : ConnectionIds) : Prop :=
     ∧ (∀ e ∈ m.entries,
         1 ≤ e.connectionId.length
           ∧ e.connectionId.length ≤ 20
-          ∧ TokenShapeOk e.statelessResetToken
-          ∧ (e.status = ConnectionIdStatus.retired →
-              e.statelessResetToken = none))
+          ∧ TokenShapeOk e.statelessResetToken)
+    ∧ (m.entries.filterMap (fun e => e.statelessResetToken)).Nodup
     ∧ activeCount m ≤ m.activeLimit
     ∧ m.nextSeq ≤ sequenceLimit
 
@@ -75,6 +81,135 @@ private theorem hasConnectionId_eq_false_iff (l : List ConnectionIdEntry) (cid :
     cases hb : hasConnectionId l cid with
     | false => rfl
     | true => exact absurd ((hasConnectionId_eq_true_iff l cid).1 hb) hneg
+
+private theorem hasResetToken_eq_true_iff (l : List ConnectionIdEntry) (token : Bytes) :
+    hasResetToken l token = true ↔ ∃ e ∈ l, e.statelessResetToken = some token := by
+  induction l with
+  | nil => simp [hasResetToken]
+  | cons a rest ih =>
+      cases ht : a.statelessResetToken with
+      | none =>
+          simp [hasResetToken, ht, ih]
+      | some bound =>
+          by_cases hb : bound = token
+          · simp [hasResetToken, ht, hb]
+          · simp [hasResetToken, ht, hb, ih]
+
+private theorem hasResetToken_eq_false_iff (l : List ConnectionIdEntry) (token : Bytes) :
+    hasResetToken l token = false ↔ ¬ ∃ e ∈ l, e.statelessResetToken = some token := by
+  constructor
+  · intro hf hExists
+    have ht := (hasResetToken_eq_true_iff l token).2 hExists
+    rw [hf] at ht
+    cases ht
+  · intro hneg
+    cases hb : hasResetToken l token with
+    | false => rfl
+    | true => exact absurd ((hasResetToken_eq_true_iff l token).1 hb) hneg
+
+private theorem tokenPreviouslyIssued_iff (m : ConnectionIds) (token : Option Bytes) :
+    token.elim false (hasResetToken m.entries) = true ↔
+      TokenPreviouslyIssued m token := by
+  cases token with
+  | none =>
+      constructor
+      · intro h
+        cases h
+      · intro h
+        rcases h with ⟨t, ht, _⟩
+        cases ht
+  | some t =>
+      constructor
+      · intro h
+        exact ⟨t, rfl, (hasResetToken_eq_true_iff m.entries t).1 h⟩
+      · intro h
+        rcases h with ⟨t', ht', hHas⟩
+        injection ht' with hEq
+        subst hEq
+        exact (hasResetToken_eq_true_iff m.entries t).2 hHas
+
+private theorem tokenPreviouslyIssued_false_iff (m : ConnectionIds) (token : Option Bytes) :
+    token.elim false (hasResetToken m.entries) = false ↔
+      ¬ TokenPreviouslyIssued m token := by
+  constructor
+  · intro hfalse hprev
+    exact (Bool.eq_false_iff.mp hfalse) ((tokenPreviouslyIssued_iff m token).2 hprev)
+  · intro hnot
+    rw [Bool.eq_false_iff]
+    intro hgt
+    exact hnot ((tokenPreviouslyIssued_iff m token).1 hgt)
+
+private theorem mem_filterMap_token_iff {l : List ConnectionIdEntry} {token : Bytes} :
+    token ∈ l.filterMap (fun e => e.statelessResetToken) ↔
+      ∃ e ∈ l, e.statelessResetToken = some token := by
+  simp [List.mem_filterMap]
+
+private theorem filterMap_append_token (l₁ l₂ : List ConnectionIdEntry) :
+    (l₁ ++ l₂).filterMap (fun e => e.statelessResetToken) =
+      l₁.filterMap (fun e => e.statelessResetToken) ++
+        l₂.filterMap (fun e => e.statelessResetToken) := by
+  induction l₁ with
+  | nil => simp
+  | cons a rest ih =>
+      cases ht : a.statelessResetToken <;>
+        simp [List.filterMap, ht, ih]
+
+private theorem filterMap_single_primary_entry (sequence : Nat) (cid : Bytes)
+    (token : Option Bytes) :
+    ([{ sequence := sequence, connectionId := cid,
+        statelessResetToken := token,
+        status := ConnectionIdStatus.active }] : List ConnectionIdEntry).filterMap
+        (fun e => e.statelessResetToken) =
+      token.elim [] (fun t => [t]) := by
+  cases token <;> simp [List.filterMap]
+
+private theorem token_unique_of_filterMap_nodup {l : List ConnectionIdEntry}
+    (hn : (l.filterMap (fun e => e.statelessResetToken)).Nodup)
+    {e1 e2 : ConnectionIdEntry} (h1 : e1 ∈ l) (h2 : e2 ∈ l)
+    {t : Bytes} (ht1 : e1.statelessResetToken = some t)
+    (ht2 : e2.statelessResetToken = some t) : e1 = e2 := by
+  induction l with
+  | nil => cases h1
+  | cons a rest ih =>
+      rcases List.mem_cons.mp h1 with h1a | h1'
+      · rcases List.mem_cons.mp h2 with h2a | h2'
+        · rw [h1a, h2a]
+        · rw [h1a] at ht1 ⊢
+          exfalso
+          have hmem : t ∈ rest.filterMap (fun e => e.statelessResetToken) := by
+            rw [List.mem_filterMap]
+            exact ⟨e2, h2', ht2⟩
+          have hmap : (a :: rest).filterMap (fun e => e.statelessResetToken) =
+              t :: rest.filterMap (fun e => e.statelessResetToken) := by
+            simp [List.filterMap, ht1]
+          rw [hmap, List.nodup_cons] at hn
+          exact hn.1 hmem
+      · rcases List.mem_cons.mp h2 with h2a | h2'
+        · rw [h2a] at ht2 ⊢
+          exfalso
+          have hmem : t ∈ rest.filterMap (fun e => e.statelessResetToken) := by
+            rw [List.mem_filterMap]
+            exact ⟨e1, h1', ht1⟩
+          have hmap : (a :: rest).filterMap (fun e => e.statelessResetToken) =
+              t :: rest.filterMap (fun e => e.statelessResetToken) := by
+            simp [List.filterMap, ht2]
+          rw [hmap, List.nodup_cons] at hn
+          exact hn.1 hmem
+        · have htail : (rest.filterMap (fun e => e.statelessResetToken)).Nodup := by
+            cases hta : a.statelessResetToken with
+            | none =>
+                have hmap : (a :: rest).filterMap (fun e => e.statelessResetToken) =
+                    rest.filterMap (fun e => e.statelessResetToken) := by
+                  simp [List.filterMap, hta]
+                rw [hmap] at hn
+                exact hn
+            | some b =>
+                have hmap : (a :: rest).filterMap (fun e => e.statelessResetToken) =
+                    b :: rest.filterMap (fun e => e.statelessResetToken) := by
+                  simp [List.filterMap, hta]
+                rw [hmap, List.nodup_cons] at hn
+                exact hn.2
+          exact ih htail h1' h2'
 
 private theorem findEntry_mem {l : List ConnectionIdEntry} {sequence : Nat}
     {e : ConnectionIdEntry} (h : findEntry l sequence = some e) :
@@ -224,7 +359,7 @@ private theorem nodup_map_activeList {l : List ConnectionIdEntry}
 private theorem activeList_map_retire (l : List ConnectionIdEntry) (sequence : Nat) :
     activeList (l.map (fun e =>
       (if e.sequence = sequence then
-        { e with status := ConnectionIdStatus.retired, statelessResetToken := none }
+        { e with status := ConnectionIdStatus.retired }
       else e))) = (activeList l).filter (fun e => e.sequence ≠ sequence) := by
   induction l with
   | nil => simp [activeList]
@@ -311,7 +446,7 @@ private theorem retireEntry_eq_map (l : List ConnectionIdEntry) (sequence : Nat)
     retireEntry l sequence =
       l.map (fun e =>
         if e.sequence = sequence then
-          { e with status := ConnectionIdStatus.retired, statelessResetToken := none }
+          { e with status := ConnectionIdStatus.retired }
         else e) := by
   induction l with
   | nil => simp [retireEntry]
@@ -325,7 +460,7 @@ private theorem retireEntry_eq_map (l : List ConnectionIdEntry) (sequence : Nat)
           exact List.mem_map.mpr ⟨e, he, heq.trans hseq.symm⟩
         have hmapRest : rest.map (fun e =>
             if e.sequence = sequence then
-              { e with status := ConnectionIdStatus.retired, statelessResetToken := none }
+              { e with status := ConnectionIdStatus.retired }
             else e) = rest := by
           clear htail ih hnot hseq
           induction rest with
@@ -453,7 +588,7 @@ private theorem lookupResetTokenList_none_iff {l : List ConnectionIdEntry} {toke
 private theorem map_retire_sequence (l : List ConnectionIdEntry) (sequence : Nat) :
     (l.map (fun e =>
       if e.sequence = sequence then
-        { e with status := ConnectionIdStatus.retired, statelessResetToken := none }
+        { e with status := ConnectionIdStatus.retired }
       else e)).map (fun e => e.sequence) = l.map (fun e => e.sequence) := by
   induction l with
   | nil => rfl
@@ -464,7 +599,7 @@ private theorem map_retire_sequence (l : List ConnectionIdEntry) (sequence : Nat
 private theorem map_retire_connectionId (l : List ConnectionIdEntry) (sequence : Nat) :
     (l.map (fun e =>
       if e.sequence = sequence then
-        { e with status := ConnectionIdStatus.retired, statelessResetToken := none }
+        { e with status := ConnectionIdStatus.retired }
       else e)).map (fun e => e.connectionId) = l.map (fun e => e.connectionId) := by
   induction l with
   | nil => rfl
@@ -472,17 +607,30 @@ private theorem map_retire_connectionId (l : List ConnectionIdEntry) (sequence :
       by_cases h : a.sequence = sequence <;>
         simp [List.map_cons, h, ih]
 
+private theorem filterMap_token_map_retire (l : List ConnectionIdEntry) (sequence : Nat) :
+    (l.map (fun e =>
+      if e.sequence = sequence then
+        { e with status := ConnectionIdStatus.retired }
+      else e)).filterMap (fun e => e.statelessResetToken) =
+    l.filterMap (fun e => e.statelessResetToken) := by
+  induction l with
+  | nil => rfl
+  | cons a rest ih =>
+      by_cases h : a.sequence = sequence <;>
+        cases ht : a.statelessResetToken <;>
+          simp [List.map_cons, List.filterMap, h, ht, ih]
+
 private theorem status_retired_of_mem_retireMap {l : List ConnectionIdEntry}
     {sequence : Nat} {x : ConnectionIdEntry}
     (hx : x ∈ l.map (fun e =>
       if e.sequence = sequence then
-        { e with status := ConnectionIdStatus.retired, statelessResetToken := none }
+        { e with status := ConnectionIdStatus.retired }
       else e))
     (hseq : x.sequence = sequence) :
     x.status = ConnectionIdStatus.retired := by
   rcases List.mem_map.mp hx with ⟨e, _, hfx⟩
   by_cases heq : e.sequence = sequence
-  · have hxval : x = { e with status := ConnectionIdStatus.retired, statelessResetToken := none } := by
+  · have hxval : x = { e with status := ConnectionIdStatus.retired } := by
       rw [← hfx]
       simp [heq]
     rw [hxval]
@@ -496,7 +644,7 @@ private theorem connectionId_of_mem_retireMap {l : List ConnectionIdEntry}
     {sequence : Nat} {x : ConnectionIdEntry}
     (hx : x ∈ l.map (fun e =>
       if e.sequence = sequence then
-        { e with status := ConnectionIdStatus.retired, statelessResetToken := none }
+        { e with status := ConnectionIdStatus.retired }
       else e)) :
     ∃ e ∈ l, e.connectionId = x.connectionId ∧ x.sequence = e.sequence ∧
       (x.status = e.status ∨ x.sequence = sequence) := by
@@ -543,6 +691,16 @@ private theorem nodup_append_single {α : Type} (l : List α) (x : α) :
         · rw [ih]
           exact ⟨hnodupRest, fun hxr => hxnot (List.mem_cons_of_mem a hxr)⟩
 
+private theorem nodup_append_option_token (l : List Bytes) (token : Option Bytes)
+    (hn : l.Nodup) (hnot : ∀ t, token = some t → t ∉ l) :
+    (l ++ token.elim [] (fun t => [t])).Nodup := by
+  cases token with
+  | none => simpa using hn
+  | some t =>
+      show (l ++ [t]).Nodup
+      rw [nodup_append_single]
+      exact ⟨hn, hnot t rfl⟩
+
 private theorem tokenShapeOk_none : TokenShapeOk none := by
   intro t ht
   cases ht
@@ -565,12 +723,14 @@ theorem issue_spec
           [{ sequence := m.nextSeq, connectionId := cid,
              statelessResetToken := token, status := ConnectionIdStatus.active }]
       ∧ ¬ HasConnectionId m cid
+      ∧ ¬ TokenPreviouslyIssued m token
       ∧ (∀ e ∈ m.entries, e.sequence < seq)
       ∧ TokenShapeOk token
       ∧ ConnectionIds.nextSequence m' = seq + 1
       ∧ ConnectionIds.activeCount m' = ConnectionIds.activeCount m + 1
       ∧ WellFormed m' := by
-  obtain ⟨hseqNodup, hseqLt, hcidNodup, hentryProps, hactiveLe, hnextLe⟩ := hwf
+  obtain ⟨hseqNodup, hseqLt, hcidNodup, hentryProps, htokenNodup,
+    hactiveLe, hnextLe⟩ := hwf
   unfold ConnectionIds.issue at h
   by_cases h0 : cid.length = 0
   · simp [h0] at h
@@ -595,85 +755,104 @@ theorem issue_spec
           | false =>
               rw [hcid] at h
               simp only [Bool.false_eq_true, if_false] at h
-              by_cases hlim : m.activeLimit ≤ ConnectionIds.activeCount m
-              · simp [hlim] at h
-              · rw [if_neg hlim] at h
-                by_cases hexh : ConnectionIds.sequenceLimit ≤ m.nextSeq
-                · simp [hexh] at h
-                · rw [if_neg hexh] at h
-                  injection h with hpair
-                  injection hpair with hseqEq hm'
-                  have hseq : seq = m.nextSeq := hseqEq.symm
-                  have hm'state : m' = { m with
-                      nextSeq := m.nextSeq + 1
-                      entries := m.entries ++
-                        [{ sequence := m.nextSeq, connectionId := cid,
-                           statelessResetToken := token,
-                           status := ConnectionIdStatus.active }] } := hm'.symm
-                  have hnoHas : ¬ HasConnectionId m cid :=
-                    (hasConnectionId_eq_false_iff m.entries cid).1 hcid
-                  have htok : TokenShapeOk token :=
-                    (tokenShapeValid_eq_true_iff token).1 ht
-                  have hle20 : cid.length ≤ 20 := Nat.le_of_not_gt h20
-                  have hge1 : 1 ≤ cid.length := by omega
-                  have hactiveNext : m.nextSeq + 1 ≤ ConnectionIds.sequenceLimit := by
-                    have : m.nextSeq < ConnectionIds.sequenceLimit := Nat.lt_of_not_ge hexh
-                    omega
-                  have hactiveLt : ConnectionIds.activeCount m < m.activeLimit :=
-                    Nat.lt_of_not_ge hlim
-                  have hactiveCountEq : ConnectionIds.activeCount m' =
-                      ConnectionIds.activeCount m + 1 := by
-                    rw [hm'state]
-                    simp [ConnectionIds.activeCount, activeList_append, activeList,
-                      ConnectionIdStatus.active]
-                  have hnotSeq : m.nextSeq ∉ m.entries.map (fun e => e.sequence) := by
-                    intro hmem
-                    rcases List.mem_map.mp hmem with ⟨e, he, hEq⟩
-                    have hlt := hseqLt e he
-                    omega
-                  have hnotCid : cid ∉ m.entries.map (fun e => e.connectionId) := by
-                    intro hmem
-                    rcases List.mem_map.mp hmem with ⟨e, he, hEq⟩
-                    exact hnoHas ⟨e, he, hEq⟩
-                  refine ⟨hseq, ?_, ?_, ?_, hnoHas, ?_, htok, ?_, hactiveCountEq, ?_⟩
-                  · rw [hm'state]
-                  · rw [hm'state]
-                  · rw [hm'state]
-                  · intro e he
-                    have hlt := hseqLt e he
-                    rw [hseq]
-                    exact hlt
-                  · rw [hm'state]
-                    simp [ConnectionIds.nextSequence, hseq]
-                  · rw [hm'state]
-                    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-                    · rw [List.map_append]
-                      simp only [List.map_cons, List.map_nil]
-                      rw [nodup_append_single]
-                      exact ⟨hseqNodup, hnotSeq⟩
-                    · intro e he
-                      simp only [List.mem_append, List.mem_singleton] at he
-                      rcases he with he | rfl
-                      · have hlt := hseqLt e he
-                        change e.sequence < m.nextSeq + 1
-                        omega
-                      · simp
-                    · rw [List.map_append]
-                      simp only [List.map_cons, List.map_nil]
-                      rw [nodup_append_single]
-                      exact ⟨hcidNodup, hnotCid⟩
-                    · intro e he
-                      simp only [List.mem_append, List.mem_singleton] at he
-                      rcases he with he | rfl
-                      · exact hentryProps e he
-                      · refine ⟨hge1, hle20, htok, ?_⟩
-                        intro hret
-                        cases hret
-                    · simp only [ConnectionIds.activeCount] at hactiveLt
+              by_cases hprev : TokenPreviouslyIssued m token
+              · have hguardTrue := (tokenPreviouslyIssued_iff m token).2 hprev
+                rw [if_pos hguardTrue] at h
+                simp at h
+              · have hguardFalse :=
+                  (tokenPreviouslyIssued_false_iff m token).2 hprev
+                rw [if_neg (Bool.eq_false_iff.mp hguardFalse)] at h
+                by_cases hlim : m.activeLimit ≤ ConnectionIds.activeCount m
+                · simp [hlim] at h
+                · rw [if_neg hlim] at h
+                  by_cases hexh : ConnectionIds.sequenceLimit ≤ m.nextSeq
+                  · simp [hexh] at h
+                  · rw [if_neg hexh] at h
+                    injection h with hpair
+                    injection hpair with hseqEq hm'
+                    have hseq : seq = m.nextSeq := hseqEq.symm
+                    have hm'state : m' = { m with
+                        nextSeq := m.nextSeq + 1
+                        entries := m.entries ++
+                          [{ sequence := m.nextSeq, connectionId := cid,
+                             statelessResetToken := token,
+                             status := ConnectionIdStatus.active }] } := hm'.symm
+                    have hnoHas : ¬ HasConnectionId m cid :=
+                      (hasConnectionId_eq_false_iff m.entries cid).1 hcid
+                    have hnoTokPrev : ¬ TokenPreviouslyIssued m token := hprev
+                    have htok : TokenShapeOk token :=
+                      (tokenShapeValid_eq_true_iff token).1 ht
+                    have hle20 : cid.length ≤ 20 := Nat.le_of_not_gt h20
+                    have hge1 : 1 ≤ cid.length := by omega
+                    have hactiveNext : m.nextSeq + 1 ≤ ConnectionIds.sequenceLimit := by
+                      have : m.nextSeq < ConnectionIds.sequenceLimit :=
+                        Nat.lt_of_not_ge hexh
+                      omega
+                    have hactiveLt : ConnectionIds.activeCount m < m.activeLimit :=
+                      Nat.lt_of_not_ge hlim
+                    have hactiveCountEq : ConnectionIds.activeCount m' =
+                        ConnectionIds.activeCount m + 1 := by
+                      rw [hm'state]
                       simp [ConnectionIds.activeCount, activeList_append, activeList,
                         ConnectionIdStatus.active]
+                    have hnotSeq : m.nextSeq ∉ m.entries.map (fun e => e.sequence) := by
+                      intro hmem
+                      rcases List.mem_map.mp hmem with ⟨e, he, hEq⟩
+                      have hlt := hseqLt e he
                       omega
-                    · exact hactiveNext
+                    have hnotCid : cid ∉ m.entries.map (fun e => e.connectionId) := by
+                      intro hmem
+                      rcases List.mem_map.mp hmem with ⟨e, he, hEq⟩
+                      exact hnoHas ⟨e, he, hEq⟩
+                    have hdistinct : ((m.entries ++
+                        ([{ sequence := m.nextSeq, connectionId := cid,
+                            statelessResetToken := token,
+                            status := ConnectionIdStatus.active }] :
+                              List ConnectionIdEntry)).filterMap
+                            (fun e => e.statelessResetToken)).Nodup := by
+                      rw [filterMap_append_token, filterMap_single_primary_entry]
+                      refine nodup_append_option_token _ token htokenNodup ?_
+                      intro t htEq hmem
+                      rcases mem_filterMap_token_iff.1 hmem with ⟨e, he, htokE⟩
+                      exact hnoTokPrev ⟨t, htEq, e, he, htokE⟩
+                    refine ⟨hseq, ?_, ?_, ?_, hnoHas, hnoTokPrev, ?_, htok,
+                      ?_, hactiveCountEq, ?_⟩
+                    · rw [hm'state]
+                    · rw [hm'state]
+                    · rw [hm'state]
+                    · intro e he
+                      have hlt := hseqLt e he
+                      rw [hseq]
+                      exact hlt
+                    · rw [hm'state]
+                      simp [ConnectionIds.nextSequence, hseq]
+                    · rw [hm'state]
+                      refine ⟨?_, ?_, ?_, ?_, hdistinct, ?_, ?_⟩
+                      · rw [List.map_append]
+                        simp only [List.map_cons, List.map_nil]
+                        rw [nodup_append_single]
+                        exact ⟨hseqNodup, hnotSeq⟩
+                      · intro e he
+                        simp only [List.mem_append, List.mem_singleton] at he
+                        rcases he with he | rfl
+                        · have hlt := hseqLt e he
+                          change e.sequence < m.nextSeq + 1
+                          omega
+                        · simp
+                      · rw [List.map_append]
+                        simp only [List.map_cons, List.map_nil]
+                        rw [nodup_append_single]
+                        exact ⟨hcidNodup, hnotCid⟩
+                      · intro e he
+                        simp only [List.mem_append, List.mem_singleton] at he
+                        rcases he with he | rfl
+                        · exact hentryProps e he
+                        · exact ⟨hge1, hle20, htok⟩
+                      · simp only [ConnectionIds.activeCount] at hactiveLt
+                        simp [ConnectionIds.activeCount, activeList_append, activeList,
+                          ConnectionIdStatus.active]
+                        omega
+                      · exact hactiveNext
 
 theorem issue_error_cases
     (m : ConnectionIds) (cid : Bytes) (token : Option Bytes) :
@@ -685,15 +864,22 @@ theorem issue_error_cases
           cid.length ≠ 0 ∧ cid.length ≤ 20
             ∧ TokenShapeOk token
             ∧ HasConnectionId m cid)
+      ∧ (ConnectionIds.issue m cid token = .error .duplicateStatelessResetToken ↔
+          cid.length ≠ 0 ∧ cid.length ≤ 20
+            ∧ TokenShapeOk token
+            ∧ ¬ HasConnectionId m cid
+            ∧ TokenPreviouslyIssued m token)
       ∧ (ConnectionIds.issue m cid token = .error .activeLimitExceeded ↔
           cid.length ≠ 0 ∧ cid.length ≤ 20
             ∧ TokenShapeOk token
             ∧ ¬ HasConnectionId m cid
+            ∧ ¬ TokenPreviouslyIssued m token
             ∧ m.activeLimit ≤ ConnectionIds.activeCount m)
       ∧ (ConnectionIds.issue m cid token = .error .sequenceExhausted ↔
           cid.length ≠ 0 ∧ cid.length ≤ 20
             ∧ TokenShapeOk token
             ∧ ¬ HasConnectionId m cid
+            ∧ ¬ TokenPreviouslyIssued m token
             ∧ ¬ (m.activeLimit ≤ ConnectionIds.activeCount m)
             ∧ ConnectionIds.sequenceLimit ≤ m.nextSeq) := by
   by_cases h0 : cid.length = 0
@@ -729,14 +915,32 @@ theorem issue_error_cases
           | false =>
               have hNoHas : ¬ HasConnectionId m cid :=
                 (hasConnectionId_eq_false_iff m.entries cid).1 hcid
-              by_cases hlim : m.activeLimit ≤ ConnectionIds.activeCount m
-              · simp [ConnectionIds.issue, h0, h20, ht, hcid, htok, hNoHas,
-                  hlim, hlenGood]
-              · by_cases hexh : ConnectionIds.sequenceLimit ≤ m.nextSeq
-                · simp [ConnectionIds.issue, h0, h20, ht, hcid, htok, hNoHas,
-                    hlim, hexh, hlenGood]
-                · simp [ConnectionIds.issue, h0, h20, ht, hcid, htok, hNoHas,
-                    hlim, hexh, hlenGood]
+              by_cases hprev : TokenPreviouslyIssued m token
+              · have hguardTrue := (tokenPreviouslyIssued_iff m token).2 hprev
+                have hIssue : ConnectionIds.issue m cid token =
+                    .error .duplicateStatelessResetToken := by
+                  simp [ConnectionIds.issue, h0, h20, ht, hcid, hguardTrue]
+                rw [hIssue]
+                simp [h0, h20, hle20, htok, hNoHas, hprev]
+              · have hguardFalse :=
+                  (tokenPreviouslyIssued_false_iff m token).2 hprev
+                by_cases hlim : m.activeLimit ≤ ConnectionIds.activeCount m
+                · have hIssue : ConnectionIds.issue m cid token =
+                      .error .activeLimitExceeded := by
+                    simp [ConnectionIds.issue, h0, h20, ht, hcid, hguardFalse,
+                      hlim]
+                  rw [hIssue]
+                  simp [h0, h20, hle20, htok, hNoHas, hprev, hlim, hlenGood]
+                · by_cases hexh : ConnectionIds.sequenceLimit ≤ m.nextSeq
+                  · have hIssue : ConnectionIds.issue m cid token =
+                        .error .sequenceExhausted := by
+                      simp [ConnectionIds.issue, h0, h20, ht, hcid, hguardFalse,
+                        hlim, hexh]
+                    rw [hIssue]
+                    simp [h0, h20, hle20, htok, hNoHas, hprev, hlim, hexh,
+                      hlenGood]
+                  · simp [ConnectionIds.issue, h0, h20, ht, hcid, hguardFalse,
+                      htok, hNoHas, hprev, hlim, hexh, hlenGood]
 
 theorem retire_spec
     (m m' : ConnectionIds) (sequence : Nat)
@@ -747,10 +951,10 @@ theorem retire_spec
       ∧ m'.entries =
           m.entries.map (fun e =>
             if e.sequence = sequence then
-              { e with status := ConnectionIdStatus.retired,
-                       statelessResetToken := none }
+              { e with status := ConnectionIdStatus.retired }
             else e)
       ∧ WellFormed m'
+      ∧ (∀ t : Bytes, HasResetToken m' t ↔ HasResetToken m t)
       ∧ ConnectionIds.isRetired m' sequence = true
       ∧ ConnectionIds.resetTokenOf m' sequence = none
       ∧ (∀ t e, ConnectionIds.lookupResetToken m' t = some e →
@@ -759,7 +963,8 @@ theorem retire_spec
       ∧ ConnectionIds.retire m' sequence = .error .alreadyRetired
       ∧ (∀ e ∈ m.entries, e.sequence = sequence →
           ConnectionIds.route m' e.connectionId = none) := by
-  obtain ⟨hseqNodup, hseqLt, hcidNodup, hentryProps, hactiveLe, hnextLe⟩ := hwf
+  obtain ⟨hseqNodup, hseqLt, hcidNodup, hentryProps, htokenNodup,
+    hactiveLe, hnextLe⟩ := hwf
   unfold ConnectionIds.retire at h
   cases hf : findEntry m.entries sequence with
   | none => simp [hf] at h
@@ -773,14 +978,12 @@ theorem retire_spec
           have hmapEq : retireEntry m.entries sequence =
               m.entries.map (fun e =>
                 if e.sequence = sequence then
-                  { e with status := ConnectionIdStatus.retired,
-                           statelessResetToken := none }
+                  { e with status := ConnectionIdStatus.retired }
                 else e) := retireEntry_eq_map m.entries sequence hseqNodup
           have hEntries : m'.entries =
               m.entries.map (fun e =>
                 if e.sequence = sequence then
-                  { e with status := ConnectionIdStatus.retired,
-                           statelessResetToken := none }
+                  { e with status := ConnectionIdStatus.retired }
                 else e) := by
             rw [hm'state]
             exact hmapEq
@@ -791,29 +994,25 @@ theorem retire_spec
             exact eq_of_mem_of_map_nodup hseqNodup he he0mem (by rw [hseq, he0seq])
           have hnodupMappedSeq : ((m.entries.map (fun e =>
                 if e.sequence = sequence then
-                  { e with status := ConnectionIdStatus.retired,
-                           statelessResetToken := none }
+                  { e with status := ConnectionIdStatus.retired }
                 else e)).map (fun e => e.sequence)).Nodup := by
             rw [map_retire_sequence]
             exact hseqNodup
           have hnodupMappedCid : ((m.entries.map (fun e =>
                 if e.sequence = sequence then
-                  { e with status := ConnectionIdStatus.retired,
-                           statelessResetToken := none }
+                  { e with status := ConnectionIdStatus.retired }
                 else e)).map (fun e => e.connectionId)).Nodup := by
             rw [map_retire_connectionId]
             exact hcidNodup
           let e0' : ConnectionIdEntry :=
             if e0.sequence = sequence then
-              { e0 with status := ConnectionIdStatus.retired,
-                         statelessResetToken := none }
+              { e0 with status := ConnectionIdStatus.retired }
             else e0
-          have he0'eq : e0' = { e0 with status := ConnectionIdStatus.retired, statelessResetToken := none } := by
+          have he0'eq : e0' = { e0 with status := ConnectionIdStatus.retired } := by
             simp [e0', he0seq]
           have he0'_mem : e0' ∈ m.entries.map (fun e =>
                 if e.sequence = sequence then
-                  { e with status := ConnectionIdStatus.retired,
-                           statelessResetToken := none }
+                  { e with status := ConnectionIdStatus.retired }
                 else e) := by
             apply List.mem_map.mpr
             refine ⟨e0, he0mem, ?_⟩
@@ -848,7 +1047,7 @@ theorem retire_spec
             omega
           have hwf' : WellFormed m' := by
             rw [hm'state]
-            refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+            refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
             · rw [hmapEq, map_retire_sequence]
               exact hseqNodup
             · intro e he
@@ -867,34 +1066,22 @@ theorem retire_spec
               have hcidsame : e.connectionId = orig.connectionId := by
                 rw [← hfe]
                 by_cases hcase : orig.sequence = sequence <;> simp [hcase]
-              have hprops := hentryProps orig horig
-              obtain ⟨h1, h2, htok, hret⟩ := hprops
-              refine ⟨?_, ?_, ?_, ?_⟩
+              have htoksame : e.statelessResetToken = orig.statelessResetToken := by
+                rw [← hfe]
+                by_cases hcase : orig.sequence = sequence <;> simp [hcase]
+              obtain ⟨h1, h2, htok⟩ := hentryProps orig horig
+              refine ⟨?_, ?_, ?_⟩
               · rw [hcidsame]; exact h1
               · rw [hcidsame]; exact h2
-              · by_cases hcase : orig.sequence = sequence
-                · have heq : e = { orig with status := ConnectionIdStatus.retired, statelessResetToken := none } := by
-                    rw [← hfe]
-                    simp [hcase]
-                  rw [heq]
-                  exact tokenShapeOk_none
-                · have heq : e = orig := by
-                    rw [← hfe]
-                    simp [hcase]
-                  rw [heq]
-                  exact htok
-              · intro hstatus
-                by_cases hcase : orig.sequence = sequence
-                · have heq : e = { orig with status := ConnectionIdStatus.retired, statelessResetToken := none } := by
-                    rw [← hfe]
-                    simp [hcase]
-                  rw [heq]
-                · have heq : e = orig := by
-                    rw [← hfe]
-                    simp [hcase]
-                  rw [heq] at hstatus
-                  rw [heq]
-                  exact hret hstatus
+              · rw [htoksame]; exact htok
+            · rw [hmapEq]
+              rw [show (m.entries.map (fun e =>
+                    if e.sequence = sequence then
+                      { e with status := ConnectionIdStatus.retired }
+                    else e)).filterMap (fun e => e.statelessResetToken) =
+                  m.entries.filterMap (fun e => e.statelessResetToken) from
+                filterMap_token_map_retire m.entries sequence]
+              exact htokenNodup
             · have hactiveRec : ConnectionIds.activeCount
                   { m with entries := retireEntry m.entries sequence } + 1 =
                     ConnectionIds.activeCount m := by
@@ -905,6 +1092,16 @@ theorem retire_spec
               omega
             · change m.nextSeq ≤ ConnectionIds.sequenceLimit
               exact hnextLe
+          have hHist : ∀ t : Bytes, HasResetToken m' t ↔ HasResetToken m t := by
+            intro t
+            unfold HasResetToken
+            rw [hEntries]
+            rw [← mem_filterMap_token_iff (l := m.entries.map (fun e =>
+                  if e.sequence = sequence then
+                    { e with status := ConnectionIdStatus.retired }
+                  else e)) (token := t)]
+            rw [← mem_filterMap_token_iff (l := m.entries) (token := t)]
+            rw [filterMap_token_map_retire m.entries sequence]
           have hisRetired : ConnectionIds.isRetired m' sequence = true := by
             simp [ConnectionIds.isRetired, hfind', he0'_retired]
           have hresetNone : ConnectionIds.resetTokenOf m' sequence = none := by
@@ -939,11 +1136,11 @@ theorem retire_spec
               eq_of_mem_of_map_nodup hcidNodup horig he0mem horigcid
             have horigseq : orig.sequence = sequence := by
               rw [horigeq, he0seq]
-            have hxe : x = { orig with status := ConnectionIdStatus.retired, statelessResetToken := none } := by
+            have hxe : x = { orig with status := ConnectionIdStatus.retired } := by
               rw [← hfx]
               simp [horigseq]
             rw [hxe]
-          exact ⟨hnext, hlimit, hEntries, hwf', hisRetired, hresetNone,
+          exact ⟨hnext, hlimit, hEntries, hwf', hHist, hisRetired, hresetNone,
             hlookupNe, hactiveCount, hretireAgain, hrouteNone⟩
 
 theorem retire_error_cases
@@ -957,7 +1154,7 @@ theorem retire_error_cases
       ∧ ((∃ m', ConnectionIds.retire m sequence = .ok m') ↔
           ∃ e ∈ m.entries,
             e.sequence = sequence ∧ e.status = ConnectionIdStatus.active) := by
-  obtain ⟨hseqNodup, _, _, _, _, _⟩ := hwf
+  obtain ⟨hseqNodup, _, _, _, _, _, _⟩ := hwf
   refine ⟨?_, ?_, ?_⟩
   · constructor
     · intro h
@@ -1028,7 +1225,7 @@ theorem route_spec
       ∧ (∀ cid, ConnectionIds.route m cid = none ↔
           ∀ e ∈ m.entries, e.connectionId = cid →
             e.status = ConnectionIdStatus.retired) := by
-  obtain ⟨_, _, hcidNodup, _, _, _⟩ := hwf
+  obtain ⟨_, _, hcidNodup, _, _, _, _⟩ := hwf
   refine ⟨?_, ?_, ?_⟩
   · intro cid e h
     change routeList m.entries cid = some e at h
@@ -1061,9 +1258,13 @@ theorem reset_token_spec
           ∃ e ∈ m.entries,
             e.sequence = sequence
               ∧ e.status = ConnectionIdStatus.active
-              ∧ e.statelessResetToken = some t) := by
-  obtain ⟨hseqNodup, _, _, _, _, _⟩ := hwf
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+              ∧ e.statelessResetToken = some t)
+      ∧ (∀ e ∈ m.entries, e.status = ConnectionIdStatus.retired →
+          ConnectionIds.resetTokenOf m e.sequence = none
+            ∧ ∀ t, e.statelessResetToken = some t →
+                ConnectionIds.lookupResetToken m t = none) := by
+  obtain ⟨hseqNodup, _, _, _, htokenNodup, _, _⟩ := hwf
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro e he hst
     unfold ConnectionIds.resetTokenOf
     have hfind := findEntry_eq_some_of_mem_nodup hseqNodup he rfl
@@ -1196,6 +1397,39 @@ theorem reset_token_spec
                 simp only [hs, ht] at h
                 change none = some t at h
                 cases h
+  · intro e he hret
+    constructor
+    · unfold ConnectionIds.resetTokenOf
+      have hfind := findEntry_eq_some_of_mem_nodup hseqNodup he rfl
+      rw [hfind]
+      simp [hret]
+    · intro t ht
+      change lookupResetTokenList m.entries t = none
+      rw [lookupResetTokenList_none_iff]
+      intro x hx hxact hxtok
+      have hxe := token_unique_of_filterMap_nodup htokenNodup hx he hxtok ht
+      rw [hxe] at hxact
+      rw [hret] at hxact
+      cases hxact
+
+theorem stateless_reset_token_non_reuse
+    (m m' : ConnectionIds) (cid : Bytes) (token : Option Bytes) (seq : Nat)
+    (hwf : WellFormed m)
+    (h : ConnectionIds.issue m cid token = .ok (seq, m')) :
+    ¬ TokenPreviouslyIssued m token
+      ∧ (∀ t : Bytes, token = some t →
+          ∀ e ∈ m'.entries, e.statelessResetToken = some t → e.sequence = seq) := by
+  have hspec := issue_spec m m' cid token seq hwf h
+  obtain ⟨hseq, _, _, hentries, _, hnoPrev, _, _, _, _, _⟩ := hspec
+  refine ⟨hnoPrev, ?_⟩
+  intro t ht e hmem htok
+  rw [hentries] at hmem
+  rcases List.mem_append.mp hmem with hold | hnew
+  · exfalso
+    exact hnoPrev ⟨t, ht, e, hold, htok⟩
+  · rcases List.mem_singleton.mp hnew with heq
+    rw [heq]
+    exact hseq.symm
 
 private def witnessEntry (seq : Nat) (cid : Bytes) (tok : Option Bytes)
     (st : ConnectionIdStatus) : ConnectionIdEntry :=
@@ -1205,6 +1439,14 @@ private def witnessToken : Bytes :=
   [0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01]
 
+private def witnessToken2 : Bytes :=
+  [0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+   0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02]
+
+private def witnessToken3 : Bytes :=
+  [0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+   0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03]
+
 private def retireWitness : ConnectionIds :=
   { nextSeq := 2, activeLimit := 4,
     entries := [witnessEntry 0 [0x0a] (some witnessToken) .active,
@@ -1213,11 +1455,17 @@ private def retireWitness : ConnectionIds :=
 private def retiredWitness : ConnectionIdEntry :=
   witnessEntry 0 [0x0a] none .retired
 
+private def retiredTokenWitness : ConnectionIdEntry :=
+  witnessEntry 0 [0x0a] (some witnessToken) .retired
+
 private def activeWitnessSecond : ConnectionIdEntry :=
   witnessEntry 1 [0x1b] none .active
 
 private def retiredManagerWitness : ConnectionIds :=
   { nextSeq := 1, activeLimit := 4, entries := [retiredWitness] }
+
+private def retiredTokenManagerWitness : ConnectionIds :=
+  { nextSeq := 1, activeLimit := 4, entries := [retiredTokenWitness] }
 
 private def routeWitness : ConnectionIds :=
   { nextSeq := 2, activeLimit := 4,
@@ -1231,10 +1479,15 @@ private def resetTokenWitness : ConnectionIds :=
   { nextSeq := 3, activeLimit := 4,
     entries := [witnessEntry 0 [0x0a] (some witnessToken) .active,
                 witnessEntry 1 [0x1b] none .active,
-                witnessEntry 2 [0x2a] none .retired] }
+                witnessEntry 2 [0x2a] (some witnessToken3) .retired] }
 
 private def resetTokenWitnessEntry : ConnectionIdEntry :=
   witnessEntry 0 [0x0a] (some witnessToken) .active
+
+private def nonReuseWitness : ConnectionIds :=
+  { nextSeq := 2, activeLimit := 4,
+    entries := [witnessEntry 0 [0x0b] (some witnessToken) .active,
+                witnessEntry 1 [0x1b] (some witnessToken2) .retired] }
 
 example : WellFormed (ConnectionIds.empty 4) := by
   simp [WellFormed, ConnectionIds.empty, ConnectionIds.activeCount, activeList,
@@ -1250,6 +1503,22 @@ example : WellFormed retireWitness := by
     tokenShapeOk_some_of_length]
 
 example : WellFormed
+    { nextSeq := 1, activeLimit := 4,
+      entries := [witnessEntry 0 [0x0a] (some witnessToken) .active] } := by
+  simp [WellFormed, witnessEntry, witnessToken, activeList,
+    ConnectionIds.activeCount, sequenceLimit, tokenShapeOk_none,
+    tokenShapeOk_some_of_length]
+
+example : WellFormed retiredTokenManagerWitness := by
+  simp [WellFormed, retiredTokenManagerWitness, retiredTokenWitness,
+    witnessEntry, witnessToken, activeList, ConnectionIds.activeCount,
+    sequenceLimit, tokenShapeOk_some_of_length]
+
+example : WellFormed retiredManagerWitness := by
+  simp [WellFormed, retiredManagerWitness, retiredWitness, witnessEntry,
+    activeList, ConnectionIds.activeCount, sequenceLimit, tokenShapeOk_none]
+
+example : WellFormed
     { nextSeq := 2, activeLimit := 4,
       entries := [witnessEntry 0 [0x0a] (some witnessToken) .active,
                   witnessEntry 1 [0x1b] none .retired] } := by
@@ -1263,9 +1532,16 @@ example : WellFormed routeWitness := by
     tokenShapeOk_some_of_length]
 
 example : WellFormed resetTokenWitness := by
-  simp [WellFormed, resetTokenWitness, witnessEntry, witnessToken, activeList,
-    ConnectionIds.activeCount, sequenceLimit, tokenShapeOk_none,
-    tokenShapeOk_some_of_length]
+  have hnodup : ([witnessToken, witnessToken3] : List Bytes).Nodup := by decide
+  simp [WellFormed, resetTokenWitness, witnessEntry, witnessToken, witnessToken3,
+    activeList, ConnectionIds.activeCount, sequenceLimit, tokenShapeOk_none,
+    tokenShapeOk_some_of_length, hnodup]
+
+example : WellFormed nonReuseWitness := by
+  have hnodup : ([witnessToken, witnessToken2] : List Bytes).Nodup := by decide
+  simp [WellFormed, nonReuseWitness, witnessEntry, witnessToken, witnessToken2,
+    activeList, ConnectionIds.activeCount, sequenceLimit, tokenShapeOk_none,
+    tokenShapeOk_some_of_length, hnodup]
 
 example :
     ConnectionIds.issue (ConnectionIds.empty 4) [0x0a, 0x0b, 0x0c] none =
@@ -1296,6 +1572,42 @@ example :
   rfl
 
 example :
+    ConnectionIds.issue
+        { nextSeq := 1, activeLimit := 4,
+          entries := [witnessEntry 0 [0x0a] (some witnessToken) .active] }
+        [0x0b] (some witnessToken) =
+        .error .duplicateStatelessResetToken := by
+  rfl
+
+example :
+    ConnectionIds.issue
+        { nextSeq := 1, activeLimit := 4,
+          entries := [witnessEntry 0 [0x0a] (some witnessToken) .retired] }
+        [0x0b] (some witnessToken) =
+        .error .duplicateStatelessResetToken := by
+  rfl
+
+example :
+    ConnectionIds.issue
+        { nextSeq := 1, activeLimit := 4,
+          entries := [witnessEntry 0 [0x0a] (some witnessToken) .active] }
+        [0x0b] (some witnessToken2) =
+        .ok (1, { nextSeq := 2, activeLimit := 4,
+                  entries := [witnessEntry 0 [0x0a] (some witnessToken) .active,
+                              witnessEntry 1 [0x0b] (some witnessToken2) .active] }) := by
+  rfl
+
+example :
+    ConnectionIds.issue
+        { nextSeq := 1, activeLimit := 4,
+          entries := [witnessEntry 0 [0x0a] (some witnessToken) .active] }
+        [0x0b] none =
+        .ok (1, { nextSeq := 2, activeLimit := 4,
+                  entries := [witnessEntry 0 [0x0a] (some witnessToken) .active,
+                              witnessEntry 1 [0x0b] none .active] }) := by
+  rfl
+
+example :
     ConnectionIds.issue (ConnectionIds.empty 0) [0x0a] none =
       .error .activeLimitExceeded := by
   rfl
@@ -1313,34 +1625,45 @@ example :
 
 example :
     ConnectionIds.retire retireWitness 0 =
-      .ok { nextSeq := 2, activeLimit := 4, entries := [retiredWitness, activeWitnessSecond] } := by
+      .ok { nextSeq := 2, activeLimit := 4,
+            entries := [retiredTokenWitness, activeWitnessSecond] } := by
   rfl
 
 example : ConnectionIds.isRetired
     { nextSeq := 2, activeLimit := 4,
-      entries := [retiredWitness, activeWitnessSecond] } 0 = true := by
+      entries := [retiredTokenWitness, activeWitnessSecond] } 0 = true := by
   rfl
 
 example : ConnectionIds.resetTokenOf
     { nextSeq := 2, activeLimit := 4,
-      entries := [retiredWitness, activeWitnessSecond] } 0 = none := by
+      entries := [retiredTokenWitness, activeWitnessSecond] } 0 = none := by
+  rfl
+
+example : ConnectionIds.lookupResetToken
+    { nextSeq := 2, activeLimit := 4,
+      entries := [retiredTokenWitness, activeWitnessSecond] } witnessToken = none := by
   rfl
 
 example : ConnectionIds.route
     { nextSeq := 2, activeLimit := 4,
-      entries := [retiredWitness, activeWitnessSecond] } [0x0a] = none := by
+      entries := [retiredTokenWitness, activeWitnessSecond] } [0x0a] = none := by
   rfl
 
 example : ConnectionIds.retire
     { nextSeq := 2, activeLimit := 4,
-      entries := [retiredWitness, activeWitnessSecond] } 0 =
+      entries := [retiredTokenWitness, activeWitnessSecond] } 0 =
       .error .alreadyRetired := by
   rfl
 
 example : ConnectionIds.activeCount
     { nextSeq := 2, activeLimit := 4,
-      entries := [retiredWitness, activeWitnessSecond] } + 1 = 2 := by
+      entries := [retiredTokenWitness, activeWitnessSecond] } + 1 = 2 := by
   rfl
+
+example : HasResetToken
+    { nextSeq := 2, activeLimit := 4,
+      entries := [retiredTokenWitness, activeWitnessSecond] } witnessToken := by
+  exact ⟨retiredTokenWitness, List.mem_cons_self .., rfl⟩
 
 example :
     ConnectionIds.retire retireWitness 7 = .error .unknownSequence := by
@@ -1369,6 +1692,9 @@ example : ConnectionIds.resetTokenOf resetTokenWitness 0 = some witnessToken := 
 example : ConnectionIds.resetTokenOf resetTokenWitness 1 = none := by
   rfl
 
+example : ConnectionIds.resetTokenOf resetTokenWitness 2 = none := by
+  rfl
+
 example : ConnectionIds.resetTokenOf resetTokenWitness 9 = none := by
   rfl
 
@@ -1378,8 +1704,19 @@ example :
   rfl
 
 example :
-    ConnectionIds.lookupResetToken resetTokenWitness
-      (List.replicate 16 0x02) = none := by
+    ConnectionIds.lookupResetToken resetTokenWitness witnessToken2 = none := by
+  rfl
+
+example :
+    ConnectionIds.lookupResetToken resetTokenWitness witnessToken3 = none := by
+  rfl
+
+example :
+    ConnectionIds.issue nonReuseWitness [0x2a] (some witnessToken3) =
+      .ok (2, { nextSeq := 3, activeLimit := 4,
+                entries := [witnessEntry 0 [0x0b] (some witnessToken) .active,
+                            witnessEntry 1 [0x1b] (some witnessToken2) .retired,
+                            witnessEntry 2 [0x2a] (some witnessToken3) .active] }) := by
   rfl
 
 end ConnectionIds
@@ -1391,3 +1728,4 @@ end Quic
 #print axioms Quic.ConnectionIds.retire_error_cases
 #print axioms Quic.ConnectionIds.route_spec
 #print axioms Quic.ConnectionIds.reset_token_spec
+#print axioms Quic.ConnectionIds.stateless_reset_token_non_reuse

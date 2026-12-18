@@ -6,9 +6,11 @@ import QuicCheck.Check
 
 Check vectors for `Quic.Connection.Ids`: issue with unique strictly increasing sequence numbers
 and explicit CID/token bytes, RFC 9000 §19.15 CID length and §10.3 token length bounds, duplicate
-CID refusal across active and retired entries, retirement terminality and token clearing, active
-routing and stateless-reset token lookup, active-limit and sequence-space exhaustion, refused
-transitions leaving the manager unchanged, and valid controls in the same runs.
+CID refusal across active and retired entries, RFC 9000 §10.3 stateless-reset-token non-reuse
+across active and retired entries, retirement terminality with retained issued token history,
+active routing and active-only stateless-reset token lookup, active-limit and sequence-space
+exhaustion, refused transitions leaving the manager unchanged, and valid controls in the same
+runs.
 -/
 
 namespace QuicCheck
@@ -60,6 +62,9 @@ private def m1 : ConnectionIds :=
 
 private def mRetired : ConnectionIds :=
   manager 1 4 [entry 0 cidA none .retired]
+
+private def m0TokenRetired : ConnectionIds :=
+  manager 1 4 [entry 0 cidA (some tokA) .retired]
 
 private def m1FirstRetired : ConnectionIds :=
   manager 2 4 [entry 0 cidA none .retired, entry 1 cidB (some tokA) .active]
@@ -134,18 +139,32 @@ def sequenceCases : List CheckCase :=
   , checkEq "control/next-sequence-after-two-issues" 2 (ConnectionIds.nextSequence m1)
   ]
 
-/-- Retirement is terminal per sequence, marks the entry retired, clears its stateless-reset
-token, preserves other entries, and refuses unknown or already-retired sequences. -/
+/-- Retirement is terminal per sequence, marks the entry retired while retaining its issued
+stateless-reset token value as history, makes the token unavailable to active-only reset lookup
+and routing, preserves other entries, and refuses unknown or already-retired sequences. -/
 def retireCases : List CheckCase :=
-  [ checkEq "active-with-token" (.ok mRetired)
+  [ checkEq "active-with-token" (.ok m0TokenRetired)
       (ConnectionIds.retire m0Token 0)
+  , checkEq "active-with-token/entry-token-retained"
+      [entry 0 cidA (some tokA) .retired] m0TokenRetired.entries
+  , checkEq "active-with-token/resetTokenOf-none" (none : Option Bytes)
+      (ConnectionIds.resetTokenOf m0TokenRetired 0)
+  , checkEq "active-with-token/lookupResetToken-none"
+      (none : Option ConnectionIdEntry)
+      (ConnectionIds.lookupResetToken m0TokenRetired tokA)
+  , checkEq "active-with-token/route-none" (none : Option ConnectionIdEntry)
+      (ConnectionIds.route m0TokenRetired cidA)
   , checkEq "active-without-token" (.ok mRetired)
       (ConnectionIds.retire m0 0)
   , checkEq "first-preserves-second" (.ok m1FirstRetired)
       (ConnectionIds.retire m1 0)
-  , checkEq "second-clears-token" (.ok (manager 2 4
-      [entry 0 cidA none .active, entry 1 cidB none .retired]))
+  , checkEq "second-retains-token" (.ok (manager 2 4
+      [entry 0 cidA none .active, entry 1 cidB (some tokA) .retired]))
       (ConnectionIds.retire m1 1)
+  , checkEq "second-retained-token-unavailable" (none : Option ConnectionIdEntry)
+      (match ConnectionIds.retire m1 1 with
+       | .ok m' => ConnectionIds.lookupResetToken m' tokA
+       | .error _ => some (entry 1 cidB (some tokA) .active))
   , checkEq "activeCount/after-retire" 0 (ConnectionIds.activeCount mRetired)
   , checkEq "activeEntries/after-retire" [] (ConnectionIds.activeEntries mRetired)
   , checkEq "isRetired/retired" true (ConnectionIds.isRetired mRetired 0)
@@ -161,7 +180,7 @@ def retireCases : List CheckCase :=
        | .error e => .error e)
   -- Valid control: the other active sequence can still be retired after the first is retired.
   , checkEq "control/retire-remaining" (.ok (manager 2 4
-      [entry 0 cidA none .retired, entry 1 cidB none .retired]))
+      [entry 0 cidA none .retired, entry 1 cidB (some tokA) .retired]))
       (ConnectionIds.retire m1FirstRetired 1)
   ]
 
@@ -201,6 +220,88 @@ def routingCases : List CheckCase :=
   , checkEq "control/token-remains-after-other-retire"
       (some (entry 1 cidB (some tokA) .active))
       (ConnectionIds.lookupResetToken m1FirstRetired tokA)
+  ]
+
+/-- A stateless-reset token already issued to an active or retired entry is refused for a
+distinct CID with `.duplicateStatelessResetToken` without mutating state or consuming a
+sequence, with distinct-token, tokenless and repeated-tokenless valid controls. -/
+def tokenReuseCases : List CheckCase :=
+  let expectedActiveDistinct := manager 2 4
+    [entry 0 cidA (some tokA) .active, entry 1 cidB (some tokB) .active]
+  let expectedActiveTokenless := manager 2 4
+    [entry 0 cidA (some tokA) .active, entry 1 cidB none .active]
+  let expectedRetiredDistinct := manager 2 4
+    [entry 0 cidA (some tokA) .retired, entry 1 cidB (some tokB) .active]
+  let expectedRetiredTokenless := manager 2 4
+    [entry 0 cidA (some tokA) .retired, entry 1 cidB none .active]
+  [ checkEq "active-owner/refused"
+      (.error .duplicateStatelessResetToken :
+        Except ConnectionIdError (Nat × ConnectionIds))
+      (ConnectionIds.issue m0Token cidB (some tokA))
+  , checkEq "active-owner/repeated-refused"
+      (.error .duplicateStatelessResetToken :
+        Except ConnectionIdError (Nat × ConnectionIds))
+      (ConnectionIds.issue m0Token cidC (some tokA))
+  , checkEq "active-owner/nextSequence-unchanged" 1
+      (ConnectionIds.nextSequence m0Token)
+  , checkEq "active-owner/token-still-bound" (some tokA)
+      (ConnectionIds.resetTokenOf m0Token 0)
+  , checkEq "active-owner/lookup-still-bound"
+      (some (entry 0 cidA (some tokA) .active))
+      (ConnectionIds.lookupResetToken m0Token tokA)
+  , checkEq "active-owner/next-valid-distinct-token"
+      (some (1, expectedActiveDistinct))
+      (issueAfterRefusal (ConnectionIds.issue m0Token cidB (some tokA))
+        m0Token cidB (some tokB))
+  , checkEq "active-owner/control-distinct-token"
+      (.ok (1, expectedActiveDistinct))
+      (ConnectionIds.issue m0Token cidB (some tokB))
+  , checkEq "active-owner/control-tokenless"
+      (.ok (1, expectedActiveTokenless))
+      (ConnectionIds.issue m0Token cidB none)
+  , checkEq "active-owner/repeated-tokenless"
+      (.ok (2, manager 3 4
+        [entry 0 cidA (some tokA) .active, entry 1 cidB none .active,
+         entry 2 cidC none .active]))
+      (match ConnectionIds.issue m0Token cidB none with
+       | .ok (_, m') => ConnectionIds.issue m' cidC none
+       | .error e => .error e)
+  , checkEq "retired-owner/retire-keeps-token" (.ok m0TokenRetired)
+      (ConnectionIds.retire m0Token 0)
+  , checkEq "retired-owner/refused"
+      (.error .duplicateStatelessResetToken :
+        Except ConnectionIdError (Nat × ConnectionIds))
+      (ConnectionIds.issue m0TokenRetired cidB (some tokA))
+  , checkEq "retired-owner/repeated-refused"
+      (.error .duplicateStatelessResetToken :
+        Except ConnectionIdError (Nat × ConnectionIds))
+      (ConnectionIds.issue m0TokenRetired cidC (some tokA))
+  , checkEq "retired-owner/nextSequence-unchanged" 1
+      (ConnectionIds.nextSequence m0TokenRetired)
+  , checkEq "retired-owner/retired-token-retained"
+      [entry 0 cidA (some tokA) .retired] m0TokenRetired.entries
+  , checkEq "retired-owner/resetTokenOf-none" (none : Option Bytes)
+      (ConnectionIds.resetTokenOf m0TokenRetired 0)
+  , checkEq "retired-owner/lookupResetToken-none"
+      (none : Option ConnectionIdEntry)
+      (ConnectionIds.lookupResetToken m0TokenRetired tokA)
+  , checkEq "retired-owner/next-valid-distinct-token"
+      (some (1, expectedRetiredDistinct))
+      (issueAfterRefusal (ConnectionIds.issue m0TokenRetired cidB (some tokA))
+        m0TokenRetired cidB (some tokB))
+  , checkEq "retired-owner/control-distinct-token"
+      (.ok (1, expectedRetiredDistinct))
+      (ConnectionIds.issue m0TokenRetired cidB (some tokB))
+  , checkEq "retired-owner/control-tokenless"
+      (.ok (1, expectedRetiredTokenless))
+      (ConnectionIds.issue m0TokenRetired cidB none)
+  , checkEq "retired-owner/repeated-tokenless"
+      (.ok (2, manager 3 4
+        [entry 0 cidA (some tokA) .retired, entry 1 cidB none .active,
+         entry 2 cidC none .active]))
+      (match ConnectionIds.issue m0TokenRetired cidB none with
+       | .ok (_, m') => ConnectionIds.issue m' cidC none
+       | .error e => .error e)
   ]
 
 /-- Typed refusals for invalid CID/token shape, duplicate CID, unknown and retired sequences, and
@@ -267,6 +368,7 @@ def groups : List CheckGroup :=
   , { name := "connectionids/sequence", cases := sequenceCases }
   , { name := "connectionids/retire", cases := retireCases }
   , { name := "connectionids/routing", cases := routingCases }
+  , { name := "connectionids/token-reuse", cases := tokenReuseCases }
   , { name := "connectionids/refusals", cases := refusalCases }
   ]
 
