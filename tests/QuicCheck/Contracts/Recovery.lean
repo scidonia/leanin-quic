@@ -17,14 +17,23 @@ acknowledged packet's `sentAt`; otherwise `rtt` is unchanged. The PTO backoff co
 `onAck` iff `peerCompletedAddressValidation` holds and `newlyAcked` is non-empty, so a validated
 ACK of only non-ack-eliciting packets leaves the RTT unchanged while resetting `ptoCount`.
 Persistent congestion requires two lost ack-eliciting packets sent strictly after
-`firstRttSample`, no acknowledged packet send time strictly between them (checked against the
-retained acknowledged history plus the current ACK's newly acknowledged send times), and a
-send-time span strictly greater than three PTO bases including `maxAckDelay`. `ackedSendTimes`
-is the bounded newest-first acknowledged send-time history: each ACK prepends its newly
-acknowledged send times, persistent congestion is decided before pruning using the combined
-list, and the stored list is then pruned against the remaining in-flight packets, clearing to
-`[]` when none remain and otherwise retaining only entries strictly greater than
-`minSentAt remaining`. `RecoveryState.sent` is the in-flight sent-packet list: callers submit
+`firstRttSample`, no acknowledged packet send time strictly between them (answered from
+`ackedAfter`), and a send-time span strictly greater than three PTO bases including
+`maxAckDelay`. `ackedAfter` is a per-in-flight-packet map, not an acknowledged-packet history:
+for each in-flight packet `q` for which at least one acknowledged packet was sent strictly after
+`q.sentAt`, it holds exactly one entry `(q.packetNumber, a)` where `a` is the minimum
+acknowledged send time strictly greater than `q.sentAt`; entries follow `sent` order, so
+`ackedAfter.length ≤ sent.length`, and `ackedAfter = []` when `sent = []`. `onAck` updates the
+map with the current ACK's newly acknowledged send times before deciding persistent congestion
+and stores the map restricted to the remaining in-flight packets; loss expiry in `onTimeout`
+restricts the stored map to the remaining packets; PTO expiry and `onPacketSent` leave it
+unchanged. The caller preconditions are: a packet's `sentAt ≤ now` when its ACK or loss is
+processed; packet numbers passed to `onPacketSent` are fresh (unique among in-flight packets)
+and need not be strictly increasing; and a newly sent packet's `now` is not earlier than the
+`sentAt` of any packet already acknowledged before that call (no backdating). Thus a new packet
+has no acknowledged send time after its `sentAt`, and the minimum acknowledged send time after
+each in-flight packet's `sentAt` answers every interval query with at most one map entry per
+in-flight packet. `RecoveryState.sent` is the in-flight sent-packet list: callers submit
 ack-eliciting packets and non-ack-eliciting PADDING-bearing in-flight packets through
 `onPacketSent`, while ACK-only packets are never submitted and do not enter `sent`,
 `bytesInFlight`, or `largestSent`. A submitted non-ack-eliciting in-flight packet is counted in
@@ -82,6 +91,22 @@ private def expectAckError (label : String) (expected : AckError)
     (result : Except AckError AckOutcome) : CheckCase :=
   checkEq label (ackErr expected) result
 
+private def ackTraceState (oldPn : Nat) (nextPn : Nat → Nat) (n : Nat) : RecoveryState :=
+  let start := (RecoveryState.initial 1200 0 3).onPacketSent oldPn 100 1200 true
+  (List.range n).foldl
+    (fun s i =>
+      let pn := nextPn i
+      let s1 := s.onPacketSent pn (101 + i) 1200 true
+      match s1.onAck (1_000 + i)
+        { ranges := [{ low := pn, high := pn }], ackDelay := 0, largestAcked := pn } false with
+      | .ok o => o.state
+      | .error _ => s1)
+    start
+
+private def dState : RecoveryState := ackTraceState 100 (fun i => 99 - i) 100
+
+private def aState : RecoveryState := ackTraceState 100000 (fun i => 1 + i) 100
+
 /-- Scenario 1: RTT and EWMA estimation.
 
 Starting from `RttState.initial` or a state with one sample, `RttState.update` sets the first
@@ -100,7 +125,12 @@ otherwise the estimator is unchanged. The `onAck` µs→ns cases newly acknowled
 ack-eliciting packet as `largestAcked`, and the sample-gating controls cover an
 already-acknowledged largest packet, non-ack-eliciting-only acknowledgement with its
 ack-eliciting control, and a newly acknowledged non-ack-eliciting largest packet paired with
-another newly acknowledged ack-eliciting packet.
+another newly acknowledged ack-eliciting packet. The `onAck` controls also carry the
+per-in-flight `ackedAfter` map (at most one entry per in-flight packet, so
+`ackedAfter.length ≤ sent.length`, with no acknowledged-packet history and an empty map when no
+packet remains in flight). Callers supply fresh packet numbers (unique among in-flight packets;
+strictly increasing packet numbers are not required) and do not backdate a new send below an
+already-acknowledged send time.
 -/
 def rttCases : List CheckCase :=
   let s0 := RttState.initial
@@ -128,7 +158,7 @@ def rttCases : List CheckCase :=
         { CongestionState.initial 1200 with bytesInFlight := 1200 }
       maxAckDelay := 25_000_000
       ackDelayExponent := 3
-      ackedSendTimes := []
+      ackedAfter := []
       firstRttSample := none
       peerCompletedAddressValidation := true }
   let onAckFor (delayMicros : Nat) : Except AckError AckOutcome :=
@@ -148,7 +178,7 @@ def rttCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 0 }
           maxAckDelay := 25_000_000
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := some 14_000
           peerCompletedAddressValidation := true }
       acked := [ackPacket]
@@ -224,7 +254,7 @@ def rttCases : List CheckCase :=
                 recoveryStartTime := none, bytesInFlight := 0 }
             maxAckDelay := 0
             ackDelayExponent := 3
-            ackedSendTimes := []
+            ackedAfter := []
             firstRttSample := some 4000
             peerCompletedAddressValidation := true }
         acked := [g1p1]
@@ -249,7 +279,7 @@ def rttCases : List CheckCase :=
                 recoveryStartTime := none, bytesInFlight := 0 }
             maxAckDelay := 0
             ackDelayExponent := 3
-            ackedSendTimes := []
+            ackedAfter := []
             firstRttSample := none
             peerCompletedAddressValidation := true }
         acked := [g2NonAe]
@@ -274,7 +304,7 @@ def rttCases : List CheckCase :=
                 recoveryStartTime := none, bytesInFlight := 0 }
             maxAckDelay := 0
             ackDelayExponent := 3
-            ackedSendTimes := []
+            ackedAfter := []
             firstRttSample := some 14_000
             peerCompletedAddressValidation := true }
         acked := [g2Ae]
@@ -304,7 +334,7 @@ def rttCases : List CheckCase :=
                 recoveryStartTime := none, bytesInFlight := 0 }
             maxAckDelay := 0
             ackDelayExponent := 3
-            ackedSendTimes := []
+            ackedAfter := []
             firstRttSample := some 14_000
             peerCompletedAddressValidation := true }
         acked := [g3p1, g3p2]
@@ -332,12 +362,15 @@ are not submitted to `onPacketSent`, while a submitted non-ack-eliciting in-flig
 (PADDING-bearing) is recorded in `sent` and counted in `bytesInFlight` and `WellFormed`, ignored
 by `ptoDeadline`, and has its bytes removed when acknowledged; an ack-eliciting control with the
 same size sets `ptoDeadline`. An ACK newly acknowledging only non-ack-eliciting packets leaves
-the RTT estimator unchanged, retains acknowledged send times in the bounded newest-first
-`ackedSendTimes` history pruned against the remaining in-flight packets (cleared when none
-remain), and resets `ptoCount` when `peerCompletedAddressValidation` holds (preserving it when
-unvalidated); the ack-eliciting control with the same size and ACK timing updates the RTT from a
-first sample and records `firstRttSample`. A valid ACK control and `canSend` boundary controls
-accompany them.
+the RTT estimator unchanged, updates the bounded per-in-flight `ackedAfter` map (at most one
+entry per in-flight packet, so `ackedAfter.length ≤ sent.length`, restricted to remaining
+packets and cleared when none remain), and resets `ptoCount` when
+`peerCompletedAddressValidation` holds (preserving it when unvalidated); the ack-eliciting
+control with the same size and ACK timing updates the RTT from a first sample and records
+`firstRttSample`. Long-trace controls over descending and ascending fresh packet numbers
+(non-increasing packet numbers are allowed) bound the map to one entry per in-flight packet
+regardless of how many send/ACK events occur, and acknowledging the old packet clears the map.
+A valid ACK control and `canSend` boundary controls accompany them.
 -/
 def lossCases : List CheckCase :=
   let rtt4 : RttState :=
@@ -378,7 +411,7 @@ def lossCases : List CheckCase :=
               recoveryStartTime := some 2_000_000, bytesInFlight := 1900 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := [1_996_000, 1_996_000]
+          ackedAfter := [(8, 1_996_000)]
           firstRttSample := some 2_000_000
           peerCompletedAddressValidation := true }
       acked := [p2, p7A]
@@ -408,7 +441,7 @@ def lossCases : List CheckCase :=
               recoveryStartTime := some 2_000_000, bytesInFlight := 800 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := [1_996_000]
+          ackedAfter := [(6, 1_996_000)]
           firstRttSample := some 2_000_000
           peerCompletedAddressValidation := true }
       acked := [p7B]
@@ -438,7 +471,7 @@ def lossCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 0 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := some 200
           peerCompletedAddressValidation := true }
       acked := [p1]
@@ -465,7 +498,7 @@ def lossCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 0 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := none
           peerCompletedAddressValidation := true }
       acked := [pNonAe]
@@ -487,7 +520,7 @@ def lossCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 0 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := some 1000
           peerCompletedAddressValidation := true }
       acked := [pAe]
@@ -520,7 +553,7 @@ def lossCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 2400 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := [300]
+          ackedAfter := [(1, 300), (2, 300)]
           firstRttSample := some 400
           peerCompletedAddressValidation := true }
       acked := [hbP3]
@@ -546,7 +579,7 @@ def lossCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 1200 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := [300]
+          ackedAfter := [(2, 300)]
           firstRttSample := some 400
           peerCompletedAddressValidation := true }
       acked := [hbP1]
@@ -572,7 +605,7 @@ def lossCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 0 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := some 400
           peerCompletedAddressValidation := true }
       acked := [hbP2]
@@ -583,13 +616,15 @@ def lossCases : List CheckCase :=
     | .ok o => o.state
     | .error _ => hbState2
   let otBase : RecoveryState :=
-    { RecoveryState.initial 1200 0 3 with rtt := rtt4, ackedSendTimes := [300, 700] }
+    { RecoveryState.initial 1200 0 3 with rtt := rtt4 }
   let otP1 : SentPacket :=
     { packetNumber := 1, sentAt := 100, size := 1200, ackEliciting := true }
   let otP9 : SentPacket :=
     { packetNumber := 9, sentAt := 500, size := 1200, ackEliciting := true }
   let otSent := (otBase.onPacketSent 1 100 1200 true).onPacketSent 9 500 1200 true
-  let otState := { otSent with largestAcked := some 1, lossTime := some 1_000_100 }
+  let otState :=
+    { otSent with largestAcked := some 1, lossTime := some 1_000_100,
+                  ackedAfter := [(1, 300), (9, 700)] }
   let otExpected : TimeoutOutcome :=
     { state :=
         { rtt := rtt4
@@ -603,12 +638,13 @@ def lossCases : List CheckCase :=
               recoveryStartTime := some 1_000_100, bytesInFlight := 1200 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := [700]
+          ackedAfter := [(9, 700)]
           firstRttSample := none
           peerCompletedAddressValidation := true }
       lost := [otP1]
       probe := false }
-  let otPtoState := { otSent with lossTime := none }
+  let otPtoState :=
+    { otSent with lossTime := none, ackedAfter := [(1, 300), (9, 700)] }
   let otPtoExpected : TimeoutOutcome :=
     { state := { otPtoState with ptoCount := 1 }, lost := [], probe := true }
   expectAck "packet-threshold/mixed" sA expectedA (sA.onAck 2_000_000 ackA false)
@@ -667,24 +703,58 @@ def lossCases : List CheckCase :=
     ++ expectAck "history/prune-on-window-advance" hbSent hbExpected1 hbRes1
     ++ expectAck "history/prune-after-window-advance" hbState1 hbExpected2 hbRes2
     ++ expectAck "history/clear-on-empty-remaining" hbState2 hbExpected3 hbRes3
-    ++ [ checkEq "history/prune-1/ackedSendTimes" [300] hbState1.ackedSendTimes
-       , checkBool "history/prune-1/well-formed"
+    ++ [ checkBool "history/prune-1/well-formed"
            (decide (RecoveryState.WellFormed hbState1))
-       , checkEq "history/prune-2/ackedSendTimes" [300] hbState2.ackedSendTimes
+       , checkEq "history/prune-1/ackedAfter" [(1, 300), (2, 300)] hbState1.ackedAfter
+       , checkBool "history/prune-1/cardinality"
+           (decide (hbState1.ackedAfter.length ≤ hbState1.sent.length))
        , checkBool "history/prune-2/well-formed"
            (decide (RecoveryState.WellFormed hbState2))
-       , checkEq "history/clear/ackedSendTimes" [] hbState3.ackedSendTimes
+       , checkEq "history/prune-2/ackedAfter" [(2, 300)] hbState2.ackedAfter
+       , checkBool "history/prune-2/cardinality"
+           (decide (hbState2.ackedAfter.length ≤ hbState2.sent.length))
        , checkBool "history/clear/well-formed"
            (decide (RecoveryState.WellFormed hbState3))
+       , checkEq "history/clear/ackedAfter" [] hbState3.ackedAfter
        , checkEq "history/timeout-floor-advance" otExpected (otState.onTimeout 1_000_100)
-       , checkEq "history/timeout-floor-advance/ackedSendTimes" [700]
-           (otState.onTimeout 1_000_100).state.ackedSendTimes
+       , checkEq "history/timeout-floor-advance/ackedAfter" [(9, 700)]
+           (otState.onTimeout 1_000_100).state.ackedAfter
        , checkBool "history/timeout-floor-advance/well-formed"
            (decide (RecoveryState.WellFormed (otState.onTimeout 1_000_100).state))
        , checkEq "history/timeout-pto-preserves" otPtoExpected (otPtoState.onTimeout 100)
-       , checkEq "history/timeout-pto-preserves-ackedSendTimes" [300, 700]
-           (otPtoState.onTimeout 100).state.ackedSendTimes
+       , checkEq "history/timeout-pto-preserves-ackedAfter" [(1, 300), (9, 700)]
+           (otPtoState.onTimeout 100).state.ackedAfter
+       , checkEq "bounded/descending/sent" [100]
+           (dState.sent.map SentPacket.packetNumber)
+       , checkEq "bounded/descending/sent-length" 1 dState.sent.length
+       , checkEq "bounded/descending/ackedAfter" [(100, 101)] dState.ackedAfter
+       , checkBool "bounded/descending/cardinality"
+           (decide (dState.ackedAfter.length ≤ dState.sent.length))
+       , checkBool "bounded/descending/well-formed" (decide (RecoveryState.WellFormed dState))
+       , checkEq "bounded/descending/largestAcked" (some 99) dState.largestAcked
+       , checkEq "bounded/ascending/sent" [100000]
+           (aState.sent.map SentPacket.packetNumber)
+       , checkEq "bounded/ascending/ackedAfter" [(100000, 101)] aState.ackedAfter
+       , checkBool "bounded/ascending/cardinality"
+           (decide (aState.ackedAfter.length = 1 ∧ aState.ackedAfter.length ≤ aState.sent.length))
+       , checkBool "bounded/ascending/well-formed" (decide (RecoveryState.WellFormed aState))
+       , checkEq "bounded/ascending/largestAcked" (some 100) aState.largestAcked
        ]
+    ++ (match dState.onAck 1_101
+          { ranges := [{ low := 100, high := 100 }], ackDelay := 0, largestAcked := 100 }
+          false with
+        | .ok o =>
+            [ checkEq "bounded/clear/sent" ([] : List SentPacket) o.state.sent
+            , checkEq "bounded/clear/ackedAfter" [] o.state.ackedAfter
+            , checkBool "bounded/clear/well-formed"
+                (decide (RecoveryState.WellFormed o.state))
+            , checkEq "bounded/clear/acked" [100]
+                (o.acked.map SentPacket.packetNumber)
+            , checkEq "bounded/clear/lost" [] o.lost ]
+        | .error e =>
+            [ { label := "bounded/clear/ok"
+                passed := false
+                detail := s!"expected ok, observed error {reprStr e}" } ])
 
 /-- Scenario 3: PTO, timeout expiry and persistent congestion.
 
@@ -702,13 +772,20 @@ expiry increments `ptoCount` and returns `probe = true` while retaining packets,
 loss time is still in the future; a loss-time expiry removes exactly the timed-out lost packets
 with `probe = false`. Persistent congestion (RFC 9002 §7.6.2/Appendix B.8) requires two lost
 ack-eliciting packets sent strictly after the recorded first RTT sample, no acknowledged packet
-send time strictly between their send times (checked against the retained acknowledged history
-plus the current ACK's newly acknowledged send times), and a send-time span strictly greater than
-three PTO bases including `maxAckDelay`; it collapses the congestion window to
-`2 * maxDatagramSize`, while an equal-duration span or an intervening acknowledged send time
-does not. `ackedSendTimes` is the bounded newest-first retained history: persistent congestion
-is decided before pruning, an entry strictly above `minSentAt remaining` is retained, and the
-list clears when `sent` is empty. A non-lost ACK control accompanies the timer paths.
+send time strictly between their send times (answered by the per-in-flight `ackedAfter` map,
+which includes the current ACK's newly acknowledged send times before the decision), and a
+send-time span strictly greater than three PTO bases including `maxAckDelay`; it collapses the
+congestion window to `2 * maxDatagramSize`, while an equal-duration span or an intervening
+acknowledged send time does not. `ackedAfter` holds at most one `(packetNumber, time)` entry
+per in-flight packet (`ackedAfter.length ≤ sent.length`), in `sent` order, with the minimum
+acknowledged send time strictly after that packet's `sentAt`; `onAck` and loss expiry restrict
+it to the remaining in-flight packets, PTO expiry preserves it, and it clears to `[]` when
+`sent` is empty. Packet numbers are fresh (unique among in-flight packets) and need not be
+strictly increasing, and a new packet's send time is not earlier than any already-acknowledged
+send time. Same-ACK between-acked controls cover a remaining packet whose entry is updated by
+the current ACK, with before and equal-endpoint boundary controls; direct map controls cover
+values equal to, strictly between, and outside the lost endpoints. A non-lost ACK control
+accompanies the timer paths.
 -/
 def ptoPcCases : List CheckCase :=
   let st0 := RecoveryState.initial 1200 25_000_000 3
@@ -732,7 +809,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 0 }
           maxAckDelay := 25_000_000
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := none
           peerCompletedAddressValidation := true }
       acked := [pNonAe]
@@ -784,7 +861,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 0 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := some 200
           peerCompletedAddressValidation := true }
       acked := [prAePacket]
@@ -806,7 +883,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 0 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := some 200
           peerCompletedAddressValidation := false }
       acked := [prAePacket]
@@ -832,7 +909,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 0 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := none
           peerCompletedAddressValidation := true }
       acked := [prNonAePacket]
@@ -854,7 +931,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 0 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := none
           peerCompletedAddressValidation := false }
       acked := [prNonAePacket]
@@ -887,7 +964,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 1200 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := some 300
           peerCompletedAddressValidation := true }
       acked := []
@@ -922,7 +999,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 0 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := some 4000
           peerCompletedAddressValidation := true }
       acked := [prPriorPacket]
@@ -950,18 +1027,19 @@ def ptoPcCases : List CheckCase :=
           sent := []
           largestAcked := some 5
           lossTime := none
-          ackedSendTimes := []
+          ackedAfter := []
           congestion :=
             { maxDatagramSize := 1200, cwnd := cwnd, ssthresh := some 6000,
               recoveryStartTime := some now, bytesInFlight := 0 } }
       lost := lost
       probe := false }
   let ackedBetweenState : RecoveryState :=
-    { pcState2 (some 0) true true tStrict with ackedSendTimes := [1_500_000] }
+    { pcState2 (some 0) true true tStrict with ackedAfter := [(1, 1_500_000)] }
   let ackedBeforeState : RecoveryState :=
-    { pcState2 (some 0) true true tStrict with ackedSendTimes := [0] }
+    { pcState2 (some 0) true true tStrict with ackedAfter := [] }
   let ackedAfterState : RecoveryState :=
-    { pcState2 (some 0) true true tStrict with ackedSendTimes := [4_000_000] }
+    { pcState2 (some 0) true true tStrict with
+        ackedAfter := [(1, 4_000_000), (5, 4_000_000)] }
   let remainingSpanState : RecoveryState :=
     let s := (pcBase (some 0)).onPacketSent 6 1 1200 true
     let s := s.onPacketSent 5 tStrict 1200 true
@@ -977,9 +1055,9 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := some nowStrict, bytesInFlight := 1200 } }
       lost := [mkPkt 5 tStrict true]
       probe := false }
-  let pcPred (first : Option Time) (acked : List Time)
+  let pcPred (first : Option Time) (ackedAfter : List (Nat × Time))
       (lost : List SentPacket) : Bool :=
-    RecoveryState.persistentCongestion rtt4 0 first acked lost
+    RecoveryState.persistentCongestion rtt4 0 first ackedAfter lost
   let maxAdDuration := persistentCongestionDuration rtt4 10_000_000
   let lostStrict := spanLost 1 tStrict true true
   let lostEqual := spanLost 1 tEqual true true
@@ -1005,7 +1083,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := some (tStrict + 4000), bytesInFlight := 0 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := some 0
           peerCompletedAddressValidation := true }
       acked := [mkPkt 10 tStrict true]
@@ -1024,7 +1102,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := some (tEqual + 4000), bytesInFlight := 0 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := some 0
           peerCompletedAddressValidation := true }
       acked := [mkPkt 10 tEqual true]
@@ -1048,7 +1126,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 1200 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := [300]
+          ackedAfter := [(1, 300)]
           firstRttSample := some 1000
           peerCompletedAddressValidation := true }
       acked := [mkPkt 2 300 true]
@@ -1079,7 +1157,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := some 1004, bytesInFlight := 2400 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := [1002]
+          ackedAfter := [(8, 1002)]
           firstRttSample := some 1000
           peerCompletedAddressValidation := true }
       acked := [mkPkt 9 1002 true]
@@ -1095,7 +1173,7 @@ def ptoPcCases : List CheckCase :=
         { hAck2Expected.state with
           sent := []
           lossTime := none
-          ackedSendTimes := []
+          ackedAfter := []
           congestion :=
             { maxDatagramSize := 1200, cwnd := 3600, ssthresh := some 3600,
               recoveryStartTime := some 4_002_838, bytesInFlight := 0 } }
@@ -1120,7 +1198,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 0 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := some 200
           peerCompletedAddressValidation := true }
       acked := [p1]
@@ -1133,7 +1211,7 @@ def ptoPcCases : List CheckCase :=
       9 tStrict 1200 true)
   let rbAck : ReceivedAck :=
     { ranges := [{ low := 2, high := 2 }], ackDelay := 0, largestAcked := 2 }
-  let rbAckExpected (t2 : Time) (times : List Time) : AckOutcome :=
+  let rbAckExpected (t2 : Time) (entries : List (Nat × Time)) : AckOutcome :=
     { state :=
         { rtt := rtt4
           sent := [mkPkt 8 1 true, mkPkt 9 tStrict true]
@@ -1146,7 +1224,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := none, bytesInFlight := 2400 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := times
+          ackedAfter := entries
           firstRttSample := some 0
           peerCompletedAddressValidation := true }
       acked := [mkPkt 2 t2 false]
@@ -1169,7 +1247,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := some nowStrict, bytesInFlight := 0 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := some 0
           peerCompletedAddressValidation := true }
       lost := [mkPkt 8 1 true, mkPkt 9 tStrict true]
@@ -1192,7 +1270,7 @@ def ptoPcCases : List CheckCase :=
               recoveryStartTime := some nowStrict, bytesInFlight := 0 }
           maxAckDelay := 0
           ackDelayExponent := 3
-          ackedSendTimes := []
+          ackedAfter := []
           firstRttSample := some 0
           peerCompletedAddressValidation := true }
       acked := [mkPkt 5 t5 false]
@@ -1201,6 +1279,34 @@ def ptoPcCases : List CheckCase :=
   let caRes100 := (caSent 100).onAck nowStrict caAck false
   let caRes0 := (caSent 0).onAck nowStrict caAck false
   let caResStrict := (caSent tStrict).onAck nowStrict caAck false
+  let sameAckBase (t5 : Time) : RecoveryState :=
+    ((((pcBase (some 0)).onPacketSent 1 1 1200 true).onPacketSent 5 t5 1200 false).onPacketSent
+      4 tStrict 1200 true).onPacketSent 8 50 1200 true
+  let sameAck : ReceivedAck :=
+    { ranges := [{ low := 5, high := 5 }], ackDelay := 0, largestAcked := 5 }
+  let sameAckExpected (t5 : Time) (afterMap : List (Nat × Time)) (cwnd : Nat)
+      (pc : Bool) : AckOutcome :=
+    { state :=
+        { rtt := rtt4
+          sent := [mkPkt 8 50 true]
+          largestSent := some 8
+          largestAcked := some 5
+          lossTime := none
+          ptoCount := 0
+          congestion :=
+            { maxDatagramSize := 1200, cwnd := cwnd, ssthresh := some 6600,
+              recoveryStartTime := some nowStrict, bytesInFlight := 1200 }
+          maxAckDelay := 0
+          ackDelayExponent := 3
+          ackedAfter := afterMap
+          firstRttSample := some 0
+          peerCompletedAddressValidation := true }
+      acked := [mkPkt 5 t5 false]
+      lost := [mkPkt 1 1 true, mkPkt 4 tStrict true]
+      persistentCongestion := pc }
+  let sameAckRes100 := (sameAckBase 100).onAck nowStrict sameAck false
+  let sameAckRes0 := (sameAckBase 0).onAck nowStrict sameAck false
+  let sameAckResStrict := (sameAckBase tStrict).onAck nowStrict sameAck false
   [ checkEq "pto/base-initial" 1_024_000_000
       (RttState.ptoBase RttState.initial 25_000_000)
   , checkEq "pto/initial-count0" 1_024_000_000
@@ -1263,15 +1369,17 @@ def ptoPcCases : List CheckCase :=
   , checkEq "pc/predicate-single-lost" false
       (pcPred (some 0) [] [mkPkt 5 tStrict true])
   , checkEq "pc/predicate-acked-between" false
-      (pcPred (some 0) [1_500_000] lostStrict)
+      (pcPred (some 0) [(1, 1_500_000)] lostStrict)
   , checkEq "pc/predicate-acked-at-endpoint-boundary" true
-      (pcPred (some 0) [1] lostStrict)
+      (pcPred (some 0) [(1, 1)] lostStrict)
+  , checkEq "pc/predicate-acked-at-q-endpoint" true
+      (pcPred (some 0) [(1, tStrict)] lostStrict)
   , checkEq "pc/predicate-acked-strictly-between-boundary" false
-      (pcPred (some 0) [100] lostStrict)
+      (pcPred (some 0) [(1, 100)] lostStrict)
   , checkEq "pc/predicate-acked-before-control" true
-      (pcPred (some 0) [0] lostStrict)
+      (pcPred (some 0) [(1, 0)] lostStrict)
   , checkEq "pc/predicate-acked-after-control" true
-      (pcPred (some 0) [4_000_000] lostStrict)
+      (pcPred (some 0) [(1, 4_000_000)] lostStrict)
   , checkEq "pc/predicate-no-prior-sample" false
       (pcPred none [] lostStrict)
   , checkEq "pc/predicate-endpoint-before-sample" false
@@ -1365,31 +1473,31 @@ def ptoPcCases : List CheckCase :=
   ++ [ checkEq "pc/history-retained-timeout" hTimeoutExpected
         (hAfterAck2.onTimeout 4_002_838) ]
   ++ expectAck "pc/history-retained-between" (rbSent 100)
-      (rbAckExpected 100 [100]) ((rbSent 100).onAck tStrict rbAck false)
-  ++ [ checkEq "pc/history-retained-between/ackedSendTimes" [100]
-         (rbTimeoutState 100).ackedSendTimes
+      (rbAckExpected 100 [(8, 100)]) ((rbSent 100).onAck tStrict rbAck false)
+  ++ [ checkEq "pc/history-retained-between/ackedAfter" [(8, 100)]
+         (rbTimeoutState 100).ackedAfter
      , checkEq "pc/history-retained-between/timeout"
          (rbTimeoutExpected 6600) ((rbTimeoutState 100).onTimeout nowStrict)
-     , checkEq "pc/history-retained-between/timeout-ackedSendTimes" []
-         ((rbTimeoutState 100).onTimeout nowStrict).state.ackedSendTimes
+     , checkEq "pc/history-retained-between/timeout-ackedAfter" []
+         ((rbTimeoutState 100).onTimeout nowStrict).state.ackedAfter
      ]
   ++ expectAck "pc/history-pruned-before" (rbSent 0)
       (rbAckExpected 0 []) ((rbSent 0).onAck tStrict rbAck false)
-  ++ [ checkEq "pc/history-pruned-before/ackedSendTimes" []
-         (rbTimeoutState 0).ackedSendTimes
+  ++ [ checkEq "pc/history-pruned-before/ackedAfter" []
+         (rbTimeoutState 0).ackedAfter
      , checkEq "pc/history-pruned-before/timeout"
          (rbTimeoutExpected 2400) ((rbTimeoutState 0).onTimeout nowStrict)
-     , checkEq "pc/history-pruned-before/timeout-ackedSendTimes" []
-         ((rbTimeoutState 0).onTimeout nowStrict).state.ackedSendTimes
+     , checkEq "pc/history-pruned-before/timeout-ackedAfter" []
+         ((rbTimeoutState 0).onTimeout nowStrict).state.ackedAfter
      ]
   ++ expectAck "pc/history-pruned-at-floor-boundary" (rbSent 1)
       (rbAckExpected 1 []) ((rbSent 1).onAck tStrict rbAck false)
-  ++ [ checkEq "pc/history-pruned-at-floor-boundary/ackedSendTimes" []
-         (rbTimeoutState 1).ackedSendTimes
+  ++ [ checkEq "pc/history-pruned-at-floor-boundary/ackedAfter" []
+         (rbTimeoutState 1).ackedAfter
      , checkEq "pc/history-pruned-at-floor-boundary/timeout"
          (rbTimeoutExpected 2400) ((rbTimeoutState 1).onTimeout nowStrict)
-     , checkEq "pc/history-pruned-at-floor-boundary/timeout-ackedSendTimes" []
-         ((rbTimeoutState 1).onTimeout nowStrict).state.ackedSendTimes
+     , checkEq "pc/history-pruned-at-floor-boundary/timeout-ackedAfter" []
+         ((rbTimeoutState 1).onTimeout nowStrict).state.ackedAfter
      ]
   ++ expectAck "pc/history-current-ack-between" (caSent 100)
       (caAckExpected 100 6600 false) caRes100
@@ -1397,18 +1505,36 @@ def ptoPcCases : List CheckCase :=
       (caAckExpected 0 2400 true) caRes0
   ++ expectAck "pc/history-current-ack-endpoint-control" (caSent tStrict)
       (caAckExpected tStrict 2400 true) caResStrict
-  ++ [ checkEq "pc/history-current-ack-between/ackedSendTimes" []
+  ++ expectAck "same-ack/between-updates-remaining" (sameAckBase 100)
+      (sameAckExpected 100 [(8, 100)] 6600 false) sameAckRes100
+  ++ expectAck "same-ack/before-control" (sameAckBase 0)
+      (sameAckExpected 0 [] 2400 true) sameAckRes0
+  ++ expectAck "same-ack/equal-boundary-control" (sameAckBase tStrict)
+      (sameAckExpected tStrict [(8, tStrict)] 2400 true) sameAckResStrict
+  ++ [ checkEq "pc/history-current-ack-between/ackedAfter" []
          (match caRes100 with
-          | .ok o => o.state.ackedSendTimes
-          | .error _ => [999])
-     , checkEq "pc/history-current-ack-pruned-control/ackedSendTimes" []
+          | .ok o => o.state.ackedAfter
+          | .error _ => [(999, 999)])
+     , checkEq "pc/history-current-ack-pruned-control/ackedAfter" []
          (match caRes0 with
-          | .ok o => o.state.ackedSendTimes
-          | .error _ => [999])
-     , checkEq "pc/history-current-ack-endpoint-control/ackedSendTimes" []
+          | .ok o => o.state.ackedAfter
+          | .error _ => [(999, 999)])
+     , checkEq "pc/history-current-ack-endpoint-control/ackedAfter" []
          (match caResStrict with
-          | .ok o => o.state.ackedSendTimes
-          | .error _ => [999])
+          | .ok o => o.state.ackedAfter
+          | .error _ => [(999, 999)])
+     , checkEq "same-ack/between-updates-remaining/ackedAfter" [(8, 100)]
+         (match sameAckRes100 with
+          | .ok o => o.state.ackedAfter
+          | .error _ => [(999, 999)])
+     , checkEq "same-ack/before-control/ackedAfter" []
+         (match sameAckRes0 with
+          | .ok o => o.state.ackedAfter
+          | .error _ => [(999, 999)])
+     , checkEq "same-ack/equal-boundary-control/ackedAfter" [(8, tStrict)]
+         (match sameAckResStrict with
+          | .ok o => o.state.ackedAfter
+          | .error _ => [(999, 999)])
      ]
 
 /-- Scenario 4: NewReno congestion-window transitions.
