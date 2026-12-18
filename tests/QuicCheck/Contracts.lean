@@ -9,6 +9,7 @@ import QuicCheck.Contracts.StreamReceive
 import QuicCheck.Contracts.StreamFlow
 import QuicCheck.Contracts.Crypto
 import QuicCheck.Contracts.Keys
+import QuicCheck.Contracts.Protection
 
 /-!
 # Registered behavior contract groups
@@ -23,7 +24,7 @@ namespace Contracts
 def groups : List CheckGroup :=
   Varint.groups ++ PacketNumber.groups ++ StreamId.groups ++ Packet.groups
     ++ Frame.groups ++ TransportParams.groups ++ StreamSend.groups ++ StreamReceive.groups
-    ++ StreamFlow.groups ++ Crypto.groups ++ Keys.groups
+    ++ StreamFlow.groups ++ Crypto.groups ++ Keys.groups ++ Protection.groups
 
 end Contracts
 end QuicCheck
