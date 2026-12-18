@@ -41,6 +41,7 @@ inductive StreamError where
   | streamLimitExceeded
   | finalSizeMismatch
   | streamIdBoundExceeded
+  | offsetOutOfRange
   deriving Repr, DecidableEq, BEq
 
 end Quic

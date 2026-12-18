@@ -20,6 +20,9 @@ data or reset transition.
 `RecvData.consumeFrame_spec` states that consuming a frame through the stream-data boundary
 accepts exactly a STREAM frame whose stream ID matches the target stream and whose payload,
 offset, and FIN transition `receiveData` accepts.
+`SendStream.produceStreamFrame_spec` states that an accepted STREAM frame production carries
+the sender's stream ID, pre-send offset, payload, and FIN flag, stays below the 62-bit offset
+bound, and advances the sender exactly as `SendStream.send` does.
 -/
 
 namespace Quic
@@ -485,6 +488,35 @@ theorem RecvData.consumeFrame_spec
   | connectionCloseApp errorCode reason => simp [RecvData.consumeFrame]
   | handshakeDone => simp [RecvData.consumeFrame]
 
+theorem SendStream.produceStreamFrame_spec
+    (s s' : SendStream) (sid : StreamId) (data : Bytes) (fin : Bool) (f : Frame)
+    (h : SendStream.produceStreamFrame s sid data fin = .ok (f, s')) :
+    (∃ off : Varint, f = .stream sid.toVarint off fin data ∧ off.value = s.nextOffset)
+      ∧ s.nextOffset < 2 ^ 62
+      ∧ SendStream.send s data.length fin = .ok s'
+      ∧ s'.nextOffset = s.nextOffset + data.length
+      ∧ s'.nextOffset ≤ s'.maxData
+      ∧ (fin = true → s'.state = .sent ∧ s'.finalSize = some s'.nextOffset)
+      ∧ (fin = false → s'.finalSize = s.finalSize) := by
+  unfold SendStream.produceStreamFrame at h
+  by_cases hlt : s.nextOffset < 2 ^ 62
+  · simp only [hlt, dite_true] at h
+    cases hsend : SendStream.send s data.length fin with
+    | error e =>
+        simp only [hsend] at h
+        cases h
+    | ok s0 =>
+        simp only [hsend] at h
+        simp only [Except.ok.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨hf, hs⟩
+        subst hs
+        have hspec := SendStream.send_spec s s0 data.length fin hsend
+        rcases hspec with ⟨hnext, hlimit, _, hfin, hno⟩
+        exact ⟨⟨⟨s.nextOffset, hlt⟩, hf.symm, rfl⟩, hlt, rfl, hnext, hlimit,
+          hfin, hno⟩
+  · simp only [hlt, dite_false] at h
+    cases h
+
 example : (RecvData.initial 10).Invariant := by
   simp [RecvData.Invariant, RecvData.initial]
 
@@ -584,8 +616,58 @@ example :
       some .invalidTransition := by
   decide
 
+private def produceSend : SendStream :=
+  { state := .send, nextOffset := 5, finalSize := none, maxData := 10, resetCode := none }
+
+private def streamFrameSummary (s : SendStream) (sid : StreamId) (data : Bytes)
+    (fin : Bool) : Option (Frame × SendState × Nat × Option Nat) :=
+  match SendStream.produceStreamFrame s sid data fin with
+  | .ok (f, s') => some (f, s'.state, s'.nextOffset, s'.finalSize)
+  | .error _ => none
+
+private def streamFrameError (s : SendStream) (sid : StreamId) (data : Bytes)
+    (fin : Bool) : Option StreamError :=
+  match SendStream.produceStreamFrame s sid data fin with
+  | .ok _ => none
+  | .error e => some e
+
+example :
+    streamFrameSummary produceSend ⟨0, by decide⟩ [0xaa, 0xbb] true =
+      some (.stream ⟨0, by decide⟩ ⟨5, by decide⟩ true [0xaa, 0xbb], .sent, 7, some 7) := by
+  decide
+
+example :
+    streamFrameError produceSend ⟨0, by decide⟩
+      [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff] false =
+        some .flowControlExceeded := by
+  decide
+
+example :
+    streamFrameError
+      { state := .sent, nextOffset := 5, finalSize := some 5, maxData := 10, resetCode := none }
+      ⟨0, by decide⟩ [0xaa] false =
+        some .invalidTransition := by
+  decide
+
+example :
+    streamFrameError
+      { state := .reset, nextOffset := 5, finalSize := some 5, maxData := 10,
+        resetCode := some ⟨1, by decide⟩ }
+      ⟨0, by decide⟩ [0xaa] false =
+        some .invalidTransition := by
+  decide
+
+example :
+    streamFrameError
+      { state := .send, nextOffset := 2 ^ 62, finalSize := none, maxData := 2 ^ 62,
+        resetCode := none }
+      ⟨0, by decide⟩ [] false =
+        some .offsetOutOfRange := by
+  decide
+
 #print axioms RecvData.receiveData_spec
 #print axioms RecvData.receiveReset_spec
 #print axioms RecvData.consumeFrame_spec
+#print axioms SendStream.produceStreamFrame_spec
 
 end Quic

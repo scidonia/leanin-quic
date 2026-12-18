@@ -25,6 +25,11 @@ already-established contiguous prefix.
 a mismatched stream ID with `.invalidTransition`. `StreamId.toVarint` maps a stream ID's bounded
 62-bit value to its canonical `Varint`.
 
+`SendStream.produceStreamFrame` produces a STREAM frame carrying the sender's stream ID,
+current send offset, payload, and FIN flag while advancing the sender through
+`SendStream.send`. An offset at or above `2^62` is refused with `.offsetOutOfRange`, and any
+refusal changes nothing.
+
 Every operation returns `Except StreamError ...`; a refusal carries no state and therefore leaves
 the caller's value unchanged.
 -/
@@ -151,5 +156,24 @@ def consumeFrame (sid : StreamId) (d : RecvData) (f : Frame) :
   | _ => .error .invalidTransition
 
 end RecvData
+
+namespace SendStream
+
+/-- Produce a STREAM frame for `sid` carrying `data` and FIN flag `fin` from sender `s`.
+
+The sender's current offset must fit a 62-bit varint; otherwise production is refused with
+`.offsetOutOfRange`. On success the transition is `SendStream.send s data.length fin`, and the
+returned frame carries `sid.toVarint`, the pre-send offset, `fin`, and `data` together with the
+updated sender state. A refusal carries no state. -/
+def produceStreamFrame (s : SendStream) (sid : StreamId) (data : Bytes) (fin : Bool) :
+    Except StreamError (Frame × SendStream) :=
+  if h : s.nextOffset < 2 ^ 62 then
+    match SendStream.send s data.length fin with
+    | .error e => .error e
+    | .ok s' => .ok (.stream sid.toVarint ⟨s.nextOffset, h⟩ fin data, s')
+  else
+    .error .offsetOutOfRange
+
+end SendStream
 
 end Quic

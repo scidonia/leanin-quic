@@ -421,6 +421,200 @@ def wireCases : List CheckCase :=
       (decodeThenConsume sid4 fresh [0x01])
   ]
 
+private def sender (state : SendState) (nextOffset : Nat) (finalSize : Option Nat)
+    (maxData : Nat) (resetCode : Option Varint) : SendStream :=
+  { state, nextOffset, finalSize, maxData, resetCode }
+
+private def produceTwo (s : SendStream) (sid : StreamId) (data1 : Bytes) (fin1 : Bool)
+    (data2 : Bytes) (fin2 : Bool) : Except StreamError (Frame × Frame × SendStream) :=
+  match SendStream.produceStreamFrame s sid data1 fin1 with
+  | .error e => .error e
+  | .ok (f1, s1) =>
+      match SendStream.produceStreamFrame s1 sid data2 fin2 with
+      | .error e => .error e
+      | .ok (f2, s2) => .ok (f1, f2, s2)
+
+private def refuseThenProduce (s : SendStream) (sid : StreamId) (data1 : Bytes) (fin1 : Bool)
+    (data2 : Bytes) (fin2 : Bool) : Option (StreamError × Frame × SendStream) :=
+  match SendStream.produceStreamFrame s sid data1 fin1 with
+  | .ok _ => none
+  | .error e =>
+      match SendStream.produceStreamFrame s sid data2 fin2 with
+      | .ok (f, s') => some (e, f, s')
+      | .error _ => none
+
+private def produceThenEncode (s : SendStream) (sid : StreamId) (data : Bytes) (fin : Bool) :
+    Except StreamError (Except CodecError Bytes × SendStream) :=
+  match SendStream.produceStreamFrame s sid data fin with
+  | .error e => .error e
+  | .ok (f, s') => .ok (encodeFrame f, s')
+
+private def produceThenEncodeDecode (s : SendStream) (sid : StreamId) (data : Bytes)
+    (fin : Bool) : Except StreamError (Except CodecError (Frame × Bytes) × SendStream) :=
+  match SendStream.produceStreamFrame s sid data fin with
+  | .error e => .error e
+  | .ok (f, s') =>
+      match encodeFrame f with
+      | .error e => .ok (.error e, s')
+      | .ok bs =>
+          match decodeFrame bs with
+          | .error e => .ok (.error e, s')
+          | .ok parsed => .ok (.ok parsed, s')
+
+/-- Scenario 7: STREAM frame production from a send stream.
+
+`SendStream.produceStreamFrame` returns a `.stream` frame carrying the sender's stream ID,
+pre-send offset, payload and FIN flag while advancing the sender through `SendStream.send`; FIN
+enters `.sent` with `finalSize := some nextOffset`, non-FIN stays open in `.send` and preserves
+any existing final size, and zero-length, exact-limit, chained and near-bound productions bind
+the full frame and sender structures.
+-/
+def produceCases : List CheckCase :=
+  let readyZero := sender .ready 0 none 10 none
+  let openSender := sender .send 5 none 10 none
+  [ checkEq "produce/ready-data"
+      (.ok (.stream (v 0 (by decide)) (v 0 (by decide)) false [0xaa, 0xbb],
+        sender .send 2 none 10 none))
+      (SendStream.produceStreamFrame readyZero sid0 [0xaa, 0xbb] false)
+  , checkEq "produce/send-offset-data"
+      (.ok (.stream (v 4 (by decide)) (v 5 (by decide)) false [0xcc],
+        sender .send 6 none 10 none))
+      (SendStream.produceStreamFrame openSender sid4 [0xcc] false)
+  , checkEq "produce/send-offset-fin"
+      (.ok (.stream (v 4 (by decide)) (v 5 (by decide)) true [0xaa, 0xbb],
+        sender .sent 7 (some 7) 10 none))
+      (SendStream.produceStreamFrame openSender sid4 [0xaa, 0xbb] true)
+  , checkEq "produce/zero-length-fin"
+      (.ok (.stream (v 0 (by decide)) (v 0 (by decide)) true [],
+        sender .sent 0 (some 0) 10 none))
+      (SendStream.produceStreamFrame readyZero sid0 [] true)
+  , checkEq "produce/zero-length-open"
+      (.ok (.stream (v 4 (by decide)) (v 5 (by decide)) false [],
+        sender .send 5 none 10 none))
+      (SendStream.produceStreamFrame openSender sid4 [] false)
+  , checkEq "produce/exact-limit"
+      (.ok (.stream (v 4 (by decide)) (v 5 (by decide)) false
+        [0x01, 0x02, 0x03, 0x04, 0x05], sender .send 10 none 10 none))
+      (SendStream.produceStreamFrame openSender sid4 [0x01, 0x02, 0x03, 0x04, 0x05] false)
+  , checkEq "produce/exact-limit-fin"
+      (.ok (.stream (v 4 (by decide)) (v 5 (by decide)) true
+        [0x01, 0x02, 0x03, 0x04, 0x05], sender .sent 10 (some 10) 10 none))
+      (SendStream.produceStreamFrame openSender sid4 [0x01, 0x02, 0x03, 0x04, 0x05] true)
+  , checkEq "produce/no-fin-preserves-final-size"
+      (.ok (.stream (v 0 (by decide)) (v 0 (by decide)) false [0xaa, 0xbb, 0xcc],
+        sender .send 3 (some 3) 10 none))
+      (SendStream.produceStreamFrame (sender .ready 0 (some 3) 10 none) sid0
+        [0xaa, 0xbb, 0xcc] false)
+  , checkEq "produce/chained-open-then-fin"
+      (.ok (.stream (v 0 (by decide)) (v 0 (by decide)) false [0xaa, 0xbb, 0xcc],
+        .stream (v 0 (by decide)) (v 3 (by decide)) true [0xdd, 0xee],
+        sender .sent 5 (some 5) 10 none))
+      (produceTwo readyZero sid0 [0xaa, 0xbb, 0xcc] false [0xdd, 0xee] true)
+  , checkEq "produce/near-bound-advance"
+      (.ok (.stream (v 4 (by decide)) (v (2 ^ 62 - 2) (by decide)) false [0x01, 0x02],
+        sender .send (2 ^ 62) none (2 ^ 62) none))
+      (SendStream.produceStreamFrame (sender .send (2 ^ 62 - 2) none (2 ^ 62) none) sid4
+        [0x01, 0x02] false)
+  ]
+
+/-- Scenario 8: STREAM frame production refusals with valid controls.
+
+Production refuses over-limit payloads with `.flowControlExceeded`, terminal sender states
+(`.sent`, `.reset`, `.data`) with `.invalidTransition`, and a sender offset at or above `2^62`
+with `.offsetOutOfRange` before any send transition; valid controls in the same group produce
+from the same sender forms, show a refused sender remains unchanged and usable, and show
+immediately below-bound production accepted.
+-/
+def produceRefusalCases : List CheckCase :=
+  let openSender := sender .send 5 none 10 none
+  let sent := sender .sent 5 (some 5) 10 none
+  let rst := sender .reset 5 (some 5) 10 (some (v 1 (by decide)))
+  let dataRecvd := sender .data 5 (some 5) 10 none
+  let boundSender := sender .send (2 ^ 62) none (2 ^ 62 + 5) none
+  let belowBound := sender .send (2 ^ 62 - 1) none (2 ^ 62 - 1) none
+  [ checkEq "produce/over-limit" (.error .flowControlExceeded)
+      (SendStream.produceStreamFrame openSender sid0
+        [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff] false)
+  , checkEq "produce/over-limit-fin" (.error .flowControlExceeded)
+      (SendStream.produceStreamFrame openSender sid0
+        [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff] true)
+  , checkEq "produce/over-limit-ready" (.error .flowControlExceeded)
+      (SendStream.produceStreamFrame (sender .ready 0 none 2 none) sid4
+        [0xaa, 0xbb, 0xcc] false)
+  , checkEq "produce/after-fin" (.error .invalidTransition)
+      (SendStream.produceStreamFrame sent sid0 [0xaa] false)
+  , checkEq "produce/after-fin-zero-length" (.error .invalidTransition)
+      (SendStream.produceStreamFrame sent sid0 [] true)
+  , checkEq "produce/after-reset" (.error .invalidTransition)
+      (SendStream.produceStreamFrame rst sid0 [0xaa] false)
+  , checkEq "produce/after-data-recv" (.error .invalidTransition)
+      (SendStream.produceStreamFrame dataRecvd sid4 [0xaa] false)
+  , checkEq "produce/offset-bound-exact" (.error .offsetOutOfRange)
+      (SendStream.produceStreamFrame (sender .send (2 ^ 62) none (2 ^ 62) none) sid0 [] false)
+  , checkEq "produce/offset-bound-data" (.error .offsetOutOfRange)
+      (SendStream.produceStreamFrame boundSender sid4 [0xaa] false)
+  , checkEq "produce/offset-bound-fin" (.error .offsetOutOfRange)
+      (SendStream.produceStreamFrame boundSender sid0 [0xaa] true)
+  , checkEq "produce/offset-bound-above" (.error .offsetOutOfRange)
+      (SendStream.produceStreamFrame (sender .send (2 ^ 62 + 1) none (2 ^ 62 + 5) none) sid0
+        [] false)
+  , checkEq "produce/offset-bound-terminal-precedence" (.error .offsetOutOfRange)
+      (SendStream.produceStreamFrame
+        (sender .sent (2 ^ 62) (some (2 ^ 62)) (2 ^ 62) none) sid0 [] false)
+  , -- Valid controls paired with the refusals in the same group.
+    checkEq "control/open-accepted"
+      (.ok (.stream (v 0 (by decide)) (v 5 (by decide)) false [0xaa],
+        sender .send 6 none 10 none))
+      (SendStream.produceStreamFrame openSender sid0 [0xaa] false)
+  , checkEq "control/refused-sender-still-accepts"
+      (some (.flowControlExceeded,
+        .stream (v 0 (by decide)) (v 5 (by decide)) false [0xaa],
+        sender .send 6 none 10 none))
+      (refuseThenProduce openSender sid0 [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff] false
+        [0xaa] false)
+  , checkEq "control/offset-below-bound"
+      (.ok (.stream (v 0 (by decide)) (v (2 ^ 62 - 1) (by decide)) false [],
+        sender .send (2 ^ 62 - 1) none (2 ^ 62 - 1) none))
+      (SendStream.produceStreamFrame belowBound sid0 [] false)
+  , checkEq "control/exact-limit-ready"
+      (.ok (.stream (v 4 (by decide)) (v 0 (by decide)) false [0xaa, 0xbb],
+        sender .send 2 none 2 none))
+      (SendStream.produceStreamFrame (sender .ready 0 none 2 none) sid4 [0xaa, 0xbb] false)
+  ]
+
+/-- Scenario 9: produced STREAM frames encode to canonical wire bytes and decode back.
+
+A frame produced by `SendStream.produceStreamFrame` encodes through `Frame.encodeFrame` to the
+exact canonical QUIC STREAM wire bytes (LEN always set, OFF and Offset present exactly when the
+offset is non-zero, FIN bit set for FIN) and decodes through `Frame.decodeFrame` back to the
+exact produced frame with an empty suffix, with the updated `SendStream` bound alongside.
+-/
+def produceWireCases : List CheckCase :=
+  let readyZero := sender .ready 0 none 10 none
+  let openSender := sender .send 5 none 10 none
+  [ checkEq "produce-wire/encode-off-fin"
+      (.ok (.ok [0x0f, 0x04, 0x05, 0x02, 0xaa, 0xbb],
+        sender .sent 7 (some 7) 10 none))
+      (produceThenEncode openSender sid4 [0xaa, 0xbb] true)
+  , checkEq "produce-wire/decode-roundtrip-off-fin"
+      (.ok (.ok (.stream (v 4 (by decide)) (v 5 (by decide)) true [0xaa, 0xbb], []),
+        sender .sent 7 (some 7) 10 none))
+      (produceThenEncodeDecode openSender sid4 [0xaa, 0xbb] true)
+  , checkEq "produce-wire/encode-off-zero"
+      (.ok (.ok [0x0a, 0x00, 0x02, 0xaa, 0xbb], sender .send 2 none 10 none))
+      (produceThenEncode readyZero sid0 [0xaa, 0xbb] false)
+  , checkEq "produce-wire/encode-off-zero-fin"
+      (.ok (.ok [0x0b, 0x04, 0x02, 0x11, 0x22], sender .sent 2 (some 2) 10 none))
+      (produceThenEncode readyZero sid4 [0x11, 0x22] true)
+  , checkEq "produce-wire/encode-zero-length-fin"
+      (.ok (.ok [0x0b, 0x00, 0x00], sender .sent 0 (some 0) 10 none))
+      (produceThenEncode readyZero sid0 [] true)
+  , checkEq "produce-wire/decode-roundtrip-zero-fin"
+      (.ok (.ok (.stream (v 0 (by decide)) (v 0 (by decide)) true [], []),
+        sender .sent 0 (some 0) 10 none))
+      (produceThenEncodeDecode readyZero sid0 [] true)
+  ]
+
 def groups : List CheckGroup :=
   [ { name := "contract/streamdata/reassembly", cases := reassemblyCases }
   , { name := "contract/streamdata/final-size", cases := finalSizeCases }
@@ -428,6 +622,9 @@ def groups : List CheckGroup :=
   , { name := "contract/streamdata/to-varint", cases := toVarintCases }
   , { name := "contract/streamdata/consume", cases := consumeCases }
   , { name := "contract/streamdata/consume-wire", cases := wireCases }
+  , { name := "contract/streamdata/produce", cases := produceCases }
+  , { name := "contract/streamdata/produce-refusal", cases := produceRefusalCases }
+  , { name := "contract/streamdata/produce-wire", cases := produceWireCases }
   ]
 
 end StreamData
