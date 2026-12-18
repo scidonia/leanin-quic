@@ -20,17 +20,19 @@ which of the two ran.
 - `lake build` builds the `Quic` library: root module `Quic` plus every module under `Quic/`.
   Everything under `tests/` and `packages/` stays out of the default target.
 - The runnable check executable is not part of the default target: run
-  `nix develop "path:$PWD" -c lake exe quic-check` (67 groups, 1271 cases at Milestone 1).
+  `nix develop "path:$PWD" -c lake exe quic-check` (92 groups, 1580 cases).
 - `lake build` and `quic-check` are coding and check evidence only: neither performs a packet
   exchange, handshake, operational connection, or peer behavior, and neither exercises a socket.
-- Status: Milestone 1 delivers the pure, FFI-free Q1 wire core (variable-length integers,
+- Status: the pure, FFI-free core delivers the Q1 wire layer (variable-length integers,
   packet-number encoding and reconstruction, long and short packet headers, frames, transport
-  parameters) and the Q3 stream/flow core (stream IDs, sending and receiving state machines,
-  flow-control accounting), with 9 proof modules and 15 kernel-checked theorem declarations
-  under `Quic/Proof/` and the runnable `quic-check` executable under `tests/` (67 groups, 1271
-  cases). Packet protection (Q2), the connection engine (Q4), recovery (Q5), the LeanIn carrier
-  (Q6, `packages/quic-leanin`), and the TLS adapter are not yet built and remain planned;
-  HTTP/3 stays in `sc-http-lean`.
+  parameters) and the Q3 stream/flow layer (stream IDs, sending and receiving state machines,
+  flow-control accounting, receive-side stream-data reassembly with final-size consistency
+  across FIN and RESET_STREAM, STREAM frame consumption and production, and `MAX_STREAMS`
+  credit), with 10 proof modules and 23 kernel-checked theorem declarations under `Quic/Proof/`
+  and the runnable `quic-check` executable under `tests/` (92 groups, 1580 cases). Packet
+  protection (Q2), the connection engine (Q4), recovery (Q5), the LeanIn carrier (Q6,
+  `packages/quic-leanin`), and the TLS adapter are not yet built and remain planned; HTTP/3
+  stays in `sc-http-lean`.
 
 ## Proofs
 

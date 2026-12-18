@@ -1,15 +1,17 @@
 # A QUIC stack for Lean — exploration, layering, and upstream requirements
 
-Status: Milestone 1 delivers the pure, FFI-free Q1 wire core (variable-length integers,
+Status: the pure, FFI-free core delivers the Q1 wire core (variable-length integers,
 packet-number encoding and reconstruction, long and short packet headers, frames, transport
 parameters) and the Q3 stream/flow core (stream IDs, sending and receiving state machines,
-flow-control accounting), with 9 proof modules and 15 kernel-checked theorem declarations under
-`Quic/Proof/` plus the runnable `quic-check` executable (67 groups, 1271 cases) under `tests/`.
-Packet protection (Q2), the connection engine (Q4), recovery (Q5), the LeanIn carrier (Q6,
-`packages/quic-leanin`), and the TLS adapter are not yet built and remain planned; HTTP/3 stays
-in `sc-http-lean`. This note records what building leanin-quic takes: what QUIC requires, what
-"verified" should mean here, how the pure core and the LeanIn carrier split, the support needed
-from sibling repositories, and a proposed order of work.
+flow-control accounting, receive-side stream-data reassembly with final-size consistency across
+FIN and RESET_STREAM, STREAM frame consumption and production, and `MAX_STREAMS` credit), with
+10 proof modules and 23 kernel-checked theorem declarations under `Quic/Proof/` plus the
+runnable `quic-check` executable (92 groups, 1580 cases) under `tests/`. Packet protection (Q2),
+the connection engine (Q4), recovery (Q5), the LeanIn carrier (Q6, `packages/quic-leanin`), and
+the TLS adapter are not yet built and remain planned; HTTP/3 stays in `sc-http-lean`. This note
+records what building leanin-quic takes: what QUIC requires, what "verified" should mean here,
+how the pure core and the LeanIn carrier split, the support needed from sibling repositories,
+and a proposed order of work.
 
 Revisions this note was measured against:
 
@@ -186,8 +188,9 @@ modules, each arriving with its own vectors and theorems:
   `randomBytes`) plus QUIC's key derivation, nonce construction, key phases and usage limits.
   The interface is a structure of functions, so the core carries no FFI dependency and tests can
   inject deterministic primitives.
-- `Quic.Stream`: stream ID allocation, sending/receiving state machines, per-stream and
-  connection flow control, reset and stop-sending decisions.
+- `Quic.Stream`: stream ID allocation, sending/receiving state machines, receive-side
+  reassembly and final-size consistency, STREAM frame consumption and production, per-stream and
+  connection flow control, `MAX_STREAMS` credit, reset and stop-sending decisions.
 - `Quic.Connection`: the pure engine. Its boundary is an event/action step function — events
   are received datagrams, timer expiries, a TLS handshake result, and caller requests; actions
   are datagrams to send, timers to arm, stream events to deliver, and a connection close. Time

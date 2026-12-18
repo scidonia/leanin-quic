@@ -3,16 +3,18 @@
 A Lean 4 QUIC stack: a runtime-free QUIC protocol core intended to be machine-checked, with a
 carrier package planned to run it on LeanIn's UDP datagram socket.
 
-Status: Milestone 1 delivers the pure, FFI-free QUIC core: the Q1 wire layer (variable-length
-integers, packet-number encoding and reconstruction, long and short packet headers, frames,
-transport parameters) and the Q3 stream/flow layer (stream IDs, sending and receiving state
-machines, flow-control accounting). It contains 9 proof modules with 15 kernel-checked theorem
-declarations under `Quic/Proof/`, and the runnable `quic-check` executable under `tests/` covers
-67 groups and 1271 cases. Packet protection (Q2), the connection engine (Q4), recovery (Q5), the
-LeanIn carrier (Q6, `packages/quic-leanin`), and the TLS adapter are not yet built and remain
-planned. HTTP/3 stays in `sc-http-lean`. `ROADMAP.md` records the exploration: what QUIC
-requires, what "verified" should mean here, the proposed layering, the upstream support needed
-from `leanin`, `sc-tls-lean`, `sc-crypto-lean` and `sc-http-lean`, and the order of work.
+Status: the pure, FFI-free QUIC core delivers the Q1 wire layer (variable-length integers,
+packet-number encoding and reconstruction, long and short packet headers, frames, transport
+parameters) and the Q3 stream/flow layer (stream IDs, sending and receiving state machines,
+flow-control accounting, receive-side stream-data reassembly with final-size consistency across
+FIN and RESET_STREAM, STREAM frame consumption and production, and `MAX_STREAMS` credit). It
+contains 10 proof modules with 23 kernel-checked theorem declarations under `Quic/Proof/`, and
+the runnable `quic-check` executable under `tests/` covers 92 groups and 1580 cases. Packet
+protection (Q2), the connection engine (Q4), recovery (Q5), the LeanIn carrier (Q6,
+`packages/quic-leanin`), and the TLS adapter are not yet built and remain planned. HTTP/3 stays
+in `sc-http-lean`. `ROADMAP.md` records the exploration: what QUIC requires, what "verified"
+should mean here, the proposed layering, the upstream support needed from `leanin`,
+`sc-tls-lean`, `sc-crypto-lean` and `sc-http-lean`, and the order of work.
 
 ## Intended shape
 
@@ -35,7 +37,7 @@ nix develop "path:$PWD" -c lake exe quic-check
 ```
 
 `lake build` builds the pure `Quic` library, the only default target. `quic-check` is the
-runnable check executable under `tests/` (67 groups, 1271 cases); it is not part of the default
+runnable check executable under `tests/` (92 groups, 1580 cases); it is not part of the default
 target, and test and carrier sources stay out of it. Carrier packages remain planned. See
 `ROADMAP.md` for the planned layout and `AGENTS.md` for the repository's build and proof
 decisions.
