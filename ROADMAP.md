@@ -1,11 +1,16 @@
 # A QUIC stack for Lean — exploration, layering, and upstream requirements
 
-Status: Milestone 1 delivers the pure, FFI-free Q1 wire core (variable-length integers,
+Status: the pure, FFI-free core delivers the Q1 wire core (variable-length integers,
 packet-number encoding and reconstruction, long and short packet headers, frames, transport
-parameters) and the Q3 stream/flow core (stream IDs, sending and receiving state machines,
-flow-control accounting), with 9 proof modules and 15 kernel-checked theorem declarations under
-`Quic/Proof/` plus the runnable `quic-check` executable (67 groups, 1271 cases) under `tests/`.
-Packet protection (Q2), the connection engine (Q4), recovery (Q5), the LeanIn carrier (Q6,
+parameters), the Q2 packet-protection layer (caller-supplied crypto primitive interface,
+initial-secret and TLS-secret key schedule, nonce construction, AEAD seal/open, header
+protection, key update, and key-phase and usage limits for AES-128-GCM and ChaCha20-Poly1305;
+AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry with its Appendix A.4
+integrity vectors is deferred), and the Q3 stream/flow core (stream IDs, sending and receiving
+state machines, flow-control accounting), with 12 proof modules and 25 kernel-checked theorem
+declarations under `Quic/Proof/` plus the runnable `quic-check` executable (91 groups, 1617
+cases, including RFC 9001 Appendix A.1/A.2/A.3/A.5 vectors and packet-protection behavior
+contracts) under `tests/`. The connection engine (Q4), recovery (Q5), the LeanIn carrier (Q6,
 `packages/quic-leanin`), and the TLS adapter are not yet built and remain planned; HTTP/3 stays
 in `sc-http-lean`. This note records what building leanin-quic takes: what QUIC requires, what
 "verified" should mean here, how the pure core and the LeanIn carrier split, the support needed
@@ -182,10 +187,16 @@ modules, each arriving with its own vectors and theorems:
   layer that produced it.
 - `Quic.Varint`, `Quic.Packet`, `Quic.Frame`, `Quic.TransportParams`: wire syntax and typed
   codecs; no I/O.
-- `Quic.Crypto`: the primitive interface (`hkdfExpandLabel`, `seal`, `open`, `headerMask`,
-  `randomBytes`) plus QUIC's key derivation, nonce construction, key phases and usage limits.
-  The interface is a structure of functions, so the core carries no FFI dependency and tests can
-  inject deterministic primitives.
+- `Quic.Crypto`, `Quic.Keys`, `Quic.Protection`: the caller-supplied primitive interface
+  (`CryptoPrimitives`: `hkdfExtract`, `hkdfExpandLabel`, `aeadSeal`, `aeadOpen`, `headerMask`)
+  and `AeadAlgorithm` sizes and usage limits for AES-128-GCM and ChaCha20-Poly1305; the
+  initial-secret and TLS-secret key schedule and key update, nonce construction, AEAD seal/open,
+  header-protection apply/remove, and key-phase and integrity limit state. The interface is a
+  structure of pure functions, so the core carries no `IO` or FFI dependency and tests can
+  inject deterministic primitives. `randomBytes` is deliberately absent: no packet-protection
+  operation uses randomness, and connection-ID and token randomness is deferred to the
+  connection-layer work. AES-256-GCM/`TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry
+  with its Appendix A.4 integrity vectors remains deferred.
 - `Quic.Stream`: stream ID allocation, sending/receiving state machines, per-stream and
   connection flow control, reset and stop-sending decisions.
 - `Quic.Connection`: the pure engine. Its boundary is an event/action step function — events
