@@ -1,15 +1,41 @@
 # A QUIC stack for Lean — exploration, layering, and upstream requirements
 
-Status: Milestone 1 delivers the pure, FFI-free Q1 wire core (variable-length integers,
+Status: the pure, FFI-free core delivers the Q1 wire core (variable-length integers,
 packet-number encoding and reconstruction, long and short packet headers, frames, transport
-parameters) and the Q3 stream/flow core (stream IDs, sending and receiving state machines,
-flow-control accounting), with 9 proof modules and 15 kernel-checked theorem declarations under
-`Quic/Proof/` plus the runnable `quic-check` executable (67 groups, 1271 cases) under `tests/`.
-Packet protection (Q2), the connection engine (Q4), recovery (Q5), the LeanIn carrier (Q6,
-`packages/quic-leanin`), and the TLS adapter are not yet built and remain planned; HTTP/3 stays
-in `sc-http-lean`. This note records what building leanin-quic takes: what QUIC requires, what
-"verified" should mean here, how the pure core and the LeanIn carrier split, the support needed
-from sibling repositories, and a proposed order of work.
+parameters), the Q2 packet-protection layer (caller-supplied crypto primitive interface,
+initial-secret and TLS-secret key schedule, nonce construction, AEAD seal/open, header
+protection, key update, and key-phase and usage limits for AES-128-GCM and ChaCha20-Poly1305;
+AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry with its Appendix A.4
+integrity vectors is deferred), the Q3 stream/flow core (stream IDs, sending and receiving
+state machines, flow-control accounting, receive-side stream-data reassembly with final-size
+consistency across FIN and RESET_STREAM, STREAM frame consumption and production, and
+`MAX_STREAMS` credit), the pure RFC 9001 TLS binding: the fakeable `Quic.Handshake` seam over a
+raw TLS 1.3 session and the `Quic.Tls` mapping of TLS phases to QUIC encryption levels and
+CRYPTO streams, the `quic_transport_parameters` extension (0x39), TLS alerts and binding errors
+to CRYPTO_ERROR close codes, the cipher-suite allowlist and key mapping, and the QUIC key-update
+rules, connection support from Q4: connection-ID issue and retirement with unique strictly
+increasing sequence numbers, active routing, active-only stateless-reset token lookup, refusal
+to reuse a stateless-reset token across active and retired entries (RFC 9000 §10.3) with retired
+entries retaining their issued token value as history, and role-dependent transport-parameter
+validation over `Quic.TransportParams` (client-forbidden server-only parameters, connection-ID
+correlations, and forbidden value bounds), and the pure Q5 recovery core (`Quic/Ack.lean`,
+`Quic/Recovery.lean`): ACK range and ACK delay maintenance and decoding, RTT/EWMA estimation,
+packet- and time-threshold loss detection, PTO with backoff, persistent congestion, NewReno
+congestion decisions, and bytes-in-flight accounting over explicit caller `Time` values, with 19
+proof modules and 63 kernel-checked theorem declarations under `Quic/Proof/` plus the runnable
+`quic-check` executable (185 groups, 3898 cases, including RFC 9001 Appendix A vectors, scripted
+fake-handshake cases, and packet-protection, TLS-binding, connection-support, and recovery
+behavior contracts) under `tests/`. The recovery core is a single packet-number-space state
+machine with no anti-amplification, packet exchange, handshake, connection engine, or socket
+behavior. The rest of the connection engine (Q4: encryption levels, ACK ranges, close, idle
+timeout, and scripted exchange), the concrete `sc-tls-lean` session adapter and driver,
+anti-amplification and connection-integrated recovery simulation, the LeanIn carrier (Q6,
+`packages/quic-leanin`) and HTTP/3 remain unbuilt and planned; HTTP/3 stays in `sc-http-lean`.
+The `preferred_address` transport-parameter model omits the RFC 9000 §18.2 16-byte stateless
+reset token field; full wire-level `preferred_address` support is deferred to a separate codec
+repair. This note records what building leanin-quic takes: what QUIC requires, what "verified"
+should mean here, how the pure core and the LeanIn carrier split, the support needed from
+sibling repositories, and a proposed order of work.
 
 Revisions this note was measured against:
 
@@ -150,7 +176,7 @@ flowchart TB
       P["Quic.Crypto / Keys / Protection"]
       S["Quic.Stream: state machine + flow control"]
       C["Quic.Connection / Quic.Tls: spaces, ACK, close, RFC 9001 mapping"]
-      R["Quic.Recovery: loss, PTO, congestion decisions"]
+      R["Quic.Ack / Quic.Recovery: ACK ranges, loss, PTO, congestion decisions"]
       PR["Quic.Proof: invariants"]
     end
     subgraph carrier["packages/quic-leanin"]
@@ -175,35 +201,60 @@ flowchart TB
 
 ### 4.1 Pure core (`Quic`)
 
-The core imports neither `LeanIn` nor `Std.Async`, reads no clock and opens no socket. Proposed
-modules, each arriving with its own vectors and theorems:
+The core imports neither `LeanIn` nor `Std.Async`, reads no clock and opens no socket. Modules,
+each arriving with its own vectors and theorems:
 
 - `Quic.Error`: typed connection, stream, transport, crypto and codec refusals, each naming the
   layer that produced it.
 - `Quic.Varint`, `Quic.Packet`, `Quic.Frame`, `Quic.TransportParams`: wire syntax and typed
-  codecs; no I/O.
-- `Quic.Crypto`: the primitive interface (`hkdfExpandLabel`, `seal`, `open`, `headerMask`,
-  `randomBytes`) plus QUIC's key derivation, nonce construction, key phases and usage limits.
-  The interface is a structure of functions, so the core carries no FFI dependency and tests can
-  inject deterministic primitives.
-- `Quic.Stream`: stream ID allocation, sending/receiving state machines, per-stream and
-  connection flow control, reset and stop-sending decisions.
-- `Quic.Connection`: the pure engine. Its boundary is an event/action step function — events
+  codecs; no I/O. The `preferred_address` transport-parameter model omits the RFC 9000 §18.2
+  16-byte stateless reset token field; full wire-level `preferred_address` support is deferred
+  to a separate codec repair.
+- `Quic.Crypto`, `Quic.Keys`, `Quic.Protection`: the caller-supplied primitive interface
+  (`CryptoPrimitives`: `hkdfExtract`, `hkdfExpandLabel`, `aeadSeal`, `aeadOpen`, `headerMask`)
+  and `AeadAlgorithm` sizes and usage limits for AES-128-GCM and ChaCha20-Poly1305; the
+  initial-secret and TLS-secret key schedule and key update, nonce construction, AEAD seal/open,
+  header-protection apply/remove, and key-phase and integrity limit state. The interface is a
+  structure of pure functions, so the core carries no `IO` or FFI dependency and tests can
+  inject deterministic primitives. `randomBytes` is deliberately absent: no packet-protection
+  operation uses randomness, and connection-ID and token randomness is deferred to the
+  connection-layer work. AES-256-GCM/`TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry
+  with its Appendix A.4 integrity vectors remains deferred.
+- `Quic.Stream`: stream ID allocation, sending/receiving state machines, receive-side
+  reassembly and final-size consistency, STREAM frame consumption and production, per-stream and
+  connection flow control, `MAX_STREAMS` credit, reset and stop-sending decisions.
+- `Quic.Connection` (in progress): the pure engine. Its connection-support modules are
+  delivered: `Quic.Connection.Ids` manages connection-ID issue and retirement with unique
+  strictly increasing sequence numbers, active routing, active-only stateless-reset token
+  lookup, refusal to reuse a stateless-reset token across active and retired entries (RFC 9000
+  §10.3), and retired-entry token history; `Quic.Connection.Params` validates transport
+  parameters against role-dependent rules, connection-ID correlations, and forbidden values
+  over `Quic.TransportParams`. The engine's boundary is an event/action step function — events
   are received datagrams, timer expiries, a TLS handshake result, and caller requests; actions
   are datagrams to send, timers to arm, stream events to deliver, and a connection close. Time
-  is an explicit input value, never read. TLS is behind a `Quic.Handshake` interface over a raw
-  TLS 1.3 handshake session: feed handshake message bytes, take outgoing messages in TLS phase
-  order, receive exported traffic secrets, exchange one opaque application-extension payload,
-  and read ALPN and alerts. The interface names TLS phases, not QUIC encryption levels; the
-  concrete session comes from `sc-tls-lean`, driven by the adapter, and tests use a fake.
-- `Quic.Tls`: the RFC 9001 binding, pure in the core: assigns each handshake message to a QUIC
-  encryption level and its CRYPTO stream, encodes and validates the `quic_transport_parameters`
-  extension (0x39), derives Initial secrets from connection IDs, derives packet protection
-  keys, IVs and header-protection keys from the exported TLS secrets with the QUIC labels,
-  enforces QUIC's cipher-suite restrictions, maps TLS alerts to CRYPTO_ERROR close codes, and
-  drives key updates with `quic ku`.
-- `Quic.Recovery`: ACK processing, RTT estimation, loss detection, PTO, NewReno congestion
-  decisions, expressed as pure state transitions over the same explicit time.
+  is an explicit input value, never read. TLS is behind the delivered `Quic.Handshake`
+  interface over a raw TLS 1.3 handshake session: feed handshake message bytes, take outgoing
+  messages in TLS phase order, receive exported traffic secrets, exchange one opaque
+  application-extension payload, and read ALPN and alerts. The interface names TLS phases, not
+  QUIC encryption levels; the concrete session comes from `sc-tls-lean`, driven by the adapter,
+  and tests use a fake.
+- `Quic.Handshake` (delivered): the fakeable pure seam over a raw TLS 1.3 handshake session,
+  naming TLS phases (`plaintext`, `early`, `handshake`, `application`) rather than QUIC
+  encryption levels, with phase-tagged outputs, exported traffic secrets, completion data
+  (peer transport parameters and selected ALPN), and typed alert and `KeyUpdate` errors.
+- `Quic.Tls` (delivered, pure in the core): the RFC 9001 binding: assigns each handshake
+  message to a QUIC encryption level and its CRYPTO stream, encodes and validates the
+  `quic_transport_parameters` extension (0x39, absent distinct from present-but-empty), derives
+  Initial keys from connection IDs and derives packet protection keys, IVs and
+  header-protection keys from the exported TLS secrets with the QUIC labels, allows only
+  AES-128-GCM-SHA256 and ChaCha20-Poly1305-SHA256, maps TLS alerts and binding errors to
+  CRYPTO_ERROR/close codes (including TLS `KeyUpdate` → 0x010a), and gates key updates to
+  1-RTT after handshake confirmation and current-phase acknowledgment.
+- `Quic.Ack`, `Quic.Recovery` (delivered): the pure, single-packet-number-space recovery core:
+  ACK ranges and ACK delay, ACK field decode, RTT/EWMA estimation, packet- and time-threshold
+  loss detection, PTO with backoff, persistent congestion, NewReno congestion decisions, and
+  bytes-in-flight accounting, expressed as pure state transitions over the same explicit time.
+  Connection integration and anti-amplification remain with `Quic.Connection`.
 - `Quic.Proof`: theorem statements and proofs, with the obligations in section 3.
 
 The engine decides; it never sends. A driver feeds it events and executes its actions. That is
@@ -334,10 +385,11 @@ session**, not a QUIC module (filed as `scidonia/sc-tls-lean#19`):
    handshake session does not fit `Tls.Session`'s safety and release model, keep it a sibling
    module or package rather than bending the stream session.
 
-The RFC 9001 mapping then lives in `leanin-quic` (`Quic.Tls` plus the adapter that drives
-`Tls.Handshake`): message-to-level assignment, transport parameters extension, QUIC key
-derivation, alerts to close codes, and key update. A thin `Tls.Quic` convenience over the raw
-session could live in either repository later; it is not the primitive.
+The RFC 9001 mapping lives in `leanin-quic`: the delivered pure `Quic.Tls` mapping (over the
+`Quic.Handshake` seam) covers message-to-level and CRYPTO stream assignment, the transport
+parameters extension, QUIC key derivation, alerts to close codes, and key update; the adapter
+that drives `Tls.Handshake` remains planned. A thin `Tls.Quic` convenience over the raw session
+could live in either repository later; it is not the primitive.
 
 Implementation status: `sc-tls-lean` branch `tls-handshake-session` (`bf55884`) exports
 `Tls.Handshake` (`Phase` plaintext/early/handshake/application, `Role`, `Direction`,
@@ -449,13 +501,21 @@ Items can overlap once their interfaces are fixed; the first three are the risk-
 | Q1 | Pure wire layer: varint, packet headers, packet-number encoding/reconstruction, frame and transport-parameter codecs; canonical-form and totality theorems; RFC vectors | S0 | Assurance |
 | Q2 | Packet protection: initial secrets, key schedule, nonce, AEAD/header protection over the crypto seam, key update; RFC 9001 Appendix A vectors; nonce and key-phase theorems | Q1, E1 | Assurance |
 | Q3 | Stream and flow-control machine: IDs, send/receive states, FIN/reset/stop-sending, `MAX_*` credit; transition-safety and no-overrun theorems | Q1 | Assurance |
-| Q4 | Connection engine: encryption levels, handshake seam, ACK ranges, connection IDs, close, idle timeout, transport-parameter validation; deterministic scripted-exchange simulation against an independent scripted peer | E0, Q2, Q3 | Assurance |
-| Q5 | Recovery: RTT, loss detection, PTO, NewReno, anti-amplification; invariants plus a deterministic loss/reorder/time simulation | Q4 | Assurance |
+| Q4 | Connection engine: connection state over encryption levels and the delivered `Quic.Handshake`/`Quic.Tls` binding, ACK ranges, connection IDs (`Quic.Connection.Ids` delivered), close, idle timeout, transport-parameter validation (`Quic.Connection.Params` delivered); deterministic scripted-exchange simulation against an independent scripted peer. The connection engine itself remains unbuilt | E0, Q2, Q3 | Assurance |
+| Q5 | Recovery: ACK ranges/delay, RTT/EWMA, loss detection, PTO, persistent congestion, NewReno, bytes-in-flight, anti-amplification; invariants plus a deterministic loss/reorder/time simulation. Pure single-space core delivered (`Quic/Ack`, `Quic/Recovery`, `Quic/Proof/Ack`, `Quic/Proof/Recovery`) with explicit-clock vector/contract checks; anti-amplification and connection-integrated simulation remain planned with Q4 | Q4 | Assurance |
 | Q6 | LeanIn carrier `packages/quic-leanin`: UDP loop, demux, timers, stream handles, connect and close; loopback exchange against an independent QUIC peer; owner-lane and deadline checks | Q4, Q5, LeanIn v0.24.0 | Assurance |
 | H1 | HTTP/3 core in `sc-http-lean`: `Http.H3` framing, control stream, QPACK over an in-memory stream seam; vectors and malformed-input checks | stream seam agreed | Assurance |
 | H2 | H3 client adapter over `leanin-quic`; loopback interop with `nghttp3`/curl; H3 over LeanIn carrier | Q6, H1 | Assurance |
 | L1 | Server-side connection accept in the carrier (demux on one bound endpoint), server TLS role | Q6, E0 | Assurance |
 | X1+ | Optional extensions, each its own item: 0-RTT, connection migration and path validation, ECN, Retry/token and stateless reset, QUIC v2, datagrams, H3 server and extended CONNECT | core | as scoped |
+
+Codec-repair follow-up (separate): the `preferred_address` transport-parameter model in
+`Quic.TransportParams` omits the RFC 9000 §18.2 16-byte stateless reset token field. A separate
+repair adds the 16-byte `statelessResetToken` field to `PreferredAddress`, encodes it after the
+connection ID, decodes a required trailing 16-byte token with exact end-of-value parsing,
+extends `validPreferredAddress`/`preferredAddressError`, and updates the codec vectors,
+contracts and proofs together with the downstream `Quic.Connection.Params` structural
+description, vectors, contracts and proof.
 
 Gate shape follows the sibling repositories: pure checks and kernel-checked theorem modules run
 through `nix develop "path:$PWD" -c ...`; behavior is shown with loopback peers the check starts
@@ -499,3 +559,253 @@ and reaps, never a public network or a language model; proofs pass an axiom audi
 1. **Scope creep** — "general-purpose QUIC" invites 0-RTT, migration, multipath, datagrams and
    server features before a client can complete an H3 request. The ordering in section 7 keeps
    the client-to-H3 path as the spine and names each extension separately.
+
+## 10. Milestone 2 core layers
+
+Milestone 1 delivered the pure wire and stream/flow primitives. Milestone 2 builds the next
+independent core layers before the connection engine converges them:
+
+- **P2 — Packet protection and key schedule.** Initial secrets, QUIC key/IV/header-protection
+  and key-update derivation, nonce construction, AEAD and header protection over an injectable
+  primitive seam, key phases, and usage limits. Pinned by RFC 9001 Appendix A vectors and
+  kernel-checked protection theorems.
+- **SD — Stream data and stream limits.** Send and receive data handling over the Q3 state
+  machines: reassembly, final-size consistency, STREAM frame consumption/production, and
+  `MAX_STREAMS` credit.
+- **RC — ACK processing and recovery.** ACK range sets, RTT/ACK-delay accounting, packet and
+  time-threshold loss detection, PTO, persistent congestion, NewReno congestion decisions, and
+  bytes-in-flight accounting with explicit time.
+- **CS — Connection support.** Connection-ID issue/retire and sequence-uniqueness management,
+  stateless-reset token handling, and role-dependent transport-parameter validation.
+- **TB — RFC 9001 TLS binding (delivered, pure core).** The `Quic.Handshake` seam and
+  `Quic.Tls` mapping: TLS phase to QUIC encryption level and CRYPTO stream assignment, the
+  `quic_transport_parameters` extension (0x39, absent distinct from present-but-empty), alerts
+  and binding errors to CRYPTO_ERROR/close codes (including TLS `KeyUpdate` → 0x010a), the
+  cipher-suite allowlist (AES-128-GCM-SHA256, ChaCha20-Poly1305-SHA256) and key mapping, and
+  the QUIC key-update rules (1-RTT only, after handshake confirmation, after current-phase
+  acknowledgment for subsequent updates; TLS `KeyUpdate` forbidden). It consumes the
+  packet-protection interface from P2 and is checked with scripted fake-handshake cases,
+  behavior contracts and kernel-checked invariants; the concrete `sc-tls-lean` session
+  adapter/driver remains a later item.
+
+Packet protection (P2), stream data (SD), recovery (RC), and connection support (CS) are
+independent and may land concurrently. TB depends on P2. The shared registry files
+(`Quic.lean`, `Quic/Error.lean`, `tests/QuicCheck/Vectors.lean`,
+`tests/QuicCheck/Contracts.lean`) and status documentation (`README.md`, `AGENTS.md`,
+`ROADMAP.md`) are advisory shared surfaces: items add separate imports, entries, and prose,
+which are merged and re-gated. The connection engine (Q4), the concrete `sc-tls-lean`
+adapter/driver and crypto adapters, the LeanIn carrier (Q6), and HTTP/3 remain later work.
+
+```json
+{
+  "version": 2,
+  "collector": "dag/m2-core",
+  "base": "32b06aeca94e590e46acc653e584038760d0811f",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && lake exe quic-check'",
+  "interfaces": [
+    {
+      "id": "P2PROT",
+      "name": "Pure packet protection and QUIC key schedule",
+      "owner": "P2",
+      "surface": [
+        "Quic/Crypto.lean",
+        "Quic/Keys.lean",
+        "Quic/Protection.lean"
+      ]
+    }
+  ],
+  "settlements": [
+    {
+      "interface": "P2PROT",
+      "commit": "4feb870dc9bf1f02c56bfee961d71898dda45713",
+      "reason": "P2 packet-protection interface merged into dag/m2-core"
+    }
+  ],
+  "items": [
+    {
+      "id": "P2",
+      "title": "Packet protection and key schedule",
+      "outcome": "The pure core exposes the crypto primitive interface, initial-secret and TLS-secret key/IV/header-protection/key-update derivation, nonce construction, AEAD seal/open, header-protection apply/remove, key phases and usage limits; RFC 9001 Appendix A vectors and malformed/limit cases pass through quic-check, and the protection theorems are kernel-checked with allowed axioms.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Quic/Crypto.lean",
+        "Quic/Keys.lean",
+        "Quic/Protection.lean",
+        "Quic/Proof/Crypto.lean",
+        "Quic/Proof/Keys.lean",
+        "Quic/Proof/Protection.lean",
+        "tests/QuicCheck/Vectors/Crypto.lean",
+        "tests/QuicCheck/Vectors/Keys.lean",
+        "tests/QuicCheck/Vectors/Protection.lean",
+        "tests/QuicCheck/Contracts/Crypto.lean",
+        "tests/QuicCheck/Contracts/Keys.lean",
+        "tests/QuicCheck/Contracts/Protection.lean",
+        "Quic.lean",
+        "Quic/Error.lean",
+        "tests/QuicCheck/Vectors.lean",
+        "tests/QuicCheck/Contracts.lean",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Quic.lean, Quic/Error.lean, tests/QuicCheck/Vectors.lean, tests/QuicCheck/Contracts.lean, README.md, AGENTS.md and ROADMAP.md are shared with SD, RC, CS and TB; imports, entries and prose are separate regions merged with three-way apply and re-gated.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/p2-packet-protection",
+      "evidence": [
+        "RFC 9001 Appendix A initial-secret, key, IV, header-protection and protected-packet vectors through quic-check",
+        "pinned behavior contracts for the packet-protection boundary through quic-check",
+        "kernel-checked protection theorems with omp-proof receipts and allowed-axiom reports",
+        "clean lake build and lake exe quic-check with malformed and limit cases paired with valid controls"
+      ],
+      "commit": "crypto: add pure packet protection and key schedule"
+    },
+    {
+      "id": "SD",
+      "title": "Stream data and stream limits",
+      "outcome": "The stream core handles send and receive data over the existing state machines: reassembly of out-of-order ranges, final-size consistency with FIN and RESET_STREAM, STREAM frame consumption and production, and MAX_STREAMS credit; the stream-data behavior contracts and kernel-checked invariants pass with allowed axioms.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Quic/Stream/Data.lean",
+        "Quic/Proof/StreamData.lean",
+        "tests/QuicCheck/Vectors/StreamData.lean",
+        "tests/QuicCheck/Contracts/StreamData.lean",
+        "Quic.lean",
+        "Quic/Error.lean",
+        "tests/QuicCheck/Vectors.lean",
+        "tests/QuicCheck/Contracts.lean",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Quic.lean, Quic/Error.lean, tests/QuicCheck/Vectors.lean, tests/QuicCheck/Contracts.lean, README.md, AGENTS.md and ROADMAP.md are shared with P2, RC, CS and TB; imports, entries and prose are separate regions merged with three-way apply and re-gated.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/sd-stream-data",
+      "evidence": [
+        "stream data, reassembly, final-size and MAX_STREAMS cases through quic-check with malformed inputs paired with valid controls",
+        "pinned behavior contracts for stream data and limits through quic-check",
+        "kernel-checked stream-data invariants with omp-proof receipts and allowed-axiom reports",
+        "clean lake build and lake exe quic-check"
+      ],
+      "commit": "stream: add stream data, reassembly, and stream limits"
+    },
+    {
+      "id": "RC",
+      "title": "ACK processing and recovery",
+      "outcome": "The pure core maintains ACK ranges and ACK delay, computes RTT/EWMA, detects packet and time-threshold loss, computes PTO and persistent congestion, applies NewReno congestion decisions, and accounts bytes in flight with explicit time; deterministic clock scenarios, behavior contracts and kernel-checked recovery invariants pass with allowed axioms.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Quic/Ack.lean",
+        "Quic/Recovery.lean",
+        "Quic/Proof/Ack.lean",
+        "Quic/Proof/Recovery.lean",
+        "tests/QuicCheck/Vectors/Ack.lean",
+        "tests/QuicCheck/Vectors/Recovery.lean",
+        "tests/QuicCheck/Contracts/Ack.lean",
+        "tests/QuicCheck/Contracts/Recovery.lean",
+        "Quic.lean",
+        "Quic/Error.lean",
+        "tests/QuicCheck/Vectors.lean",
+        "tests/QuicCheck/Contracts.lean",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Quic.lean, Quic/Error.lean, tests/QuicCheck/Vectors.lean, tests/QuicCheck/Contracts.lean, README.md, AGENTS.md and ROADMAP.md are shared with P2, SD, CS and TB; imports, entries and prose are separate regions merged with three-way apply and re-gated.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/rc-ack-recovery",
+      "evidence": [
+        "ACK range, RTT, loss threshold, PTO, persistent congestion and NewReno scenarios through quic-check with explicit-clock controls",
+        "pinned behavior contracts for ACK processing and recovery through quic-check",
+        "kernel-checked recovery and bytes-in-flight invariants with omp-proof receipts and allowed-axiom reports",
+        "clean lake build and lake exe quic-check"
+      ],
+      "commit": "recovery: add ACK processing, loss detection, and congestion control"
+    },
+    {
+      "id": "CS",
+      "title": "Connection support",
+      "outcome": "The pure core manages connection IDs with unique sequence numbers, issue/retire and stateless-reset tokens, and validates transport parameters against role-dependent rules and forbidden values; connection-support behavior contracts and kernel-checked invariants pass with allowed axioms.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Quic/Connection/Ids.lean",
+        "Quic/Connection/Params.lean",
+        "Quic/Proof/ConnectionIds.lean",
+        "Quic/Proof/ConnectionParams.lean",
+        "tests/QuicCheck/Vectors/ConnectionIds.lean",
+        "tests/QuicCheck/Vectors/ConnectionParams.lean",
+        "tests/QuicCheck/Contracts/ConnectionIds.lean",
+        "tests/QuicCheck/Contracts/ConnectionParams.lean",
+        "Quic.lean",
+        "Quic/Error.lean",
+        "tests/QuicCheck/Vectors.lean",
+        "tests/QuicCheck/Contracts.lean",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Quic.lean, Quic/Error.lean, tests/QuicCheck/Vectors.lean, tests/QuicCheck/Contracts.lean, README.md, AGENTS.md and ROADMAP.md are shared with P2, SD, RC and TB; imports, entries and prose are separate regions merged with three-way apply and re-gated.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/cs-connection-support",
+      "evidence": [
+        "connection-ID issue/retire, sequence uniqueness, routing and stateless-reset cases through quic-check",
+        "role-dependent transport-parameter validation cases pairing each refusal with a valid control through quic-check",
+        "pinned behavior contracts for connection support through quic-check",
+        "kernel-checked connection-ID and transport-validation invariants with omp-proof receipts and allowed-axiom reports",
+        "clean lake build and lake exe quic-check"
+      ],
+      "commit": "connection: add connection-ID management and transport-parameter validation"
+    },
+    {
+      "id": "TB",
+      "title": "RFC 9001 TLS binding",
+      "outcome": "The pure core defines the fakeable Quic.Handshake seam and Quic.Tls mapping: TLS phase to QUIC encryption level and CRYPTO stream, transport-parameters extension handling, alert-to-CRYPTO_ERROR close mapping, cipher-suite allowlist enforcement, and key-update rules; scripted fake-handshake cases, behavior contracts and kernel-checked mapping invariants pass with allowed axioms.",
+      "dependsOn": [
+        "P2"
+      ],
+      "consumes": [
+        "P2PROT"
+      ],
+      "ownedPaths": [
+        "Quic/Handshake.lean",
+        "Quic/Tls.lean",
+        "Quic/Proof/Handshake.lean",
+        "Quic/Proof/Tls.lean",
+        "tests/QuicCheck/Vectors/Handshake.lean",
+        "tests/QuicCheck/Vectors/Tls.lean",
+        "tests/QuicCheck/Contracts/Handshake.lean",
+        "tests/QuicCheck/Contracts/Tls.lean",
+        "Quic.lean",
+        "Quic/Error.lean",
+        "tests/QuicCheck/Vectors.lean",
+        "tests/QuicCheck/Contracts.lean",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Quic.lean, Quic/Error.lean, tests/QuicCheck/Vectors.lean, tests/QuicCheck/Contracts.lean, README.md, AGENTS.md and ROADMAP.md are shared with P2, SD, RC and CS; TB depends on P2 for the protection interface, and its registry and prose additions merge with SD, RC and CS with three-way apply and re-gating.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/tb-tls-binding",
+      "evidence": [
+        "scripted fake-handshake scenarios for phase-to-level mapping, CRYPTO stream assignment, transport-parameters exchange, alerts, cipher suites and key-update rules through quic-check",
+        "pinned behavior contracts for the handshake seam and TLS binding through quic-check",
+        "kernel-checked mapping invariants with omp-proof receipts and allowed-axiom reports",
+        "clean lake build and lake exe quic-check"
+      ],
+      "commit": "tls: add pure RFC 9001 TLS binding"
+    }
+  ]
+}
+```

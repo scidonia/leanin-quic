@@ -20,17 +20,44 @@ which of the two ran.
 - `lake build` builds the `Quic` library: root module `Quic` plus every module under `Quic/`.
   Everything under `tests/` and `packages/` stays out of the default target.
 - The runnable check executable is not part of the default target: run
-  `nix develop "path:$PWD" -c lake exe quic-check` (67 groups, 1271 cases at Milestone 1).
+  `nix develop "path:$PWD" -c lake exe quic-check` (185 groups, 3898 cases).
 - `lake build` and `quic-check` are coding and check evidence only: neither performs a packet
   exchange, handshake, operational connection, or peer behavior, and neither exercises a socket.
-- Status: Milestone 1 delivers the pure, FFI-free Q1 wire core (variable-length integers,
+- Status: the pure, FFI-free core delivers the Q1 wire core (variable-length integers,
   packet-number encoding and reconstruction, long and short packet headers, frames, transport
-  parameters) and the Q3 stream/flow core (stream IDs, sending and receiving state machines,
-  flow-control accounting), with 9 proof modules and 15 kernel-checked theorem declarations
-  under `Quic/Proof/` and the runnable `quic-check` executable under `tests/` (67 groups, 1271
-  cases). Packet protection (Q2), the connection engine (Q4), recovery (Q5), the LeanIn carrier
-  (Q6, `packages/quic-leanin`), and the TLS adapter are not yet built and remain planned;
-  HTTP/3 stays in `sc-http-lean`.
+  parameters), the Q2 packet-protection layer (caller-supplied crypto primitive interface,
+  initial-secret and TLS-secret key schedule, nonce construction, AEAD seal/open, header
+  protection, key update, and key-phase and usage limits for AES-128-GCM and
+  ChaCha20-Poly1305; AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry
+  with its Appendix A.4 integrity vectors is deferred), the Q3 stream/flow core (stream IDs,
+  sending and receiving state machines, flow-control accounting, receive-side stream-data
+  reassembly with final-size consistency across FIN and RESET_STREAM, STREAM frame consumption
+  and production, and `MAX_STREAMS` credit), the pure RFC 9001 TLS binding: the fakeable
+  `Quic.Handshake` seam over a raw TLS 1.3 session and the `Quic.Tls` mapping of TLS phases to
+  QUIC encryption levels and CRYPTO streams, the `quic_transport_parameters` extension (0x39),
+  alerts and binding errors to CRYPTO_ERROR close codes, the cipher-suite allowlist and key
+  mapping, and the QUIC key-update rules, connection support from Q4: connection-ID issue and
+  retirement with unique strictly increasing sequence numbers, active routing, active-only
+  stateless-reset token lookup, refusal to reuse a stateless-reset token across active and
+  retired entries (RFC 9000 §10.3) with retired entries retaining their issued token value as
+  history, and role-dependent transport-parameter validation over `Quic.TransportParams`
+  (client-forbidden server-only parameters, connection-ID correlations, and forbidden value
+  bounds), and the pure Q5 recovery core (`Quic/Ack.lean`, `Quic/Recovery.lean`): ACK range and
+  ACK delay maintenance and decoding, RTT/EWMA estimation, packet- and time-threshold loss
+  detection, PTO with backoff, persistent congestion, NewReno congestion decisions, and
+  bytes-in-flight accounting over explicit caller `Time` values, with 19 proof modules and 63
+  kernel-checked theorem declarations under `Quic/Proof/` and the runnable `quic-check`
+  executable under `tests/` (185 groups, 3898 cases, including RFC 9001 Appendix A vectors,
+  scripted fake-handshake cases, and packet-protection, TLS-binding, connection-support, and
+  recovery behavior contracts). The recovery core is a single packet-number-space state machine
+  with no anti-amplification, packet exchange, handshake, connection engine, or socket behavior.
+  The rest of the connection engine (Q4: encryption levels, ACK ranges, close, idle timeout, and
+  scripted exchange), the concrete `sc-tls-lean` session adapter and driver, anti-amplification
+  and connection-integrated recovery simulation, and the LeanIn carrier (Q6,
+  `packages/quic-leanin`) remain unbuilt and planned; HTTP/3 stays in `sc-http-lean`. The
+  `preferred_address` transport-parameter model omits the RFC 9000 §18.2 16-byte stateless reset
+  token field; full wire-level `preferred_address` support is deferred to a separate codec
+  repair.
 
 ## Proofs
 
