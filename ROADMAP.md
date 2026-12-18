@@ -1,20 +1,20 @@
 # A QUIC stack for Lean — exploration, layering, and upstream requirements
 
-Status: Milestone 1 delivers the pure, FFI-free Q1 wire core (variable-length integers,
-packet-number encoding and reconstruction, long and short packet headers, frames, transport
-parameters) and the Q3 stream/flow core (stream IDs, sending and receiving state machines,
-flow-control accounting), with 9 proof modules and 15 kernel-checked theorem declarations under
-`Quic/Proof/` plus the runnable `quic-check` executable (67 groups, 1271 cases) under `tests/`.
-Packet protection (Q2), the connection engine (Q4), recovery (Q5), the LeanIn carrier (Q6,
-`packages/quic-leanin`), and the TLS adapter are not yet built and remain planned; HTTP/3 stays
-in `sc-http-lean`. This note records what building leanin-quic takes: what QUIC requires, what
-"verified" should mean here, how the pure core and the LeanIn carrier split, the support needed
-from sibling repositories, and a proposed order of work.
-
-> Note: the proof-module/theorem and check group/case counts and the "not yet built"
-> status for recovery in the paragraph above are inaccurate for the current tree,
-> whose modules and check run go beyond these Milestone 1 figures; do not rely on
-> them until this documentation is updated.
+Status: the pure, FFI-free QUIC core delivers the Q1 wire core (variable-length
+integers, packet-number encoding and reconstruction, long and short packet headers, frames,
+transport parameters), the Q3 stream/flow core (stream IDs, sending and receiving state machines,
+flow-control accounting), and the pure Q5 recovery core (`Quic/Ack.lean`, `Quic/Recovery.lean`):
+ACK range and ACK delay maintenance and decoding, RTT/EWMA estimation, packet- and
+time-threshold loss detection, PTO with backoff, persistent congestion, NewReno congestion
+decisions, and bytes-in-flight accounting over explicit caller `Time` values. It has 11 proof
+modules with 21 kernel-checked theorem declarations under `Quic/Proof/` plus the runnable
+`quic-check` executable (83 groups, 2239 cases) under `tests/`. The recovery core is a single
+packet-number-space state machine with no anti-amplification, packet exchange, handshake,
+connection engine, or socket behavior. Packet protection (Q2), the connection engine (Q4), the
+LeanIn carrier (Q6, `packages/quic-leanin`), and the TLS adapter are not yet built and remain
+planned; HTTP/3 stays in `sc-http-lean`. This note records what building leanin-quic takes:
+what QUIC requires, what "verified" should mean here, how the pure core and the LeanIn carrier
+split, the support needed from sibling repositories, and a proposed order of work.
 
 Revisions this note was measured against:
 
@@ -155,7 +155,7 @@ flowchart TB
       P["Quic.Crypto / Keys / Protection"]
       S["Quic.Stream: state machine + flow control"]
       C["Quic.Connection / Quic.Tls: spaces, ACK, close, RFC 9001 mapping"]
-      R["Quic.Recovery: loss, PTO, congestion decisions"]
+      R["Quic.Ack / Quic.Recovery: ACK ranges, loss, PTO, congestion decisions"]
       PR["Quic.Proof: invariants"]
     end
     subgraph carrier["packages/quic-leanin"]
@@ -207,8 +207,11 @@ modules, each arriving with its own vectors and theorems:
   keys, IVs and header-protection keys from the exported TLS secrets with the QUIC labels,
   enforces QUIC's cipher-suite restrictions, maps TLS alerts to CRYPTO_ERROR close codes, and
   drives key updates with `quic ku`.
-- `Quic.Recovery`: ACK processing, RTT estimation, loss detection, PTO, NewReno congestion
-  decisions, expressed as pure state transitions over the same explicit time.
+- `Quic.Ack`, `Quic.Recovery`: delivered as the pure, single-packet-number-space recovery core:
+  ACK ranges and ACK delay, ACK field decode, RTT/EWMA estimation, packet- and time-threshold
+  loss detection, PTO with backoff, persistent congestion, NewReno congestion decisions, and
+  bytes-in-flight accounting, expressed as pure state transitions over the same explicit time.
+  Connection integration and anti-amplification remain with `Quic.Connection`.
 - `Quic.Proof`: theorem statements and proofs, with the obligations in section 3.
 
 The engine decides; it never sends. A driver feeds it events and executes its actions. That is
@@ -455,7 +458,7 @@ Items can overlap once their interfaces are fixed; the first three are the risk-
 | Q2 | Packet protection: initial secrets, key schedule, nonce, AEAD/header protection over the crypto seam, key update; RFC 9001 Appendix A vectors; nonce and key-phase theorems | Q1, E1 | Assurance |
 | Q3 | Stream and flow-control machine: IDs, send/receive states, FIN/reset/stop-sending, `MAX_*` credit; transition-safety and no-overrun theorems | Q1 | Assurance |
 | Q4 | Connection engine: encryption levels, handshake seam, ACK ranges, connection IDs, close, idle timeout, transport-parameter validation; deterministic scripted-exchange simulation against an independent scripted peer | E0, Q2, Q3 | Assurance |
-| Q5 | Recovery: RTT, loss detection, PTO, NewReno, anti-amplification; invariants plus a deterministic loss/reorder/time simulation | Q4 | Assurance |
+| Q5 | Recovery: ACK ranges/delay, RTT/EWMA, loss detection, PTO, persistent congestion, NewReno, bytes-in-flight, anti-amplification; invariants plus a deterministic loss/reorder/time simulation. Pure single-space core delivered (`Quic/Ack`, `Quic/Recovery`, `Quic/Proof/Ack`, `Quic/Proof/Recovery`) with explicit-clock vector/contract checks; anti-amplification and connection-integrated simulation remain planned with Q4 | Q4 | Assurance |
 | Q6 | LeanIn carrier `packages/quic-leanin`: UDP loop, demux, timers, stream handles, connect and close; loopback exchange against an independent QUIC peer; owner-lane and deadline checks | Q4, Q5, LeanIn v0.24.0 | Assurance |
 | H1 | HTTP/3 core in `sc-http-lean`: `Http.H3` framing, control stream, QPACK over an in-memory stream seam; vectors and malformed-input checks | stream seam agreed | Assurance |
 | H2 | H3 client adapter over `leanin-quic`; loopback interop with `nghttp3`/curl; H3 over LeanIn carrier | Q6, H1 | Assurance |

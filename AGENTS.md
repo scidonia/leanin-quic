@@ -20,24 +20,22 @@ which of the two ran.
 - `lake build` builds the `Quic` library: root module `Quic` plus every module under `Quic/`.
   Everything under `tests/` and `packages/` stays out of the default target.
 - The runnable check executable is not part of the default target: run
-  `nix develop "path:$PWD" -c lake exe quic-check` (67 groups, 1271 cases at Milestone 1).
-  Note: the check group/case count above is inaccurate for the current tree, whose
-  check run goes beyond this Milestone 1 figure; do not rely on it until this
-  documentation is updated.
+  `nix develop "path:$PWD" -c lake exe quic-check` (83 groups, 2239 cases).
 - `lake build` and `quic-check` are coding and check evidence only: neither performs a packet
   exchange, handshake, operational connection, or peer behavior, and neither exercises a socket.
-- Status: Milestone 1 delivers the pure, FFI-free Q1 wire core (variable-length integers,
+- Status: the pure, FFI-free QUIC core delivers the Q1 wire core (variable-length integers,
   packet-number encoding and reconstruction, long and short packet headers, frames, transport
-  parameters) and the Q3 stream/flow core (stream IDs, sending and receiving state machines,
-  flow-control accounting), with 9 proof modules and 15 kernel-checked theorem declarations
-  under `Quic/Proof/` and the runnable `quic-check` executable under `tests/` (67 groups, 1271
-  cases). Packet protection (Q2), the connection engine (Q4), recovery (Q5), the LeanIn carrier
-  (Q6, `packages/quic-leanin`), and the TLS adapter are not yet built and remain planned;
-  HTTP/3 stays in `sc-http-lean`.
-  Note: the proof-module/theorem and check group/case counts and the "not yet built"
-  status for recovery in the status bullet above are inaccurate for the current
-  tree, whose modules and check run go beyond these Milestone 1 figures; do not
-  rely on them until this documentation is updated.
+  parameters), the Q3 stream/flow core (stream IDs, sending and receiving state machines,
+  flow-control accounting), and the pure Q5 recovery core (`Quic/Ack.lean`, `Quic/Recovery.lean`):
+  ACK range and ACK delay maintenance and decoding, RTT/EWMA estimation, packet- and
+  time-threshold loss detection, PTO with backoff, persistent congestion, NewReno congestion
+  decisions, and bytes-in-flight accounting over explicit caller `Time` values. It has 11 proof
+  modules with 21 kernel-checked theorem declarations under `Quic/Proof/` and the runnable
+  `quic-check` executable under `tests/` (83 groups, 2239 cases). The recovery core is a single
+  packet-number-space state machine with no anti-amplification, packet exchange, handshake,
+  connection engine, or socket behavior. Packet protection (Q2), the connection engine (Q4), the
+  LeanIn carrier (Q6, `packages/quic-leanin`), and the TLS adapter are not yet built and remain
+  planned; HTTP/3 stays in `sc-http-lean`.
 
 ## Proofs
 
