@@ -22,8 +22,8 @@ correlations, and forbidden value bounds), and the pure Q5 recovery core (`Quic/
 `Quic/Recovery.lean`): ACK range and ACK delay maintenance and decoding, RTT/EWMA estimation,
 packet- and time-threshold loss detection, PTO with backoff, persistent congestion, NewReno
 congestion decisions, and bytes-in-flight accounting over explicit caller `Time` values, with 19
-proof modules and 63 kernel-checked theorem declarations under `Quic/Proof/` plus the runnable
-`quic-check` executable (185 groups, 3898 cases, including RFC 9001 Appendix A vectors, scripted
+proof modules and 69 kernel-checked theorem declarations under `Quic/Proof/` plus the runnable
+`quic-check` executable (185 groups, 3960 cases, including RFC 9001 Appendix A vectors, scripted
 fake-handshake cases, and packet-protection, TLS-binding, connection-support, and recovery
 behavior contracts) under `tests/`. The recovery core is a single packet-number-space state
 machine with no anti-amplification, packet exchange, handshake, connection engine, or socket
@@ -31,9 +31,9 @@ behavior. The rest of the connection engine (Q4: encryption levels, ACK ranges, 
 timeout, and scripted exchange), the concrete `sc-tls-lean` session adapter and driver,
 anti-amplification and connection-integrated recovery simulation, the LeanIn carrier (Q6,
 `packages/quic-leanin`) and HTTP/3 remain unbuilt and planned; HTTP/3 stays in `sc-http-lean`.
-The `preferred_address` transport-parameter model omits the RFC 9000 §18.2 16-byte stateless
-reset token field; full wire-level `preferred_address` support is deferred to a separate codec
-repair. This note records what building leanin-quic takes: what QUIC requires, what "verified"
+The `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
+reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
+This note records what building leanin-quic takes: what QUIC requires, what "verified"
 should mean here, how the pure core and the LeanIn carrier split, the support needed from
 sibling repositories, and a proposed order of work.
 
@@ -207,9 +207,9 @@ each arriving with its own vectors and theorems:
 - `Quic.Error`: typed connection, stream, transport, crypto and codec refusals, each naming the
   layer that produced it.
 - `Quic.Varint`, `Quic.Packet`, `Quic.Frame`, `Quic.TransportParams`: wire syntax and typed
-  codecs; no I/O. The `preferred_address` transport-parameter model omits the RFC 9000 §18.2
-  16-byte stateless reset token field; full wire-level `preferred_address` support is deferred
-  to a separate codec repair.
+  codecs; no I/O. The `preferred_address` transport-parameter model includes the RFC 9000 §18.2
+  16-byte stateless reset token, encoded after the connection ID and decoded with exact trailing
+  16-byte parsing.
 - `Quic.Crypto`, `Quic.Keys`, `Quic.Protection`: the caller-supplied primitive interface
   (`CryptoPrimitives`: `hkdfExtract`, `hkdfExpandLabel`, `aeadSeal`, `aeadOpen`, `headerMask`)
   and `AeadAlgorithm` sizes and usage limits for AES-128-GCM and ChaCha20-Poly1305; the
@@ -509,13 +509,12 @@ Items can overlap once their interfaces are fixed; the first three are the risk-
 | L1 | Server-side connection accept in the carrier (demux on one bound endpoint), server TLS role | Q6, E0 | Assurance |
 | X1+ | Optional extensions, each its own item: 0-RTT, connection migration and path validation, ECN, Retry/token and stateless reset, QUIC v2, datagrams, H3 server and extended CONNECT | core | as scoped |
 
-Codec-repair follow-up (separate): the `preferred_address` transport-parameter model in
-`Quic.TransportParams` omits the RFC 9000 §18.2 16-byte stateless reset token field. A separate
-repair adds the 16-byte `statelessResetToken` field to `PreferredAddress`, encodes it after the
-connection ID, decodes a required trailing 16-byte token with exact end-of-value parsing,
-extends `validPreferredAddress`/`preferredAddressError`, and updates the codec vectors,
-contracts and proofs together with the downstream `Quic.Connection.Params` structural
-description, vectors, contracts and proof.
+Codec repair (delivered): the `preferred_address` transport-parameter model in
+`Quic.TransportParams` carries the RFC 9000 §18.2 16-byte `statelessResetToken` field on
+`PreferredAddress`, encodes it after the connection ID, and decodes the required trailing
+16 bytes with exact end-of-value parsing. `validPreferredAddress`/`preferredAddressError` and the
+downstream `Quic.Connection.Params` structural validation refuse malformed token forms through
+typed errors, covered by updated vectors, behavior contracts and kernel-checked invariants.
 
 Gate shape follows the sibling repositories: pure checks and kernel-checked theorem modules run
 through `nix develop "path:$PWD" -c ...`; behavior is shown with loopback peers the check starts
@@ -598,15 +597,16 @@ adapter/driver and crypto adapters, the LeanIn carrier (Q6), and HTTP/3 remain l
 
 ## 11. Milestone 3 connection engine
 
-Milestone 2 delivered the pure protocol layers; Milestone 3 converges them into the pure
-connection engine and completes the deferred `preferred_address` codec repair. Both items run
-against the delivered pure interfaces; no socket, clock, FFI, real TLS session, or LeanIn
-carrier is part of this milestone.
+Milestone 2 delivered the pure protocol layers; Milestone 3 delivers the repaired
+`preferred_address` codec and builds the pure connection engine. Both items run against the
+delivered pure interfaces; no socket, clock, FFI, real TLS session, or LeanIn carrier is part
+of this milestone.
 
-- **PA — `preferred_address` codec repair.** Add the RFC 9000 §18.2 16-byte stateless reset
-  token to `PreferredAddress`, encode it after the connection ID, decode the required trailing
-  16 bytes exactly, and reject malformed forms through typed errors. Update the transport-
-  parameter and connection-parameter validation, vectors, behavior contracts and proofs.
+- **PA — `preferred_address` codec repair (delivered).** The RFC 9000 §18.2 16-byte stateless
+  reset token is part of `PreferredAddress`, encoded after the connection ID, decoded with exact
+  trailing 16-byte parsing, and malformed forms are rejected through typed errors;
+  transport-parameter and connection-parameter validation, vectors, behavior contracts, and
+  kernel-checked invariants cover the token.
 - **CE — Pure connection engine (depends on PA).** Integrate the delivered wire,
   packet-protection, stream, recovery, TLS-binding and connection-support layers into a
   deterministic QUIC v1 event/action connection engine over explicit time and the
@@ -618,7 +618,7 @@ carrier is part of this milestone.
   kernel-checked engine invariants provide the evidence.
 
 CE consumes the transport-parameter interface (`TP`) owned by PA, so the two items serialize:
-PA's codec repair lands first, and the connection engine is the only pure item that can follow
+PA's codec repair is delivered, and the connection engine is the only pure item that can follow
 without the still-unreleased runtime adapters.
 
 The concrete `sc-tls-lean` session adapter/driver, crypto FFI adapter, LeanIn carrier
