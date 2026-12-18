@@ -17,6 +17,7 @@ import Quic.Proof.StreamFlow
 import Quic.Proof.Packet
 import Quic.Proof.Frame
 import Quic.Proof.TransportParams
+import Quic.Stream.Data
 
 /-!
 # `Quic`
