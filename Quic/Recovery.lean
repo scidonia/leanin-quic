@@ -6,11 +6,19 @@ import Quic.Ack
 This module implements the pure RFC 9002 recovery core for a single packet-number space:
 RTT/EWMA estimation, packet- and time-threshold loss detection, PTO with backoff, persistent
 congestion detection, NewReno congestion-control transitions and bytes-in-flight accounting.
-Every time value is an explicit `Time` (nanoseconds) supplied by the caller; no function reads a
-clock, opens a socket or uses FFI.
+Every `Time` value is an explicit nanosecond value supplied by the caller; no function reads a
+clock, opens a socket or uses FFI. The decoded `ReceivedAck.ackDelay` is in microseconds and
+`RecoveryState.ackRtt` converts it to nanoseconds before calling the nanosecond RTT estimator.
 
-* `RttState.update` applies the first-sample and 7/8-3/4 EWMA rules with ACK delay clamped to
-  `maxAckDelay` once the handshake is confirmed.
+`RecoveryState.sent` is the in-flight sent-packet list. Callers submit to `onPacketSent` only
+packets that enter flight per RFC 9002 §2/Appendix A.3: ack-eliciting packets and non-ack-eliciting
+packets containing PADDING. ACK-only packets are not submitted and do not enter `sent`,
+`bytesInFlight`, or `largestSent`. Non-ack-eliciting in-flight packets are counted in
+`bytesInFlight` (and so appear in `WellFormed`) but are ignored by `ptoDeadline` and cannot
+trigger persistent congestion, which requires a lost ack-eliciting packet.
+
+* `RttState.update` applies the first-sample and 7/8-3/4 EWMA rules in nanoseconds with ACK delay
+  clamped to `maxAckDelay` once the handshake is confirmed.
 * `RecoveryState.onAck` and `RecoveryState.onTimeout` advance a single-space recovery state,
   returning acknowledged and lost packets and the resulting state.
 * `CongestionState` applies NewReno slow start, congestion avoidance, loss reduction, recovery
@@ -56,11 +64,11 @@ def RttState.initial : RttState :=
 
 /-- Update the RTT estimator with a sample `now - sentAt`.
 
-The first sample sets `latestRtt`, `smoothedRtt` and `minRtt` to the raw sample and `rttVar` to
-half of it, without subtracting ACK delay. Later samples subtract the ACK delay (clamped to
-`maxAckDelay`) only when the handshake is confirmed and only when the sample is at least
-`minRtt + delay`, update `minRtt` from the raw sample, and apply the 7/8 smoothed-RTT and 3/4
-RTT-variance EWMA. -/
+`sentAt`, `now`, `ackDelay` and `maxAckDelay` are `Time` nanoseconds. The first sample sets
+`latestRtt`, `smoothedRtt` and `minRtt` to the raw sample and `rttVar` to half of it, without
+subtracting ACK delay. Later samples subtract the ACK delay (clamped to `maxAckDelay`) only when
+the handshake is confirmed and only when the sample is at least `minRtt + delay`, update `minRtt`
+from the raw sample, and apply the 7/8 smoothed-RTT and 3/4 RTT-variance EWMA. -/
 def RttState.update (r : RttState) (sentAt now ackDelay : Time)
     (handshakeConfirmed : Bool) (maxAckDelay : Time) : RttState :=
   let raw := now - sentAt
@@ -97,7 +105,10 @@ def persistentCongestionDuration (r : RttState) (maxAckDelay : Time) : Time :=
   RttState.ptoBase r maxAckDelay * kPersistentCongestionThreshold
 
 /-- An in-flight sent packet: packet number, explicit send time, wire size and whether it is
-ACK-eliciting. -/
+ACK-eliciting. Callers record in `RecoveryState.sent` only submitted in-flight packets
+(ack-eliciting packets or non-ack-eliciting packets containing PADDING); `ackEliciting = false`
+marks a non-ack-eliciting in-flight packet, not an ACK-only packet. ACK-only packets are not
+submitted to `RecoveryState.onPacketSent`. -/
 structure SentPacket where
   packetNumber : Nat
   sentAt : Time
@@ -194,7 +205,9 @@ def CongestionState.onPersistentCongestion (c : CongestionState) : CongestionSta
 
 /-- Single-space recovery state: RTT estimator, in-flight sent packets, largest sent and
 acknowledged packet numbers, loss timer, PTO count, congestion state, and the space's ACK delay
-parameters. -/
+parameters. `sent` is the in-flight sent-packet list: callers submit ack-eliciting packets and
+non-ack-eliciting packets containing PADDING through `onPacketSent`, while ACK-only packets are
+not submitted and do not enter `sent`, `bytesInFlight`, or `largestSent`. -/
 structure RecoveryState where
   rtt : RttState
   sent : List SentPacket
@@ -239,7 +252,12 @@ def RecoveryState.WellFormed (s : RecoveryState) : Prop :=
         | none, _ => True)
 
 /-- Record a newly sent packet: append it to the in-flight list, add its size to the bytes in
-flight and advance `largestSent`. The caller supplies a fresh packet number. -/
+flight and advance `largestSent`. The caller supplies a fresh packet number and submits only
+in-flight packets (ack-eliciting packets or non-ack-eliciting packets containing PADDING); an
+ACK-only packet is not submitted and does not enter `sent`, `bytesInFlight`, or `largestSent`.
+A submitted non-ack-eliciting in-flight packet is counted in `sent` and `bytesInFlight` while
+being excluded from `ptoDeadline` and from the lost-ack-eliciting trigger of persistent
+congestion. -/
 def RecoveryState.onPacketSent (s : RecoveryState) (pn : Nat) (now : Time)
     (size : Nat) (ackEliciting : Bool) : RecoveryState :=
   { s with
@@ -317,13 +335,16 @@ def RecoveryState.nextLossTime (rtt : RttState) (largestAcked : Option Nat)
     none
 
 /-- RTT state after an ACK: update from the largest newly acknowledged packet, if any, using its
-send time and the ACK delay; unchanged when no packet was newly acknowledged. -/
+send time and the decoded ACK delay; unchanged when no packet was newly acknowledged. `ackDelay`
+is microseconds (the decoded `ReceivedAck.ackDelay` value), converted to nanoseconds by
+multiplication by 1000 before calling `RttState.update`; `now` and `s.maxAckDelay` are
+nanoseconds. -/
 def RecoveryState.ackRtt (s : RecoveryState) (newlyAcked : List SentPacket) (now : Time)
     (ackDelay : Time) (handshakeConfirmed : Bool) : RttState :=
   match RecoveryState.maxPacketNumber? newlyAcked with
   | none => s.rtt
   | some p =>
-      RttState.update s.rtt p.sentAt now ackDelay handshakeConfirmed s.maxAckDelay
+      RttState.update s.rtt p.sentAt now (ackDelay * 1000) handshakeConfirmed s.maxAckDelay
 
 /-- PTO deadline: the send time of the most recent ACK-eliciting in-flight packet plus the
 current PTO duration, or `none` when no ACK-eliciting packet is in flight. -/
@@ -356,8 +377,10 @@ structure TimeoutOutcome where
 
 Refuses `.ackForUnsentPacket` when nothing has been sent or `ack.largestAcked` exceeds
 `largestSent`. Otherwise the packets covered by the ACK ranges are removed, the RTT is updated
-from the largest newly acknowledged packet, the congestion state is advanced for each newly
-acknowledged packet in sent order, loss is detected among the remaining packets by packet and
+from the largest newly acknowledged packet using `ack.ackDelay` (microseconds, passed unchanged
+to the microsecond-to-nanosecond `RecoveryState.ackRtt` boundary while `now` and `maxAckDelay`
+are nanoseconds), the congestion state is advanced for each newly acknowledged packet in sent
+order, loss is detected among the remaining packets by packet and
 time threshold, the congestion state is advanced for lost packets, persistent congestion is
 detected over lost and remaining packets and collapses the window, the loss time is recomputed,
 and the PTO count resets when an ACK-eliciting packet was acknowledged. -/

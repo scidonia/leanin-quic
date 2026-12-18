@@ -6,8 +6,10 @@ import QuicCheck.Check
 
 Public-API contract scenarios for receiver ACK range maintenance, ACK delay scaling and
 RFC 9000 §19.3.1 frame-field generation, ACK field decoding with typed refusals, and
-frame-field/decode round-trips. All times are explicit `Time` inputs; valid controls accompany
-the boundaries and refusals in the same groups.
+frame-field/decode round-trips. All `Time` inputs are explicit nanoseconds; ACK delay raw
+fields are in units of `2^exp` microseconds and decoded/microsecond delays are microseconds,
+with elapsed nanoseconds floor-converted to whole microseconds before scaling. Valid controls
+accompany the boundaries and refusals in the same groups.
 -/
 
 namespace QuicCheck
@@ -88,9 +90,12 @@ def rangeCases : List CheckCase :=
 
 /-- Scenario 2: ACK delay and frame fields.
 
-At explicit `now`, `ackDelayRaw` floor-divides the elapsed delay by `2^exp`, `ackDelayMicros`
-reconstructs the scaled value, and `frameFields` emits the largest acknowledged packet, first
-range length, additional `(gap, rangeLength)` pairs and raw delay matching the state, with
+`Time` and arrival elapsed times are nanoseconds; `ackDelayRaw` is in units of `2^exp`
+microseconds and `ackDelayMicros` is microseconds. At explicit `now`, `ackDelayRaw`
+floor-converts elapsed nanoseconds to whole microseconds by division by 1000 and then
+floor-divides by `2^exp`, `ackDelayMicros` reconstructs `raw * 2^exp` in microseconds, and
+`frameFields` emits the largest acknowledged packet, first range length, additional
+`(gap, rangeLength)` pairs and raw delay matching the state, with microsecond-floor boundary
 controls for exponents 0 and 3 and an empty state producing no fields.
 -/
 def delayFieldsCases : List CheckCase :=
@@ -108,43 +113,51 @@ def delayFieldsCases : List CheckCase :=
   , checkEq "empty/frameFields" none (AckRanges.frameFields (AckRanges.empty 3) 5000)
   , checkEq "exp3/elapsed-0/raw" 0 (AckRanges.ackDelayRaw delay3 1_000_000)
   , checkEq "exp3/elapsed-0/micros" 0 (AckRanges.ackDelayMicros delay3 1_000_000)
-  , checkEq "exp3/elapsed-7/raw" 0 (AckRanges.ackDelayRaw delay3 1_000_007)
-  , checkEq "exp3/elapsed-7/micros" 0 (AckRanges.ackDelayMicros delay3 1_000_007)
-  , checkEq "exp3/elapsed-8/raw" 1 (AckRanges.ackDelayRaw delay3 1_000_008)
-  , checkEq "exp3/elapsed-8/micros" 8 (AckRanges.ackDelayMicros delay3 1_000_008)
-  , checkEq "exp3/elapsed-80/raw" 10 (AckRanges.ackDelayRaw delay3 1_000_080)
-  , checkEq "exp3/elapsed-80/micros" 80 (AckRanges.ackDelayMicros delay3 1_000_080)
-  , checkEq "exp3/elapsed-87/raw-floor" 10 (AckRanges.ackDelayRaw delay3 1_000_087)
-  , checkEq "exp3/elapsed-87/micros-floor" 80
-      (AckRanges.ackDelayMicros delay3 1_000_087)
-  , checkEq "exp3/elapsed-88/raw" 11 (AckRanges.ackDelayRaw delay3 1_000_088)
-  , checkEq "exp3/elapsed-88/micros" 88 (AckRanges.ackDelayMicros delay3 1_000_088)
-  , checkEq "exp0/elapsed-80/raw" 80 (AckRanges.ackDelayRaw delay0 1_000_080)
-  , checkEq "exp0/elapsed-80/micros" 80 (AckRanges.ackDelayMicros delay0 1_000_080)
-  , checkEq "exp0/elapsed-87/raw" 87 (AckRanges.ackDelayRaw delay0 1_000_087)
-  , checkEq "exp0/elapsed-87/micros" 87 (AckRanges.ackDelayMicros delay0 1_000_087)
+  , checkEq "exp3/elapsed-7000/raw" 0 (AckRanges.ackDelayRaw delay3 1_007_000)
+  , checkEq "exp3/elapsed-7000/micros" 0 (AckRanges.ackDelayMicros delay3 1_007_000)
+  , checkEq "exp3/elapsed-7999/raw" 0 (AckRanges.ackDelayRaw delay3 1_007_999)
+  , checkEq "exp3/elapsed-7999/micros" 0 (AckRanges.ackDelayMicros delay3 1_007_999)
+  , checkEq "exp3/elapsed-8000/raw" 1 (AckRanges.ackDelayRaw delay3 1_008_000)
+  , checkEq "exp3/elapsed-8000/micros" 8 (AckRanges.ackDelayMicros delay3 1_008_000)
+  , checkEq "exp3/elapsed-80000/raw" 10 (AckRanges.ackDelayRaw delay3 1_080_000)
+  , checkEq "exp3/elapsed-80000/micros" 80 (AckRanges.ackDelayMicros delay3 1_080_000)
+  , checkEq "exp3/elapsed-87000/raw-floor" 10 (AckRanges.ackDelayRaw delay3 1_087_000)
+  , checkEq "exp3/elapsed-87000/micros-floor" 80
+      (AckRanges.ackDelayMicros delay3 1_087_000)
+  , checkEq "exp3/elapsed-87999/raw-floor" 10 (AckRanges.ackDelayRaw delay3 1_087_999)
+  , checkEq "exp3/elapsed-87999/micros-floor" 80 (AckRanges.ackDelayMicros delay3 1_087_999)
+  , checkEq "exp3/elapsed-88000/raw" 11 (AckRanges.ackDelayRaw delay3 1_088_000)
+  , checkEq "exp3/elapsed-88000/micros" 88 (AckRanges.ackDelayMicros delay3 1_088_000)
+  , checkEq "exp0/elapsed-0/raw" 0 (AckRanges.ackDelayRaw delay0 1_000_000)
+  , checkEq "exp0/elapsed-0/micros" 0 (AckRanges.ackDelayMicros delay0 1_000_000)
+  , checkEq "exp0/elapsed-999/raw" 0 (AckRanges.ackDelayRaw delay0 1_000_999)
+  , checkEq "exp0/elapsed-999/micros" 0 (AckRanges.ackDelayMicros delay0 1_000_999)
+  , checkEq "exp0/elapsed-80000/raw" 80 (AckRanges.ackDelayRaw delay0 1_080_000)
+  , checkEq "exp0/elapsed-80000/micros" 80 (AckRanges.ackDelayMicros delay0 1_080_000)
+  , checkEq "exp0/elapsed-87999/raw" 87 (AckRanges.ackDelayRaw delay0 1_087_999)
+  , checkEq "exp0/elapsed-87999/micros" 87 (AckRanges.ackDelayMicros delay0 1_087_999)
   , checkEq "frameFields/single-exp3"
       (some { largestAcked := 5, ackDelayRaw := 10, firstAckRange := 0, ranges := [] })
-      (AckRanges.frameFields single3 180)
+      (AckRanges.frameFields single3 80_100)
   , checkEq "frameFields/single-exp0"
       (some { largestAcked := 6, ackDelayRaw := 80, firstAckRange := 1, ranges := [] })
-      (AckRanges.frameFields single0 180)
+      (AckRanges.frameFields single0 80_100)
   , checkEq "frameFields/two-ranges"
       (some { largestAcked := 12, ackDelayRaw := 125, firstAckRange := 2,
               ranges := [(2, 1)] })
-      (AckRanges.frameFields twoRanges 2000)
+      (AckRanges.frameFields twoRanges 1_001_000)
   , checkEq "frameFields/three-ranges"
       (some { largestAcked := 22, ackDelayRaw := 125, firstAckRange := 2,
               ranges := [(6, 2), (2, 1)] })
-      (AckRanges.frameFields threeRanges 2000)
+      (AckRanges.frameFields threeRanges 1_001_000)
   ]
 
 /-- Scenario 3: ACK decode and typed refusals.
 
 `decodeAck` accepts valid range encodings and returns canonical inclusive ranges within
-`[0, largestAcked]` with the delay scaled by `2^exp`. An exponent above 20 and range
-underflows return typed `AckError` values, while boundary encodings and valid controls are
-accepted in the same group.
+`[0, largestAcked]` with the decoded ACK delay in microseconds `ackDelayRaw * 2^exp`. An
+exponent above 20 and range underflows return typed `AckError` values, while boundary
+encodings and valid controls are accepted in the same group.
 -/
 def decodeCases : List CheckCase :=
   [ checkEq "valid/minimal-boundary"
@@ -216,18 +229,20 @@ private def roundTrip (label : String) (s : AckRanges) (now : Time) : List Check
 /-- Scenario 4: frame-field and decode round-trip.
 
 Decoding the fields emitted by `frameFields` with the state's exponent yields exactly the
-state's canonical ranges, the emitted largest acknowledged packet number and the scaled delay.
+state's canonical ranges, the emitted largest acknowledged packet number and the decoded ACK
+delay in microseconds `f.ackDelayRaw * 2^exponent`.
 -/
 def roundTripCases : List CheckCase :=
   roundTrip "single-exp3"
-    (state [{ low := 5, high := 5 }] (some 5) (some 100) 3) 180
+    (state [{ low := 5, high := 5 }] (some 5) (some 100) 3) 80_100
   ++ roundTrip "two-ranges"
-    (state [{ low := 10, high := 12 }, { low := 5, high := 6 }] (some 12) (some 1000) 3) 2000
+    (state [{ low := 10, high := 12 }, { low := 5, high := 6 }] (some 12) (some 1000) 3)
+    1_001_000
   ++ roundTrip "three-ranges"
     (state [{ low := 20, high := 22 }, { low := 10, high := 12 }, { low := 5, high := 6 }]
-      (some 22) (some 1000) 3) 2000
+      (some 22) (some 1000) 3) 1_001_000
   ++ roundTrip "single-exp0"
-    (state [{ low := 5, high := 6 }] (some 6) (some 100) 0) 180
+    (state [{ low := 5, high := 6 }] (some 6) (some 100) 0) 80_100
 
 def groups : List CheckGroup :=
   [ { name := "contract/ack/ranges", cases := rangeCases }

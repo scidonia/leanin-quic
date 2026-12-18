@@ -55,6 +55,17 @@ def rttCases : List CheckCase :=
   let rawMin := RttState.update s1 2000 5000 1000 true 25_000_000
   let largeRtt : RttState :=
     { latestRtt := 0, smoothedRtt := 1_000_000, rttVar := 0, minRtt := some 1_000_000 }
+  let convertBase : RecoveryState :=
+    { RecoveryState.initial 1200 25_000_000 3 with rtt := s1 }
+  let convertSent := convertBase.onPacketSent 1 2000 1200 true
+  let convertAck : ReceivedAck :=
+    { ranges := [{ low := 1, high := 1 }], ackDelay := 3, largestAcked := 1 }
+  let clampAck : ReceivedAck :=
+    { ranges := [{ low := 1, high := 1 }], ackDelay := 30_000, largestAcked := 1 }
+  let convertedRtt : RttState :=
+    { latestRtt := 9000, smoothedRtt := 4625, rttVar := 2750, minRtt := some 4000 }
+  let clampedRtt : RttState :=
+    { latestRtt := 12000, smoothedRtt := 5000, rttVar := 3500, minRtt := some 4000 }
   [ checkEq "first/unconfirmed" firstExpected firstUnconfirmed
   , checkEq "first/confirmed-ignores-delay" firstExpected firstConfirmed
   , checkEq "ewma/unconfirmed"
@@ -78,6 +89,18 @@ def rttCases : List CheckCase :=
   , checkEq "lossDelay/granularity-floor" 1_000_000 (RttState.lossDelay s1)
   , checkEq "lossDelay/above-granularity" 1_125_000 (RttState.lossDelay largeRtt)
   ]
+  ++ checkAckCases "onAck/ackDelay-micros-to-ns" (fun o =>
+      [ checkEq "onAck/rtt" convertedRtt o.state.rtt
+      , checkEq "onAck/acked" [1] (o.acked.map SentPacket.packetNumber)
+      , checkEq "onAck/lost" [] o.lost
+      , checkEq "onAck/remaining" [] (o.state.sent.map SentPacket.packetNumber)
+      , checkEq "onAck/bytesInFlight" 0 o.state.congestion.bytesInFlight
+      ]) (convertSent.onAck 14000 convertAck true)
+  ++ checkAckCases "onAck/ackDelay-clamped-to-maxAckDelay" (fun o =>
+      [ checkEq "onAck-clamped/rtt" clampedRtt o.state.rtt
+      , checkEq "onAck-clamped/acked" [1] (o.acked.map SentPacket.packetNumber)
+      , checkEq "onAck-clamped/lost" [] o.lost
+      ]) (convertSent.onAck 14000 clampAck true)
 
 /-- Loss packet- and time-threshold boundaries, ACK/lost partition, bytes in flight and refusals. -/
 def lossCases : List CheckCase :=
@@ -184,9 +207,21 @@ def lossCases : List CheckCase :=
         (sent1.onAck 200 ack2 false)
      ]
   ++ checkAckOk "control/ack-largestSent" okExpected (sent1.onAck 200 ack1 false)
+  ++ [ checkEq "nonAe/sent"
+        [{ packetNumber := 3, sentAt := 100, size := 800, ackEliciting := false }]
+        nonAe.sent
+     , checkEq "nonAe/bytesInFlight" 800 nonAe.congestion.bytesInFlight
+     , checkEq "nonAe/largestSent" (some 3) nonAe.largestSent
+     , checkBool "nonAe/well-formed" (decide (RecoveryState.WellFormed nonAe))
+     , checkEq "nonAe/ptoDeadline" none nonAe.ptoDeadline
+     ]
   ++ checkAckCases "ptoCount/non-ack-eliciting" (fun o =>
       [ checkEq "ptoCount-preserved" 2 o.state.ptoCount
       , checkEq "acked-packetNumbers" [3] (o.acked.map SentPacket.packetNumber)
+      , checkEq "nonAe/ack-remaining-sent" [] o.state.sent
+      , checkEq "nonAe/ack-bytesInFlight" 0 o.state.congestion.bytesInFlight
+      , checkEq "nonAe/ack-lost" [] o.lost
+      , checkBool "nonAe/ack-well-formed" (decide (RecoveryState.WellFormed o.state))
       ]) (nonAe.onAck 200 ack3 false)
 
 /-- PTO formula, backoff, probe expiry, loss-time expiry and persistent congestion. -/

@@ -92,59 +92,75 @@ def rangeCases : List CheckCase :=
 def delayAndFieldsCases : List CheckCase :=
   let s3 := AckRanges.receive (AckRanges.empty 3) 5 1_000_000
   let s0 := AckRanges.receive (AckRanges.empty 0) 5 1_000_000
+  let singleExp3 := AckRanges.receive (AckRanges.empty 3) 5 1_000_000
   let twoRanges : AckRanges :=
     { ranges := [{ low := 10, high := 12 }, { low := 5, high := 6 }]
       largestReceived := some 12
-      largestReceivedTime := some 1000
+      largestReceivedTime := some 1_000_000
       ackDelayExponent := 3 }
   let threeRanges : AckRanges :=
     { ranges := [{ low := 20, high := 22 }, { low := 10, high := 12 }, { low := 5, high := 6 }]
       largestReceived := some 22
-      largestReceivedTime := some 1000
+      largestReceivedTime := some 1_000_000
       ackDelayExponent := 3 }
   let singleExp0 : AckRanges :=
     { ranges := [{ low := 5, high := 6 }]
       largestReceived := some 6
-      largestReceivedTime := some 100
+      largestReceivedTime := some 1_000_000
       ackDelayExponent := 0 }
   [ checkEq "empty/raw" 0 (AckRanges.ackDelayRaw (AckRanges.empty 3) 5000)
   , checkEq "empty/micros" 0 (AckRanges.ackDelayMicros (AckRanges.empty 3) 5000)
   , checkEq "empty/frameFields" none (AckRanges.frameFields (AckRanges.empty 3) 500)
   , checkEq "exp3/raw-zero" 0 (AckRanges.ackDelayRaw s3 1_000_000)
   , checkEq "exp3/micros-zero" 0 (AckRanges.ackDelayMicros s3 1_000_000)
-  , checkEq "exp3/raw-80" 10 (AckRanges.ackDelayRaw s3 1_000_080)
-  , checkEq "exp3/micros-80" 80 (AckRanges.ackDelayMicros s3 1_000_080)
-  , checkEq "exp3/raw-floor" 10 (AckRanges.ackDelayRaw s3 1_000_087)
-  , checkEq "exp3/micros-floor" 80 (AckRanges.ackDelayMicros s3 1_000_087)
-  , checkEq "exp3/raw-next" 11 (AckRanges.ackDelayRaw s3 1_000_088)
-  , checkEq "exp3/micros-next" 88 (AckRanges.ackDelayMicros s3 1_000_088)
-  , checkEq "exp0/raw-80" 80 (AckRanges.ackDelayRaw s0 1_000_080)
-  , checkEq "exp0/micros-80" 80 (AckRanges.ackDelayMicros s0 1_000_080)
-  , checkEq "exp0/raw-87" 87 (AckRanges.ackDelayRaw s0 1_000_087)
-  , checkEq "exp0/micros-87" 87 (AckRanges.ackDelayMicros s0 1_000_087)
+  , checkEq "exp3/raw-7000ns" 0 (AckRanges.ackDelayRaw s3 1_007_000)
+  , checkEq "exp3/micros-7000ns" 0 (AckRanges.ackDelayMicros s3 1_007_000)
+  , checkEq "exp3/raw-7999ns" 0 (AckRanges.ackDelayRaw s3 1_007_999)
+  , checkEq "exp3/micros-7999ns" 0 (AckRanges.ackDelayMicros s3 1_007_999)
+  , checkEq "exp3/raw-8000ns" 1 (AckRanges.ackDelayRaw s3 1_008_000)
+  , checkEq "exp3/micros-8000ns" 8 (AckRanges.ackDelayMicros s3 1_008_000)
+  , checkEq "exp3/raw-80us" 10 (AckRanges.ackDelayRaw s3 1_080_000)
+  , checkEq "exp3/micros-80us" 80 (AckRanges.ackDelayMicros s3 1_080_000)
+  , checkEq "exp3/raw-87000ns" 10 (AckRanges.ackDelayRaw s3 1_087_000)
+  , checkEq "exp3/micros-87000ns" 80 (AckRanges.ackDelayMicros s3 1_087_000)
+  , checkEq "exp3/raw-87999ns" 10 (AckRanges.ackDelayRaw s3 1_087_999)
+  , checkEq "exp3/micros-87999ns" 80 (AckRanges.ackDelayMicros s3 1_087_999)
+  , checkEq "exp3/raw-88000ns" 11 (AckRanges.ackDelayRaw s3 1_088_000)
+  , checkEq "exp3/micros-88000ns" 88 (AckRanges.ackDelayMicros s3 1_088_000)
+  , checkEq "exp0/raw-zero" 0 (AckRanges.ackDelayRaw s0 1_000_000)
+  , checkEq "exp0/micros-zero" 0 (AckRanges.ackDelayMicros s0 1_000_000)
+  , checkEq "exp0/raw-999ns" 0 (AckRanges.ackDelayRaw s0 1_000_999)
+  , checkEq "exp0/micros-999ns" 0 (AckRanges.ackDelayMicros s0 1_000_999)
+  , checkEq "exp0/raw-80us" 80 (AckRanges.ackDelayRaw s0 1_080_000)
+  , checkEq "exp0/micros-80us" 80 (AckRanges.ackDelayMicros s0 1_080_000)
+  , checkEq "exp0/raw-87999ns" 87 (AckRanges.ackDelayRaw s0 1_087_999)
+  , checkEq "exp0/micros-87999ns" 87 (AckRanges.ackDelayMicros s0 1_087_999)
+  , checkEq "frameFields/single-exp3"
+      (some { largestAcked := 5, ackDelayRaw := 10, firstAckRange := 0, ranges := [] })
+      (AckRanges.frameFields singleExp3 1_080_000)
   , checkEq "frameFields/two-ranges"
       (some { largestAcked := 12, ackDelayRaw := 125, firstAckRange := 2,
               ranges := [(2, 1)] })
-      (AckRanges.frameFields twoRanges 2000)
+      (AckRanges.frameFields twoRanges 2_000_000)
   , checkEq "frameFields/three-ranges"
       (some { largestAcked := 22, ackDelayRaw := 125, firstAckRange := 2,
               ranges := [(6, 2), (2, 1)] })
-      (AckRanges.frameFields threeRanges 2000)
+      (AckRanges.frameFields threeRanges 2_000_000)
   , checkEq "frameFields/exp0"
       (some { largestAcked := 6, ackDelayRaw := 80, firstAckRange := 1, ranges := [] })
-      (AckRanges.frameFields singleExp0 180) ]
+      (AckRanges.frameFields singleExp0 1_080_000) ]
 
 /-- Decode valid ACK fields, including boundaries and round-trip controls. -/
 def decodeCases : List CheckCase :=
   let twoRanges : AckRanges :=
     { ranges := [{ low := 10, high := 12 }, { low := 5, high := 6 }]
       largestReceived := some 12
-      largestReceivedTime := some 1000
+      largestReceivedTime := some 1_000_000
       ackDelayExponent := 3 }
   let threeRanges : AckRanges :=
     { ranges := [{ low := 20, high := 22 }, { low := 10, high := 12 }, { low := 5, high := 6 }]
       largestReceived := some 22
-      largestReceivedTime := some 1000
+      largestReceivedTime := some 1_000_000
       ackDelayExponent := 3 }
   [ checkDecodeOk "minimal-boundary"
       { ranges := [{ low := 0, high := 0 }], ackDelay := 0, largestAcked := 0 }
@@ -171,10 +187,10 @@ def decodeCases : List CheckCase :=
       { ranges := [{ low := 20, high := 22 }, { low := 10, high := 12 }, { low := 5, high := 6 }]
         ackDelay := 1000, largestAcked := 22 }
       (decodeAck 3 22 125 2 [(6, 2), (2, 1)])
-  , checkDecodeRoundTrip "roundtrip/two-ranges" twoRanges 2000
-  , checkDecodeRoundTrip "roundtrip/three-ranges" threeRanges 2000
+  , checkDecodeRoundTrip "roundtrip/two-ranges" twoRanges 2_000_000
+  , checkDecodeRoundTrip "roundtrip/three-ranges" threeRanges 2_000_000
   , checkDecodeRoundTrip "roundtrip/single-exp3"
-      (AckRanges.receive (AckRanges.empty 3) 5 100) 180 ]
+      (AckRanges.receive (AckRanges.empty 3) 5 1_000_000) 1_080_000 ]
 
 /-- Typed refusals paired with valid controls in the same run. -/
 def refusalCases : List CheckCase :=

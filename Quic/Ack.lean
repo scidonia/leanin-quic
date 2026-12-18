@@ -4,12 +4,13 @@
 This module maintains a receiver's acknowledged packet-number ranges and ACK delay, emits the
 RFC 9000 §19.3.1 ACK frame fields, and decodes received ACK fields back into canonical packet
 ranges with typed refusals. Time is an explicit `Time` value (nanoseconds) supplied by the caller;
-no function reads a clock, opens a socket or uses FFI.
+no function reads a clock, opens a socket or uses FFI. ACK delay on the wire and in decoded ACKs
+is in microseconds; elapsed nanoseconds are floor-converted to whole microseconds before scaling.
 
 * `AckRanges.receive` records a received packet number, merging contiguous or overlapping ranges
   and updating the largest received packet number and arrival time only for a larger packet.
-* `AckRanges.ackDelayRaw` and `AckRanges.ackDelayMicros` scale ACK delay by
-  `2 ^ ackDelayExponent` with floor encoding as on the wire.
+* `AckRanges.ackDelayRaw` and `AckRanges.ackDelayMicros` floor elapsed nanoseconds to whole
+  microseconds and scale ACK delay by `2 ^ ackDelayExponent` with floor encoding as on the wire.
 * `AckRanges.frameFields` emits `largestAcked`, `ackDelayRaw`, `firstAckRange` and the additional
   `(gap, rangeLength)` pairs for the maintained canonical ranges.
 * `decodeAck` validates the delay exponent, the first range and every additional range, returning
@@ -121,15 +122,16 @@ def AckRanges.receive (s : AckRanges) (pn : Nat) (now : Time) : AckRanges :=
 
 /-- RFC 9000 §19.3 ACK Delay field in units of `2 ^ ackDelayExponent` microseconds.
 
-With no recorded arrival time the result is `0`; otherwise the elapsed `now - largestReceivedTime`
-is floor-divided by `2 ^ ackDelayExponent`. -/
+`now` and `largestReceivedTime` are `Time` nanoseconds. With no recorded arrival time the result
+is `0`; otherwise the elapsed `now - largestReceivedTime` nanoseconds are floor-converted to
+whole microseconds by division by 1000 and then floor-divided by `2 ^ ackDelayExponent`. -/
 def AckRanges.ackDelayRaw (s : AckRanges) (now : Time) : Nat :=
   match s.largestReceivedTime with
   | none => 0
-  | some t => (now - t) / 2 ^ s.ackDelayExponent
+  | some t => ((now - t) / 1000) / 2 ^ s.ackDelayExponent
 
 /-- ACK delay in microseconds reconstructed from the raw field as
-`ackDelayRaw * 2 ^ ackDelayExponent`. -/
+`ackDelayRaw * 2 ^ ackDelayExponent` (the floor-quantized encoding as on the wire). -/
 def AckRanges.ackDelayMicros (s : AckRanges) (now : Time) : Nat :=
   AckRanges.ackDelayRaw s now * 2 ^ s.ackDelayExponent
 
@@ -141,8 +143,9 @@ def AckRanges.additionalRanges : List PacketRange → List (Nat × Nat)
   | prev :: next :: rest =>
       (prev.low - next.high - 2, next.high - next.low) :: AckRanges.additionalRanges (next :: rest)
 
-/-- ACK frame fields as carried on the wire: `largestAcked`, `ackDelayRaw`, `firstAckRange` and
-the additional `(gap, rangeLength)` pairs. -/
+/-- ACK frame fields as carried on the wire: `largestAcked`, `ackDelayRaw` in units of
+`2 ^ ackDelayExponent` microseconds, `firstAckRange` and the additional `(gap, rangeLength)`
+pairs. -/
 structure AckFrameFields where
   largestAcked : Nat
   ackDelayRaw : Nat
@@ -163,8 +166,8 @@ def AckRanges.frameFields (s : AckRanges) (now : Time) : Option AckFrameFields :
              firstAckRange := r.high - r.low
              ranges := AckRanges.additionalRanges (r :: rest) }
 
-/-- A decoded ACK: canonical packet ranges, the scaled ACK delay in microseconds, and the largest
-acknowledged packet number. -/
+/-- A decoded ACK: canonical packet ranges, the decoded ACK delay in microseconds (the raw field
+times `2 ^ ackDelayExponent`), and the largest acknowledged packet number. -/
 structure ReceivedAck where
   ranges : List PacketRange
   ackDelay : Nat
@@ -193,8 +196,8 @@ def AckRanges.decodeAdditional (prevLow : Nat) :
 
 Refuses `invalidDelayExponent` when the exponent exceeds 20, and `invalidRange` when
 `firstAckRange > largestAcked` or when any additional `(gap, length)` pair underflows. Accepted
-ranges are descending, non-adjacent, non-empty and within `[0, largestAcked]`; `ackDelay` is
-`ackDelayRaw * 2 ^ ackDelayExponent`. -/
+ranges are descending, non-adjacent, non-empty and within `[0, largestAcked]`; `ackDelay` is the
+decoded microsecond delay `ackDelayRaw * 2 ^ ackDelayExponent`. -/
 def decodeAck (ackDelayExponent : Nat) (largestAcked ackDelayRaw firstAckRange : Nat)
     (ranges : List (Nat × Nat)) : Except AckError ReceivedAck :=
   if ackDelayExponent > 20 then
