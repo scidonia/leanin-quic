@@ -20,17 +20,24 @@ which of the two ran.
 - `lake build` builds the `Quic` library: root module `Quic` plus every module under `Quic/`.
   Everything under `tests/` and `packages/` stays out of the default target.
 - The runnable check executable is not part of the default target: run
-  `nix develop "path:$PWD" -c lake exe quic-check` (67 groups, 1271 cases at Milestone 1).
+  `nix develop "path:$PWD" -c lake exe quic-check` (96 groups, 1896 cases).
 - `lake build` and `quic-check` are coding and check evidence only: neither performs a packet
   exchange, handshake, operational connection, or peer behavior, and neither exercises a socket.
-- Status: Milestone 1 delivers the pure, FFI-free Q1 wire core (variable-length integers,
+- Status: the pure, FFI-free QUIC core delivers the Q1 wire core (variable-length integers,
   packet-number encoding and reconstruction, long and short packet headers, frames, transport
-  parameters) and the Q3 stream/flow core (stream IDs, sending and receiving state machines,
-  flow-control accounting), with 9 proof modules and 15 kernel-checked theorem declarations
-  under `Quic/Proof/` and the runnable `quic-check` executable under `tests/` (67 groups, 1271
-  cases). Packet protection (Q2), the connection engine (Q4), recovery (Q5), the LeanIn carrier
-  (Q6, `packages/quic-leanin`), and the TLS adapter are not yet built and remain planned;
-  HTTP/3 stays in `sc-http-lean`.
+  parameters), the Q3 stream/flow core (stream IDs, sending and receiving state machines,
+  flow-control accounting), and connection support from Q4: connection-ID issue and retirement
+  with unique strictly increasing sequence numbers, active routing, active-only stateless-reset
+  token lookup, refusal to reuse a stateless-reset token across active and retired entries
+  (RFC 9000 §10.3) with retired entries retaining their issued token value as history, and
+  role-dependent transport-parameter validation over `Quic.TransportParams` (client-forbidden
+  server-only parameters, connection-ID correlations, and forbidden value bounds), with 11 proof
+  modules and 29 kernel-checked theorem declarations under `Quic/Proof/` and the runnable
+  `quic-check` executable under `tests/` (96 groups, 1896 cases). The rest of the connection
+  engine (Q4: encryption levels, handshake seam, ACK ranges, close, idle timeout, and scripted
+  exchange), packet protection (Q2), recovery (Q5), the LeanIn carrier (Q6,
+  `packages/quic-leanin`), and the TLS adapter are not yet built and remain planned; HTTP/3 stays
+  in `sc-http-lean`. The `preferred_address` transport-parameter model omits the RFC 9000 §18.2 16-byte stateless reset token field; full wire-level `preferred_address` support is deferred to a separate codec repair.
 
 ## Proofs
 
