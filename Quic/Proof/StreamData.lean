@@ -38,7 +38,7 @@ granted credit, advances the next index by one, and leaves the credit unchanged.
 
 namespace Quic
 
-theorem RecvStream.receiveData_extra_open (s s' : RecvStream) (offset len : Nat) (fin : Bool)
+private theorem RecvStream.receiveData_extra_open (s s' : RecvStream) (offset len : Nat) (fin : Bool)
     (hs : s.state = .recv ∨ s.state = .sizeKnown ∨ s.state = .data)
     (h : RecvStream.receiveData s offset len fin = .ok s') :
     s'.state ≠ .reset
@@ -112,7 +112,7 @@ theorem RecvStream.receiveData_extra_open (s s' : RecvStream) (offset len : Nat)
                 injection hsome with hfe
                 exact ⟨hfe.symm, Nat.le_of_not_lt h1⟩
 
-theorem RecvStream.receiveData_extra (s s' : RecvStream) (offset len : Nat) (fin : Bool)
+private theorem RecvStream.receiveData_extra (s s' : RecvStream) (offset len : Nat) (fin : Bool)
     (h : RecvStream.receiveData s offset len fin = .ok s') :
     s'.state ≠ .reset
       ∧ (∀ f, s.finalSize = none → s'.finalSize = some f →
@@ -127,7 +127,7 @@ theorem RecvStream.receiveData_extra (s s' : RecvStream) (offset len : Nat) (fin
   | data =>
       simpa [hs] using receiveData_extra_open s s' offset len fin (Or.inr (Or.inr hs)) h
 
-theorem RecvStream.receiveReset_preserves_open (s s' : RecvStream) (code : Varint)
+private theorem RecvStream.receiveReset_preserves_open (s s' : RecvStream) (code : Varint)
     (finalSize : Nat)
     (hs : s.state = .recv ∨ s.state = .sizeKnown ∨ s.state = .data)
     (h : RecvStream.receiveReset s code finalSize = .ok s') :
@@ -156,7 +156,7 @@ theorem RecvStream.receiveReset_preserves_open (s s' : RecvStream) (code : Varin
             subst s'
             exact ⟨rfl, rfl⟩
 
-theorem RecvStream.receiveReset_preserves (s s' : RecvStream) (code : Varint)
+private theorem RecvStream.receiveReset_preserves (s s' : RecvStream) (code : Varint)
     (finalSize : Nat)
     (h : RecvStream.receiveReset s code finalSize = .ok s') :
     s'.highestOffset = s.highestOffset ∧ s'.maxData = s.maxData := by
@@ -170,30 +170,7 @@ theorem RecvStream.receiveReset_preserves (s s' : RecvStream) (code : Varint)
   | data =>
       exact receiveReset_preserves_open s s' code finalSize (Or.inr (Or.inr hs)) h
 
-theorem insertSegment_mem_old (seg x : Segment) (segs : List Segment)
-    (h : x ∈ segs) : x ∈ insertSegment seg segs := by
-  induction segs with
-  | nil => cases h
-  | cons s rest ih =>
-      by_cases hle : seg.offset ≤ s.offset
-      · simp only [insertSegment, hle, ite_true]
-        exact List.mem_cons_of_mem seg h
-      · simp only [insertSegment, hle, ite_false]
-        rcases List.mem_cons.mp h with rfl | htail
-        · exact List.mem_cons_self ..
-        · exact List.mem_cons_of_mem s (ih htail)
-
-theorem insertSegment_self_mem (seg : Segment) (segs : List Segment) :
-    seg ∈ insertSegment seg segs := by
-  induction segs with
-  | nil => simp [insertSegment]
-  | cons s rest ih =>
-      by_cases hle : seg.offset ≤ s.offset
-      · simp [insertSegment, hle]
-      · simp only [insertSegment, hle, ite_false]
-        exact List.mem_cons_of_mem s ih
-
-theorem insertSegment_mem_cases (seg x : Segment) (segs : List Segment)
+private theorem insertSegment_mem_cases (seg x : Segment) (segs : List Segment)
     (h : x ∈ insertSegment seg segs) : x = seg ∨ x ∈ segs := by
   induction segs with
   | nil =>
@@ -212,7 +189,7 @@ theorem insertSegment_mem_cases (seg x : Segment) (segs : List Segment)
           · exact Or.inl rfl
           · exact Or.inr (List.mem_cons_of_mem s hmem)
 
-theorem insertSegment_pairwise (seg : Segment) (segs : List Segment)
+private theorem insertSegment_pairwise (seg : Segment) (segs : List Segment)
     (h : segs.Pairwise (fun a b => a.offset ≤ b.offset)) :
     (insertSegment seg segs).Pairwise (fun a b => a.offset ≤ b.offset) := by
   induction segs with
@@ -240,7 +217,7 @@ theorem insertSegment_pairwise (seg : Segment) (segs : List Segment)
               · exact hhead b hmem
             · exact ih hrest
 
-theorem contiguousEnd_le (segs : List Segment) (acc bound : Nat)
+private theorem contiguousEnd_le (segs : List Segment) (acc bound : Nat)
     (hacc : acc ≤ bound)
     (hsegs : ∀ s ∈ segs, s.endOffset ≤ bound) :
     contiguousEnd segs acc ≤ bound := by
