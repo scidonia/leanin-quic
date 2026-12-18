@@ -1007,7 +1007,8 @@ private def witnessPreferredAddr : PreferredAddress :=
     ipv4Port := 443
     ipv6 := List.replicate 16 (0 : UInt8)
     ipv6Port := 8443
-    connectionId := [0xaa, 0xbb, 0xcc, 0xdd] }
+    connectionId := [0xaa, 0xbb, 0xcc, 0xdd]
+    statelessResetToken := witnessTok16 }
 
 private def witnessPreferredAddr20 : PreferredAddress :=
   { witnessPreferredAddr with connectionId := witnessCid20 }

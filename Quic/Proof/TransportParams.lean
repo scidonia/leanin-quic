@@ -298,7 +298,8 @@ private theorem validPreferredAddress_eq_true {pa : PreferredAddress} :
     validPreferredAddress pa = true ↔
       pa.ipv4.length = 4 ∧ pa.ipv6.length = 16 ∧
       pa.ipv4Port < 65536 ∧ pa.ipv6Port < 65536 ∧
-      1 ≤ pa.connectionId.length ∧ pa.connectionId.length ≤ 20 := by
+      1 ≤ pa.connectionId.length ∧ pa.connectionId.length ≤ 20 ∧
+      pa.statelessResetToken.length = 16 := by
   simp [validPreferredAddress, Bool.and_eq_true, and_assoc]
 
 private theorem validPreferredAddressOpt_eq_true {o : Option PreferredAddress} :
@@ -441,7 +442,8 @@ private theorem u16OfBytes_u16Bytes (n : Nat) (h : n < 65536) :
 private theorem decodePreferredAddressBytes_encode (pa : PreferredAddress)
     (hipv4 : pa.ipv4.length = 4) (hipv6 : pa.ipv6.length = 16)
     (hport4 : pa.ipv4Port < 65536) (hport6 : pa.ipv6Port < 65536)
-    (hcid1 : 1 ≤ pa.connectionId.length) (hcid20 : pa.connectionId.length ≤ 20) :
+    (hcid1 : 1 ≤ pa.connectionId.length) (hcid20 : pa.connectionId.length ≤ 20)
+    (htok : pa.statelessResetToken.length = 16) :
     decodePreferredAddressBytes (preferredAddressBytes pa) = .ok pa := by
   have hcidlen : pa.connectionId.length < 256 := by omega
   have hbyte : (Varint.byteOf pa.connectionId.length).toNat = pa.connectionId.length :=
@@ -452,34 +454,44 @@ private theorem decodePreferredAddressBytes_encode (pa : PreferredAddress)
     u16OfBytes_u16Bytes pa.ipv6Port hport6
   have hsplit4 : splitParamExact 4
       (pa.ipv4 ++ (u16Bytes pa.ipv4Port ++ (pa.ipv6 ++ (u16Bytes pa.ipv6Port
-        ++ ([Varint.byteOf pa.connectionId.length] ++ pa.connectionId))))) =
+        ++ ([Varint.byteOf pa.connectionId.length]
+          ++ (pa.connectionId ++ pa.statelessResetToken)))))) =
       .ok (pa.ipv4, u16Bytes pa.ipv4Port ++ (pa.ipv6 ++ (u16Bytes pa.ipv6Port
-        ++ ([Varint.byteOf pa.connectionId.length] ++ pa.connectionId)))) := by
+        ++ ([Varint.byteOf pa.connectionId.length]
+          ++ (pa.connectionId ++ pa.statelessResetToken))))) := by
     rw [← hipv4]
     exact splitParamExact_append _ _
   simp only [decodePreferredAddressBytes, preferredAddressBytes, hsplit4]
   have hsplit2 : splitParamExact 2
       (u16Bytes pa.ipv4Port ++ (pa.ipv6 ++ (u16Bytes pa.ipv6Port
-        ++ ([Varint.byteOf pa.connectionId.length] ++ pa.connectionId)))) =
+        ++ ([Varint.byteOf pa.connectionId.length]
+          ++ (pa.connectionId ++ pa.statelessResetToken))))) =
       .ok (u16Bytes pa.ipv4Port, pa.ipv6 ++ (u16Bytes pa.ipv6Port
-        ++ ([Varint.byteOf pa.connectionId.length] ++ pa.connectionId))) := by
+        ++ ([Varint.byteOf pa.connectionId.length]
+          ++ (pa.connectionId ++ pa.statelessResetToken)))) := by
     simpa [u16Bytes] using splitParamExact_append
       (u16Bytes pa.ipv4Port) (pa.ipv6 ++ (u16Bytes pa.ipv6Port
-        ++ ([Varint.byteOf pa.connectionId.length] ++ pa.connectionId)))
+        ++ ([Varint.byteOf pa.connectionId.length]
+          ++ (pa.connectionId ++ pa.statelessResetToken))))
   simp only [hsplit2]
   have hsplit16 : splitParamExact 16
       (pa.ipv6 ++ (u16Bytes pa.ipv6Port
-        ++ ([Varint.byteOf pa.connectionId.length] ++ pa.connectionId))) =
+        ++ ([Varint.byteOf pa.connectionId.length]
+          ++ (pa.connectionId ++ pa.statelessResetToken)))) =
       .ok (pa.ipv6, u16Bytes pa.ipv6Port
-        ++ ([Varint.byteOf pa.connectionId.length] ++ pa.connectionId)) := by
+        ++ ([Varint.byteOf pa.connectionId.length]
+          ++ (pa.connectionId ++ pa.statelessResetToken))) := by
     rw [← hipv6]
     exact splitParamExact_append _ _
   simp only [hsplit16]
   have hsplit2b : splitParamExact 2
-      (u16Bytes pa.ipv6Port ++ ([Varint.byteOf pa.connectionId.length] ++ pa.connectionId)) =
-      .ok (u16Bytes pa.ipv6Port, [Varint.byteOf pa.connectionId.length] ++ pa.connectionId) := by
+      (u16Bytes pa.ipv6Port ++ ([Varint.byteOf pa.connectionId.length]
+        ++ (pa.connectionId ++ pa.statelessResetToken))) =
+      .ok (u16Bytes pa.ipv6Port, [Varint.byteOf pa.connectionId.length]
+        ++ (pa.connectionId ++ pa.statelessResetToken)) := by
     simpa [u16Bytes] using splitParamExact_append
-      (u16Bytes pa.ipv6Port) ([Varint.byteOf pa.connectionId.length] ++ pa.connectionId)
+      (u16Bytes pa.ipv6Port) ([Varint.byteOf pa.connectionId.length]
+        ++ (pa.connectionId ++ pa.statelessResetToken))
   simp only [hsplit2b]
   simp only [List.singleton_append, hbyte]
   have hcond : (decide (pa.connectionId.length = 0)
@@ -489,8 +501,15 @@ private theorem decodePreferredAddressBytes_encode (pa : PreferredAddress)
     simp [h1, h2]
   simp only [hcond, Bool.false_eq_true, ite_false]
   have hsplitcid : splitParamExact pa.connectionId.length
-      pa.connectionId = .ok (pa.connectionId, []) := splitParamExact_self pa.connectionId
-  simp only [hsplitcid, hport4dec, hport6dec]
+      (pa.connectionId ++ pa.statelessResetToken) =
+      .ok (pa.connectionId, pa.statelessResetToken) :=
+    splitParamExact_append _ _
+  simp only [hsplitcid]
+  have hsplittok : splitParamExact 16 pa.statelessResetToken =
+      .ok (pa.statelessResetToken, []) := by
+    rw [← htok]
+    exact splitParamExact_self _
+  simp only [hsplittok, hport4dec, hport6dec]
 
 private theorem parsePreferredAddressOpt_map_eq_ok (o : Option PreferredAddress)
     (h : ∀ pa, o = some pa → validPreferredAddress pa = true) :
@@ -499,9 +518,9 @@ private theorem parsePreferredAddressOpt_map_eq_ok (o : Option PreferredAddress)
   | none => rfl
   | some pa =>
       have hvp := (validPreferredAddress_eq_true).mp (h pa rfl)
-      rcases hvp with ⟨hipv4, hipv6, hport4, hport6, hcid1, hcid20⟩
+      rcases hvp with ⟨hipv4, hipv6, hport4, hport6, hcid1, hcid20, htok⟩
       simp [parsePreferredAddressOpt,
-        decodePreferredAddressBytes_encode pa hipv4 hipv6 hport4 hport6 hcid1 hcid20]
+        decodePreferredAddressBytes_encode pa hipv4 hipv6 hport4 hport6 hcid1 hcid20 htok]
 
 theorem decodeTransportParameters_encode (tp : TransportParameters) (bs : Bytes)
     (henc : encodeTransportParameters tp = .ok bs) :

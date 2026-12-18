@@ -5,8 +5,9 @@ import QuicCheck.Check
 # Transport parameter validation check vectors
 
 Check vectors for `Quic.Connection.Params`: structural validity delegated to the transport
-parameter codec, role-dependent connection-ID rules for RFC 9000 §7.3/§7.4/§18.2 (client-forbidden
-server-only parameters, required and matched `initial_source_connection_id`, server
+parameter codec (including the `preferred_address` trailing 16-byte stateless reset token),
+role-dependent connection-ID rules for RFC 9000 §7.3/§7.4/§18.2 (client-forbidden server-only
+parameters, required and matched `initial_source_connection_id`, server
 `original_destination_connection_id`, conditional `retry_source_connection_id`, and
 `preferred_address` with a zero-length server handshake connection ID), forbidden-value bounds,
 absent-value and zero-value acceptance, and accepted parameters returned unchanged. Every refusal
@@ -41,7 +42,14 @@ private def preferredAddr : PreferredAddress :=
     ipv4Port := 443
     ipv6 := zeros 16
     ipv6Port := 8443
-    connectionId := [0xaa, 0xbb, 0xcc, 0xdd] }
+    connectionId := [0xaa, 0xbb, 0xcc, 0xdd]
+    statelessResetToken := resetTok }
+
+private def token15Addr : PreferredAddress :=
+  { preferredAddr with statelessResetToken := zeros 15 }
+
+private def token17Addr : PreferredAddress :=
+  { preferredAddr with statelessResetToken := zeros 17 }
 
 private def serverCtx (clientIscid : Bytes := cidA) : TransportParameterContext :=
   TransportParameterContext.forServer clientIscid
@@ -133,6 +141,49 @@ def structuralCases : List CheckCase :=
       (validateTransportParameters (clientCtx cidA odcid)
         { serverBase with
             preferredAddress := some { preferredAddr with connectionId := cid21 } })
+  , -- Preferred-address stateless reset token length is structurally invalid in both roles and
+    -- precedes every later server-only, connection-ID and forbidden-value rule.
+    checkEq "preferred-address/token-15-client-role"
+      (err (.structurallyInvalid .invalidLength))
+      (validateTransportParameters (clientCtx cidA odcid)
+        { serverBase with preferredAddress := some token15Addr })
+  , checkEq "preferred-address/token-17-client-role"
+      (err (.structurallyInvalid .invalidLength))
+      (validateTransportParameters (clientCtx cidA odcid)
+        { serverBase with preferredAddress := some token17Addr })
+  , checkEq "preferred-address/token-15-server-role"
+      (err (.structurallyInvalid .invalidLength))
+      (validateTransportParameters (serverCtx cidA)
+        { clientBase with preferredAddress := some token15Addr })
+  , checkEq "preferred-address/token-15-before-server-only"
+      (err (.structurallyInvalid .invalidLength))
+      (validateTransportParameters (serverCtx cidA)
+        { clientBase with
+            originalDestinationConnectionId := some odcid
+            preferredAddress := some token15Addr })
+  , checkEq "preferred-address/token-15-before-missing-iscid"
+      (err (.structurallyInvalid .invalidLength))
+      (validateTransportParameters (clientCtx cidA odcid)
+        { serverBase with
+            initialSourceConnectionId := none
+            preferredAddress := some token15Addr })
+  , checkEq "preferred-address/token-15-before-odcid-and-retry"
+      (err (.structurallyInvalid .invalidLength))
+      (validateTransportParameters (clientCtx cidA odcid)
+        { initialSourceConnectionId := some cidA
+          originalDestinationConnectionId := none
+          retrySourceConnectionId := some retryCid
+          preferredAddress := some token15Addr })
+  , checkEq "preferred-address/token-15-before-zero-length-server-cid"
+      (err (.structurallyInvalid .invalidLength))
+      (validateTransportParameters (clientCtx [] odcid)
+        { zeroIscidBase with preferredAddress := some token15Addr })
+  , checkEq "preferred-address/token-15-before-forbidden-value"
+      (err (.structurallyInvalid .invalidLength))
+      (validateTransportParameters (clientCtx cidA odcid)
+        { serverBase with
+            maxUdpPayloadSize := some (v 1199 (by decide))
+            preferredAddress := some token15Addr })
   , -- Structurally valid controls in the same run.
     checkEq "control/structurally-valid-client" (ok clientBase)
       (validateTransportParameters (serverCtx cidA) clientBase)
@@ -160,6 +211,10 @@ def clientForbiddenCases : List CheckCase :=
       (validateTransportParameters (serverCtx cidA)
         { clientBase with statelessResetToken := some resetTok })
   , checkEq "client-sent/preferred-address" (err .clientSentPreferredAddress)
+      (validateTransportParameters (serverCtx cidA)
+        { clientBase with preferredAddress := some preferredAddr })
+  , checkEq "preferred-address/token-16-server-role-client-forbidden"
+      (err .clientSentPreferredAddress)
       (validateTransportParameters (serverCtx cidA)
         { clientBase with preferredAddress := some preferredAddr })
   , checkEq "client-sent/retry-scid" (err .clientSentRetrySourceConnectionId)
@@ -324,6 +379,10 @@ def preferredAddressCases : List CheckCase :=
   , checkEq "zero-length-server-cid/absent-control" (ok zeroIscidBase)
       (validateTransportParameters (clientCtx [] odcid) zeroIscidBase)
   , checkEq "nonempty-server-cid-control" (ok
+      { serverBase with preferredAddress := some preferredAddr })
+      (validateTransportParameters (clientCtx cidA odcid)
+        { serverBase with preferredAddress := some preferredAddr })
+  , checkEq "preferred-address/token-16-accepted-client" (ok
       { serverBase with preferredAddress := some preferredAddr })
       (validateTransportParameters (clientCtx cidA odcid)
         { serverBase with preferredAddress := some preferredAddr })
