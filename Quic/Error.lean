@@ -1,3 +1,5 @@
+import Quic.Ack
+
 /-!
 # Core wire, stream, and cryptographic refusal types
 
@@ -7,8 +9,9 @@ classifies wire-level refusals, `StreamError` classifies stream and flow-control
 classifies packet-protection, header-protection, and usage-limit refusals, `HandshakeError`
 classifies raw TLS handshake seam refusals, and `TlsError` classifies RFC 9001 TLS-binding
 refusals. `ConnectionIdError` classifies connection-ID issue and retirement transitions; routing
-and stateless-reset token lookup return `Option` rather than `ConnectionIdError`, and
-`TransportParameterError` classifies transport-parameter validation refusals. They are plain
+and stateless-reset token lookup return `Option` rather than `ConnectionIdError`,
+`TransportParameterError` classifies transport-parameter validation refusals, and
+`ConnectionError` classifies connection-engine refusals. They are plain
 inductive types with decidable equality and `Repr` instances so check executables can compare
 and print them. Error constructors name refusal classes and never carry connection-ID or
 stateless-reset token bytes.
@@ -137,6 +140,25 @@ inductive TransportParameterError where
   | invalidAckDelayExponent
   | invalidMaxAckDelay
   | invalidActiveConnectionIdLimit
+  deriving Repr, DecidableEq, BEq
+
+/-- Refusals produced by the connection engine. Constructors name refusal classes or carry a
+typed lower-layer refusal, and never carry connection-ID or token bytes. -/
+inductive ConnectionError where
+  | invalidState
+  | unsupportedFeature
+  | connectionClosed
+  | invalidConfiguration
+  | keysUnavailable
+  | handshake (cause : HandshakeError)
+  | tls (cause : TlsError)
+  | transportParameter (cause : TransportParameterError)
+  | connectionId (cause : ConnectionIdError)
+  | codec (cause : CodecError)
+  | protection (cause : ProtectionError)
+  | stream (cause : StreamError)
+  | recovery (cause : AckError)
+  | streamNotFound
   deriving Repr, DecidableEq, BEq
 
 end Quic

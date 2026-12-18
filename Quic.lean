@@ -13,6 +13,7 @@ import Quic.Keys
 import Quic.Protection
 import Quic.Connection.Ids
 import Quic.Connection.Params
+import Quic.Connection.Engine
 import Quic.Ack
 import Quic.Recovery
 import Quic.Proof.Varint
