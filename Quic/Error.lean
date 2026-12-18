@@ -2,10 +2,11 @@
 # Core wire and stream types
 
 `Bytes` is the pure byte-list representation used by every codec in this milestone. `CodecError`
-classifies wire-level refusals, `StreamError` classifies stream and flow-control refusals, and
-`ConnectionIdError` classifies connection-ID issue, retirement and routing refusals. They are
-plain inductive types with decidable equality and `Repr` instances so check executables can
-compare and print them. Error constructors name refusal classes and never carry connection-ID or
+classifies wire-level refusals, `StreamError` classifies stream and flow-control refusals,
+`ConnectionIdError` classifies connection-ID issue, retirement and routing refusals, and
+`TransportParameterError` classifies transport-parameter validation refusals. They are plain
+inductive types with decidable equality and `Repr` instances so check executables can compare and
+print them. Error constructors name refusal classes and never carry connection-ID or
 stateless-reset token bytes.
 -/
 
@@ -54,6 +55,29 @@ inductive ConnectionIdError where
   | alreadyRetired
   | sequenceExhausted
   | activeLimitExceeded
+  deriving Repr, DecidableEq, BEq
+
+/-- Refusals produced when validating transport parameters against RFC 9000 role,
+connection-ID correlation and value rules. Error values name refusal classes and never carry
+connection-ID or token bytes. -/
+inductive TransportParameterError where
+  | structurallyInvalid (error : CodecError)
+  | clientSentOriginalDestinationConnectionId
+  | clientSentStatelessResetToken
+  | clientSentPreferredAddress
+  | clientSentRetrySourceConnectionId
+  | missingInitialSourceConnectionId
+  | initialSourceConnectionIdMismatch
+  | missingOriginalDestinationConnectionId
+  | originalDestinationConnectionIdMismatch
+  | missingRetrySourceConnectionId
+  | unexpectedRetrySourceConnectionId
+  | retrySourceConnectionIdMismatch
+  | preferredAddressWithZeroLengthConnectionId
+  | invalidMaxUdpPayloadSize
+  | invalidAckDelayExponent
+  | invalidMaxAckDelay
+  | invalidActiveConnectionIdLimit
   deriving Repr, DecidableEq, BEq
 
 end Quic
