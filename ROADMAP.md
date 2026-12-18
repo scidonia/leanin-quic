@@ -11,6 +11,11 @@ in `sc-http-lean`. This note records what building leanin-quic takes: what QUIC 
 "verified" should mean here, how the pure core and the LeanIn carrier split, the support needed
 from sibling repositories, and a proposed order of work.
 
+> Note: the proof-module/theorem and check group/case counts and the "not yet built"
+> status for recovery in the paragraph above are inaccurate for the current tree,
+> whose modules and check run go beyond these Milestone 1 figures; do not rely on
+> them until this documentation is updated.
+
 Revisions this note was measured against:
 
 - `leanin` checkout `v0.20.0` (`b9ec88b`), release tags through `v0.22.1`; the `v0.22.1`

@@ -14,6 +14,11 @@ planned. HTTP/3 stays in `sc-http-lean`. `ROADMAP.md` records the exploration: w
 requires, what "verified" should mean here, the proposed layering, the upstream support needed
 from `leanin`, `sc-tls-lean`, `sc-crypto-lean` and `sc-http-lean`, and the order of work.
 
+> Note: the proof-module/theorem and check group/case counts and the "not yet built"
+> status for recovery in the paragraph above are inaccurate for the current tree,
+> whose modules and check run go beyond these Milestone 1 figures; do not rely on
+> them until this documentation is updated.
+
 ## Intended shape
 
 | piece | runtime | role |
@@ -39,3 +44,7 @@ runnable check executable under `tests/` (67 groups, 1271 cases); it is not part
 target, and test and carrier sources stay out of it. Carrier packages remain planned. See
 `ROADMAP.md` for the planned layout and `AGENTS.md` for the repository's build and proof
 decisions.
+
+> Note: the check group/case count in the paragraph above is inaccurate for the
+> current tree, whose check run goes beyond this Milestone 1 figure; do not rely
+> on it until this documentation is updated.

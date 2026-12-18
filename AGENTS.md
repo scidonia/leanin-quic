@@ -21,6 +21,9 @@ which of the two ran.
   Everything under `tests/` and `packages/` stays out of the default target.
 - The runnable check executable is not part of the default target: run
   `nix develop "path:$PWD" -c lake exe quic-check` (67 groups, 1271 cases at Milestone 1).
+  Note: the check group/case count above is inaccurate for the current tree, whose
+  check run goes beyond this Milestone 1 figure; do not rely on it until this
+  documentation is updated.
 - `lake build` and `quic-check` are coding and check evidence only: neither performs a packet
   exchange, handshake, operational connection, or peer behavior, and neither exercises a socket.
 - Status: Milestone 1 delivers the pure, FFI-free Q1 wire core (variable-length integers,
@@ -31,6 +34,10 @@ which of the two ran.
   cases). Packet protection (Q2), the connection engine (Q4), recovery (Q5), the LeanIn carrier
   (Q6, `packages/quic-leanin`), and the TLS adapter are not yet built and remain planned;
   HTTP/3 stays in `sc-http-lean`.
+  Note: the proof-module/theorem and check group/case counts and the "not yet built"
+  status for recovery in the status bullet above are inaccurate for the current
+  tree, whose modules and check run go beyond these Milestone 1 figures; do not
+  rely on them until this documentation is updated.
 
 ## Proofs
 
