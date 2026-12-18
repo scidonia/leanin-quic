@@ -13,7 +13,10 @@ dispatch through `receiveData` including chained cases, wrong-stream and non-STR
 malformed STREAM wire bytes refused by the frame codec beside valid decode-and-consume controls.
 STREAM frame production vectors cover valid and chained data/FIN production at the pre-send
 offset, exact-limit and zero-length cases, over-limit, terminal-state, and offset-bound refusals,
-with valid controls in the same groups.
+with valid controls in the same groups. MAX_STREAMS credit vectors cover credit raise/keep and
+decrease refusal, bidi and uni frame production and consumption, mismatched-flag and
+non-MAX_STREAMS refusals, the `2^60` bound, and allocation at and over the granted credit, with
+valid controls in the same groups.
 -/
 
 namespace QuicCheck
@@ -50,6 +53,10 @@ private def sid4 : StreamId := ⟨4, by decide⟩
 private def sender (state : SendState) (nextOffset : Nat) (finalSize : Option Nat)
     (maxData : Nat) (resetCode : Option Varint) : SendStream :=
   { state, nextOffset, finalSize, maxData, resetCode }
+
+private def space (endpoint : Endpoint) (kind : StreamType)
+    (nextIndex maxStreams : Nat) : StreamIdSpace :=
+  { endpoint := endpoint, kind := kind, nextIndex := nextIndex, maxStreams := maxStreams }
 
 private inductive WireOutcome where
   | decodedRefused (e : CodecError)
@@ -450,6 +457,165 @@ def productionRefusalCases : List CheckCase :=
         (sender .send (2 ^ 62 - 1) none (2 ^ 62 - 1) none) sid0 [] false)
   ]
 
+/-- A credit update records a raise or keep and refuses a decrease with `.flowControlExceeded`,
+preserving the other allocator fields, paired with valid controls. -/
+def maxStreamsUpdateCases : List CheckCase :=
+  let s := space .client .bidi 1 2
+  [ checkEq "credit/update-raise"
+      (.ok (space .client .bidi 1 5))
+      (StreamIdSpace.updateMaxStreams s 5)
+  , checkEq "credit/update-keep"
+      (.ok (space .client .bidi 1 2))
+      (StreamIdSpace.updateMaxStreams s 2)
+  , checkEq "credit/update-zero-raise"
+      (.ok (space .client .bidi 1 0))
+      (StreamIdSpace.updateMaxStreams (space .client .bidi 1 0) 0)
+  , checkEq "credit/update-other-kind-preserved"
+      (.ok (space .server .uni 3 4))
+      (StreamIdSpace.updateMaxStreams (space .server .uni 3 3) 4)
+  -- Decrease refusals paired with valid controls in the same group.
+  , checkEq "credit/update-decrease"
+      (.error .flowControlExceeded)
+      (StreamIdSpace.updateMaxStreams s 1)
+  , checkEq "credit/update-decrease-zero"
+      (.error .flowControlExceeded)
+      (StreamIdSpace.updateMaxStreams s 0)
+  , checkEq "control/update-raise-from-zero"
+      (.ok (space .client .bidi 0 1))
+      (StreamIdSpace.updateMaxStreams (space .client .bidi 0 0) 1)
+  , checkEq "control/update-repeated-raise"
+      (.ok (space .client .bidi 1 6))
+      (match StreamIdSpace.updateMaxStreams s 4 with
+       | .ok s1 => StreamIdSpace.updateMaxStreams s1 6
+       | .error e => .error e)
+  ]
+
+/-- MAX_STREAMS frame production selects the space's bidi/uni flag, carries the limit within the
+`2^60` bound, and refuses decreases and over-bound limits without state, paired with controls. -/
+def maxStreamsProduceCases : List CheckCase :=
+  let bidi := space .client .bidi 1 2
+  let uni := space .client .uni 0 2
+  [ checkEq "credit/produce-bidi-raise"
+      (.ok (.maxStreams true (vr 5 (by decide)), space .client .bidi 1 5))
+      (StreamIdSpace.produceMaxStreamsFrame bidi 5)
+  , checkEq "credit/produce-uni-raise"
+      (.ok (.maxStreams false (vr 4 (by decide)), space .client .uni 0 4))
+      (StreamIdSpace.produceMaxStreamsFrame uni 4)
+  , checkEq "credit/produce-keep"
+      (.ok (.maxStreams true (vr 2 (by decide)), space .client .bidi 1 2))
+      (StreamIdSpace.produceMaxStreamsFrame bidi 2)
+  , checkEq "credit/produce-server-bidi-kind"
+      (.ok (.maxStreams true (vr 3 (by decide)), space .server .bidi 0 3))
+      (StreamIdSpace.produceMaxStreamsFrame (space .server .bidi 0 2) 3)
+  , checkEq "credit/produce-server-uni-kind"
+      (.ok (.maxStreams false (vr 3 (by decide)), space .server .uni 0 3))
+      (StreamIdSpace.produceMaxStreamsFrame (space .server .uni 0 2) 3)
+  , checkEq "credit/produce-bound-max"
+      (.ok (.maxStreams false (vr (2 ^ 60) (by decide)), space .client .uni 0 (2 ^ 60)))
+      (StreamIdSpace.produceMaxStreamsFrame uni (2 ^ 60))
+  -- Decrease and over-bound refusals paired with the valid controls above.
+  , checkEq "credit/produce-decrease"
+      (.error .flowControlExceeded)
+      (StreamIdSpace.produceMaxStreamsFrame bidi 1)
+  , checkEq "credit/produce-decrease-zero"
+      (.error .flowControlExceeded)
+      (StreamIdSpace.produceMaxStreamsFrame bidi 0)
+  , checkEq "credit/produce-above-bound"
+      (.error .streamIdBoundExceeded)
+      (StreamIdSpace.produceMaxStreamsFrame uni (2 ^ 60 + 1))
+  , checkEq "credit/produce-above-bound-large"
+      (.error .streamIdBoundExceeded)
+      (StreamIdSpace.produceMaxStreamsFrame uni (2 ^ 61))
+  -- Valid control: a refused space still produces its current limit.
+  , checkEq "control/produce-after-refusal"
+      (.ok (.maxStreams true (vr 2 (by decide)), space .client .bidi 1 2))
+      (StreamIdSpace.produceMaxStreamsFrame bidi 2)
+  ]
+
+/-- MAX_STREAMS frame consumption applies only a matching-kind, non-decreasing frame and refuses
+decreases with `.flowControlExceeded` and mismatched flags or other frames with
+`.invalidTransition`, paired with valid controls. -/
+def maxStreamsConsumeCases : List CheckCase :=
+  let bidi := space .server .bidi 2 2
+  let uni := space .server .uni 1 3
+  [ checkEq "credit/consume-bidi-raise"
+      (.ok (space .server .bidi 2 5))
+      (StreamIdSpace.consumeMaxStreamsFrame bidi (.maxStreams true (vr 5 (by decide))))
+  , checkEq "credit/consume-bidi-keep"
+      (.ok (space .server .bidi 2 2))
+      (StreamIdSpace.consumeMaxStreamsFrame bidi (.maxStreams true (vr 2 (by decide))))
+  , checkEq "credit/consume-uni-raise"
+      (.ok (space .server .uni 1 7))
+      (StreamIdSpace.consumeMaxStreamsFrame uni (.maxStreams false (vr 7 (by decide))))
+  , checkEq "credit/consume-bidi-decrease"
+      (.error .flowControlExceeded)
+      (StreamIdSpace.consumeMaxStreamsFrame bidi (.maxStreams true (vr 1 (by decide))))
+  , checkEq "credit/consume-uni-decrease"
+      (.error .flowControlExceeded)
+      (StreamIdSpace.consumeMaxStreamsFrame uni (.maxStreams false (vr 2 (by decide))))
+  , checkEq "credit/consume-bidi-mismatched-flag"
+      (.error .invalidTransition)
+      (StreamIdSpace.consumeMaxStreamsFrame bidi (.maxStreams false (vr 5 (by decide))))
+  , checkEq "credit/consume-uni-mismatched-flag"
+      (.error .invalidTransition)
+      (StreamIdSpace.consumeMaxStreamsFrame uni (.maxStreams true (vr 5 (by decide))))
+  , checkEq "credit/consume-non-max-streams-ping"
+      (.error .invalidTransition)
+      (StreamIdSpace.consumeMaxStreamsFrame bidi .ping)
+  , checkEq "credit/consume-non-max-streams-max-data"
+      (.error .invalidTransition)
+      (StreamIdSpace.consumeMaxStreamsFrame bidi (.maxData (vr 5 (by decide))))
+  , checkEq "credit/consume-non-max-streams-streams-blocked"
+      (.error .invalidTransition)
+      (StreamIdSpace.consumeMaxStreamsFrame bidi (.streamsBlocked true (vr 5 (by decide))))
+  -- Valid controls in the same group as the refusals above.
+  , checkEq "control/consume-bidi-still-accepts"
+      (.ok (space .server .bidi 2 6))
+      (StreamIdSpace.consumeMaxStreamsFrame bidi (.maxStreams true (vr 6 (by decide))))
+  , checkEq "control/consume-chained"
+      (.ok (space .server .bidi 2 6))
+      (match StreamIdSpace.consumeMaxStreamsFrame bidi (.maxStreams true (vr 3 (by decide))) with
+       | .ok s1 => StreamIdSpace.consumeMaxStreamsFrame s1 (.maxStreams true (vr 6 (by decide)))
+       | .error e => .error e)
+  ]
+
+/-- Allocation respects the granted MAX_STREAMS credit at and beyond the boundary, and updated
+credit permits the next allocation, paired with valid controls. -/
+def maxStreamsAllocateCases : List CheckCase :=
+  let s0 := space .client .bidi 0 1
+  let s1 := space .client .bidi 1 1
+  [ checkEq "credit/allocate-first"
+      (.ok (sid0, space .client .bidi 1 1))
+      (StreamIdSpace.allocate s0)
+  , checkEq "credit/allocate-at-limit"
+      (.error .streamLimitExceeded)
+      (StreamIdSpace.allocate s1)
+  , checkEq "credit/allocate-above-limit"
+      (.error .streamLimitExceeded)
+      (StreamIdSpace.allocate (space .client .bidi 2 1))
+  , checkEq "credit/allocate-zero-credit"
+      (.error .streamLimitExceeded)
+      (StreamIdSpace.allocate (space .server .uni 0 0))
+  -- Valid controls: raised credit admits the next allocation through the boundary.
+  , checkEq "control/allocate-at-raised-boundary"
+      (.ok (sid4, space .client .bidi 2 2))
+      (StreamIdSpace.allocate (space .client .bidi 1 2))
+  , checkEq "control/allocate-after-credit-raise"
+      (.ok (sid4, space .client .bidi 2 2))
+      (match StreamIdSpace.updateMaxStreams s1 2 with
+       | .ok s2 => StreamIdSpace.allocate s2
+       | .error e => .error e)
+  , checkEq "control/allocate-chained-credit"
+      (.ok (sid4, space .client .bidi 2 2))
+      (match StreamIdSpace.allocate s0 with
+       | .ok (_, s1') =>
+           match StreamIdSpace.consumeMaxStreamsFrame s1'
+             (.maxStreams true (vr 2 (by decide))) with
+           | .ok s2 => StreamIdSpace.allocate s2
+           | .error e => .error e
+       | .error e => .error e)
+  ]
+
 def groups : List CheckGroup :=
   [ { name := "streamdata/reassembly", cases := reassemblyCases }
   , { name := "streamdata/final-size", cases := finalSizeCases }
@@ -459,6 +625,10 @@ def groups : List CheckGroup :=
   , { name := "streamdata/consume-wire", cases := wireCases }
   , { name := "streamdata/production", cases := productionCases }
   , { name := "streamdata/production-refusal", cases := productionRefusalCases }
+  , { name := "streamdata/max-streams-update", cases := maxStreamsUpdateCases }
+  , { name := "streamdata/max-streams-produce", cases := maxStreamsProduceCases }
+  , { name := "streamdata/max-streams-consume", cases := maxStreamsConsumeCases }
+  , { name := "streamdata/max-streams-allocate", cases := maxStreamsAllocateCases }
   ]
 
 end StreamData

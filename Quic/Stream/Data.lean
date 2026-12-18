@@ -30,6 +30,13 @@ current send offset, payload, and FIN flag while advancing the sender through
 `SendStream.send`. An offset at or above `2^62` is refused with `.offsetOutOfRange`, and any
 refusal changes nothing.
 
+`StreamIdSpace.updateMaxStreams` records a non-decreasing stream-count credit and refuses a
+decrease with `.flowControlExceeded`. `StreamIdSpace.produceMaxStreamsFrame` emits a
+`MAX_STREAMS` frame for the space's bidi/uni kind within the `2^60` stream-count bound,
+refusing decreases and over-bound limits without state. `StreamIdSpace.consumeMaxStreamsFrame`
+accepts only a `MAX_STREAMS` frame whose bidi flag matches the space kind, applying
+`updateMaxStreams`; mismatched flags and other frames are refused with `.invalidTransition`.
+
 Every operation returns `Except StreamError ...`; a refusal carries no state and therefore leaves
 the caller's value unchanged.
 -/
@@ -175,5 +182,50 @@ def produceStreamFrame (s : SendStream) (sid : StreamId) (data : Bytes) (fin : B
     .error .offsetOutOfRange
 
 end SendStream
+
+namespace StreamIdSpace
+
+/-- Raise the peer-granted stream-count credit to `limit`.
+
+A decrease (`limit < s.maxStreams`) is refused with `.flowControlExceeded`; otherwise the new
+limit is recorded with the endpoint, kind, and next index unchanged. -/
+def updateMaxStreams (s : StreamIdSpace) (limit : Nat) :
+    Except StreamError StreamIdSpace :=
+  if limit < s.maxStreams then
+    .error .flowControlExceeded
+  else
+    .ok { s with maxStreams := limit }
+
+/-- Produce a `MAX_STREAMS` frame granting `limit` streams for `s`'s stream kind.
+
+A decrease is refused with `.flowControlExceeded` and a limit above `2^60` with
+`.streamIdBoundExceeded`; otherwise the frame carries the space's `bidi` flag and `limit` as a
+canonical `Varint`, together with the updated space. A refusal carries no state. -/
+def produceMaxStreamsFrame (s : StreamIdSpace) (limit : Nat) :
+    Except StreamError (Frame × StreamIdSpace) :=
+  if limit < s.maxStreams then
+    .error .flowControlExceeded
+  else if h : limit ≤ 2 ^ 60 then
+    .ok (.maxStreams (s.kind == .bidi) ⟨limit, Nat.lt_of_le_of_lt h (by decide)⟩,
+      { s with maxStreams := limit })
+  else
+    .error .streamIdBoundExceeded
+
+/-- Consume a `MAX_STREAMS` frame on the credit path for space `s`.
+
+Accepts only a `.maxStreams` frame whose bidi flag matches `s.kind == .bidi`, applying
+`updateMaxStreams` to the frame's value; a mismatched flag, any other frame type, or a decrease
+is refused with `.invalidTransition` or `.flowControlExceeded` and carries no state. -/
+def consumeMaxStreamsFrame (s : StreamIdSpace) (f : Frame) :
+    Except StreamError StreamIdSpace :=
+  match f with
+  | .maxStreams bidi n =>
+      if bidi = (s.kind == .bidi) then
+        updateMaxStreams s n.value
+      else
+        .error .invalidTransition
+  | _ => .error .invalidTransition
+
+end StreamIdSpace
 
 end Quic

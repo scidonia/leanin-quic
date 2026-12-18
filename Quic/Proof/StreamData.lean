@@ -23,6 +23,17 @@ offset, and FIN transition `receiveData` accepts.
 `SendStream.produceStreamFrame_spec` states that an accepted STREAM frame production carries
 the sender's stream ID, pre-send offset, payload, and FIN flag, stays below the 62-bit offset
 bound, and advances the sender exactly as `SendStream.send` does.
+`StreamIdSpace.updateMaxStreams_spec` states that an accepted credit update records the new
+limit without decreasing the previous limit and preserves the allocator's endpoint, kind, and
+next index.
+`StreamIdSpace.produceMaxStreamsFrame_spec` states that an accepted MAX_STREAMS production
+carries the space's stream kind and the granted limit within the `2^60` bound, never lowers the
+limit, and records the new credit on the space.
+`StreamIdSpace.consumeMaxStreamsFrame_spec` states that an accepted MAX_STREAMS consumption
+carries a bidi flag matching the space kind and a non-decreasing limit, recording the new credit
+while preserving the other allocator fields.
+`StreamIdSpace.allocate_credit_spec` states that accepted allocation occurs only within the
+granted credit, advances the next index by one, and leaves the credit unchanged.
 -/
 
 namespace Quic
@@ -665,9 +676,228 @@ example :
         some .offsetOutOfRange := by
   decide
 
+theorem StreamIdSpace.updateMaxStreams_spec
+    (s s' : StreamIdSpace) (limit : Nat)
+    (h : StreamIdSpace.updateMaxStreams s limit = .ok s') :
+    s'.maxStreams = limit
+      ∧ s.maxStreams ≤ limit
+      ∧ s'.endpoint = s.endpoint
+      ∧ s'.kind = s.kind
+      ∧ s'.nextIndex = s.nextIndex := by
+  unfold StreamIdSpace.updateMaxStreams at h
+  by_cases hlt : limit < s.maxStreams
+  · simp only [hlt, ite_true] at h
+    cases h
+  · simp only [hlt, ite_false] at h
+    injection h with hs
+    subst hs
+    exact ⟨rfl, Nat.le_of_not_lt hlt, rfl, rfl, rfl⟩
+
+theorem StreamIdSpace.produceMaxStreamsFrame_spec
+    (s s' : StreamIdSpace) (limit : Nat) (f : Frame)
+    (h : StreamIdSpace.produceMaxStreamsFrame s limit = .ok (f, s')) :
+    (∃ v : Varint, f = .maxStreams (s.kind == .bidi) v ∧ v.value = limit)
+      ∧ limit ≤ 2 ^ 60
+      ∧ s.maxStreams ≤ limit
+      ∧ s'.maxStreams = limit
+      ∧ s'.endpoint = s.endpoint
+      ∧ s'.kind = s.kind
+      ∧ s'.nextIndex = s.nextIndex := by
+  unfold StreamIdSpace.produceMaxStreamsFrame at h
+  by_cases hdec : limit < s.maxStreams
+  · simp only [hdec, ite_true] at h
+    cases h
+  · simp only [hdec, ite_false] at h
+    by_cases hbound : limit ≤ 2 ^ 60
+    · simp only [hbound, dite_true] at h
+      simp only [Except.ok.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨hf, hs⟩
+      subst hs
+      refine ⟨?_, hbound, Nat.le_of_not_lt hdec, rfl, rfl, rfl, rfl⟩
+      exact ⟨⟨limit, Nat.lt_of_le_of_lt hbound (by decide)⟩, hf.symm, rfl⟩
+    · simp only [hbound, dite_false] at h
+      cases h
+
+theorem StreamIdSpace.consumeMaxStreamsFrame_spec
+    (s s' : StreamIdSpace) (f : Frame)
+    (h : StreamIdSpace.consumeMaxStreamsFrame s f = .ok s') :
+    ∃ bidi : Bool, ∃ n : Varint,
+      f = .maxStreams bidi n
+        ∧ bidi = (s.kind == .bidi)
+        ∧ s.maxStreams ≤ n.value
+        ∧ s'.maxStreams = n.value
+        ∧ s'.endpoint = s.endpoint
+        ∧ s'.kind = s.kind
+        ∧ s'.nextIndex = s.nextIndex := by
+  unfold StreamIdSpace.consumeMaxStreamsFrame at h
+  cases f with
+  | maxStreams bidi n =>
+      by_cases hb : bidi = (s.kind == .bidi)
+      · simp only [hb, ite_true] at h
+        have hupd := StreamIdSpace.updateMaxStreams_spec s s' n.value h
+        rcases hupd with ⟨hmax, hle, hend, hkind, hnext⟩
+        exact ⟨bidi, n, rfl, hb, hle, hmax, hend, hkind, hnext⟩
+      · simp only [hb, ite_false] at h
+        cases h
+  | padding => simp at h
+  | ping => simp at h
+  | ack largest delay first ranges => simp at h
+  | ackEcn largest delay first ranges ect0 ect1 ecnCe => simp at h
+  | resetStream streamId errorCode finalSize => simp at h
+  | stopSending streamId errorCode => simp at h
+  | crypto offset data => simp at h
+  | newToken token => simp at h
+  | stream streamId offset fin data => simp at h
+  | maxData maxData => simp at h
+  | maxStreamData streamId limit => simp at h
+  | dataBlocked limit => simp at h
+  | streamDataBlocked streamId limit => simp at h
+  | streamsBlocked bidi limit => simp at h
+  | newConnectionId sequenceNumber retirePriorTo cid resetToken => simp at h
+  | retireConnectionId sequenceNumber => simp at h
+  | pathChallenge data => simp at h
+  | pathResponse data => simp at h
+  | connectionClose errorCode frameType reason => simp at h
+  | connectionCloseApp errorCode reason => simp at h
+  | handshakeDone => simp at h
+
+theorem StreamIdSpace.allocate_credit_spec
+    (s : StreamIdSpace) (id : StreamId) (s' : StreamIdSpace)
+    (h : StreamIdSpace.allocate s = .ok (id, s')) :
+    s.nextIndex < s.maxStreams
+      ∧ s'.nextIndex = s.nextIndex + 1
+      ∧ s'.nextIndex ≤ s'.maxStreams
+      ∧ s'.maxStreams = s.maxStreams := by
+  unfold StreamIdSpace.allocate at h
+  by_cases hle : s.maxStreams ≤ s.nextIndex
+  · simp only [hle, ite_true] at h
+    cases h
+  · simp only [hle, ite_false] at h
+    have hlt : s.nextIndex < s.maxStreams := Nat.lt_of_not_le hle
+    cases hparts : StreamId.ofParts s.endpoint s.kind s.nextIndex with
+    | error e =>
+        simp only [hparts] at h
+        cases h
+    | ok sid =>
+        simp only [hparts] at h
+        simp only [Except.ok.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨_, hs⟩
+        subst hs
+        exact ⟨hlt, rfl, Nat.succ_le_of_lt hlt, rfl⟩
+
+private def maxStreamsSpace (endpoint : Endpoint) (kind : StreamType)
+    (nextIndex maxStreams : Nat) : StreamIdSpace :=
+  { endpoint := endpoint, kind := kind, nextIndex := nextIndex, maxStreams := maxStreams }
+
+private def maxStreamsUpdateSummary (s : StreamIdSpace) (limit : Nat) :
+    Option (Nat × Endpoint × StreamType × Nat) :=
+  match StreamIdSpace.updateMaxStreams s limit with
+  | .ok s' => some (s'.maxStreams, s'.endpoint, s'.kind, s'.nextIndex)
+  | .error _ => none
+
+private def maxStreamsUpdateError (s : StreamIdSpace) (limit : Nat) : Option StreamError :=
+  match StreamIdSpace.updateMaxStreams s limit with
+  | .ok _ => none
+  | .error e => some e
+
+private def maxStreamsProduceSummary (s : StreamIdSpace) (limit : Nat) :
+    Option (Frame × Nat × Endpoint × StreamType × Nat) :=
+  match StreamIdSpace.produceMaxStreamsFrame s limit with
+  | .ok (f, s') => some (f, s'.maxStreams, s'.endpoint, s'.kind, s'.nextIndex)
+  | .error _ => none
+
+private def maxStreamsProduceError (s : StreamIdSpace) (limit : Nat) : Option StreamError :=
+  match StreamIdSpace.produceMaxStreamsFrame s limit with
+  | .ok _ => none
+  | .error e => some e
+
+private def maxStreamsConsumeSummary (s : StreamIdSpace) (f : Frame) :
+    Option (Nat × Endpoint × StreamType × Nat) :=
+  match StreamIdSpace.consumeMaxStreamsFrame s f with
+  | .ok s' => some (s'.maxStreams, s'.endpoint, s'.kind, s'.nextIndex)
+  | .error _ => none
+
+private def maxStreamsConsumeError (s : StreamIdSpace) (f : Frame) : Option StreamError :=
+  match StreamIdSpace.consumeMaxStreamsFrame s f with
+  | .ok _ => none
+  | .error e => some e
+
+private def allocateSummary (s : StreamIdSpace) :
+    Option (Nat × Nat × Endpoint × StreamType × Nat) :=
+  match StreamIdSpace.allocate s with
+  | .ok (id, s') => some (id.value, s'.nextIndex, s'.endpoint, s'.kind, s'.maxStreams)
+  | .error _ => none
+
+private def allocateError (s : StreamIdSpace) : Option StreamError :=
+  match StreamIdSpace.allocate s with
+  | .ok _ => none
+  | .error e => some e
+
+example :
+    maxStreamsUpdateSummary (maxStreamsSpace .client .bidi 1 2) 5 =
+      some (5, .client, .bidi, 1) := by
+  decide
+
+example :
+    maxStreamsUpdateError (maxStreamsSpace .client .bidi 1 2) 1 =
+      some .flowControlExceeded := by
+  decide
+
+example :
+    maxStreamsProduceSummary (maxStreamsSpace .client .uni 0 2) 4 =
+      some (.maxStreams false ⟨4, by decide⟩, 4, .client, .uni, 0) := by
+  decide
+
+example :
+    maxStreamsProduceError (maxStreamsSpace .client .uni 0 2) 1 =
+      some .flowControlExceeded := by
+  decide
+
+example :
+    maxStreamsProduceError (maxStreamsSpace .client .uni 0 2) (2 ^ 60 + 1) =
+      some .streamIdBoundExceeded := by
+  decide
+
+example :
+    maxStreamsConsumeSummary (maxStreamsSpace .server .bidi 2 2)
+      (.maxStreams true ⟨5, by decide⟩) =
+      some (5, .server, .bidi, 2) := by
+  decide
+
+example :
+    maxStreamsConsumeError (maxStreamsSpace .server .bidi 2 2)
+      (.maxStreams false ⟨5, by decide⟩) =
+      some .invalidTransition := by
+  decide
+
+example :
+    maxStreamsConsumeError (maxStreamsSpace .server .bidi 2 2) .ping =
+      some .invalidTransition := by
+  decide
+
+example :
+    maxStreamsConsumeError (maxStreamsSpace .server .bidi 2 2)
+      (.maxStreams true ⟨1, by decide⟩) =
+      some .flowControlExceeded := by
+  decide
+
+example :
+    allocateSummary (maxStreamsSpace .client .bidi 0 1) =
+      some (0, 1, .client, .bidi, 1) := by
+  decide
+
+example :
+    allocateError (maxStreamsSpace .client .bidi 1 1) =
+      some .streamLimitExceeded := by
+  decide
+
 #print axioms RecvData.receiveData_spec
 #print axioms RecvData.receiveReset_spec
 #print axioms RecvData.consumeFrame_spec
 #print axioms SendStream.produceStreamFrame_spec
+#print axioms StreamIdSpace.updateMaxStreams_spec
+#print axioms StreamIdSpace.produceMaxStreamsFrame_spec
+#print axioms StreamIdSpace.consumeMaxStreamsFrame_spec
+#print axioms StreamIdSpace.allocate_credit_spec
 
 end Quic
