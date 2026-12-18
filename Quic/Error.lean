@@ -2,9 +2,11 @@
 # Core wire and stream types
 
 `Bytes` is the pure byte-list representation used by every codec in this milestone. `CodecError`
-classifies wire-level refusals and `StreamError` classifies stream and flow-control refusals.
-Both are plain inductive types with decidable equality and `Repr` instances so check executables
-can compare and print them.
+classifies wire-level refusals, `StreamError` classifies stream and flow-control refusals, and
+`ConnectionIdError` classifies connection-ID issue, retirement and routing refusals. They are
+plain inductive types with decidable equality and `Repr` instances so check executables can
+compare and print them. Error constructors name refusal classes and never carry connection-ID or
+stateless-reset token bytes.
 -/
 
 namespace Quic
@@ -41,6 +43,17 @@ inductive StreamError where
   | streamLimitExceeded
   | finalSizeMismatch
   | streamIdBoundExceeded
+  deriving Repr, DecidableEq, BEq
+
+/-- Refusals produced by connection-ID issue, retirement and routing transitions. -/
+inductive ConnectionIdError where
+  | invalidCidLength
+  | invalidTokenLength
+  | duplicateConnectionId
+  | unknownSequence
+  | alreadyRetired
+  | sequenceExhausted
+  | activeLimitExceeded
   deriving Repr, DecidableEq, BEq
 
 end Quic

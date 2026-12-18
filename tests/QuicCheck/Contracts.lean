@@ -1,6 +1,7 @@
 import QuicCheck.Contracts.Varint
 import QuicCheck.Contracts.PacketNumber
 import QuicCheck.Contracts.StreamId
+import QuicCheck.Contracts.ConnectionIds
 import QuicCheck.Contracts.Packet
 import QuicCheck.Contracts.Frame
 import QuicCheck.Contracts.TransportParams
@@ -21,7 +22,7 @@ namespace Contracts
 def groups : List CheckGroup :=
   Varint.groups ++ PacketNumber.groups ++ StreamId.groups ++ Packet.groups
     ++ Frame.groups ++ TransportParams.groups ++ StreamSend.groups ++ StreamReceive.groups
-    ++ StreamFlow.groups
+    ++ StreamFlow.groups ++ ConnectionIds.groups
 
 end Contracts
 end QuicCheck
