@@ -8,6 +8,7 @@ import QuicCheck.Vectors.StreamSend
 import QuicCheck.Vectors.StreamReceive
 import QuicCheck.Vectors.StreamFlow
 import QuicCheck.Vectors.Ack
+import QuicCheck.Vectors.Recovery
 
 /-!
 # Registered vector check groups
@@ -22,7 +23,7 @@ namespace Vectors
 def groups : List CheckGroup :=
   Varint.groups ++ PacketNumber.groups ++ StreamId.groups ++ Packet.groups ++ Frame.groups
     ++ TransportParams.groups ++ StreamSend.groups ++ StreamReceive.groups
-    ++ StreamFlow.groups ++ Ack.groups
+    ++ StreamFlow.groups ++ Ack.groups ++ Recovery.groups
 
 end Vectors
 end QuicCheck

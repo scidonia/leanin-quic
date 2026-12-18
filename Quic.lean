@@ -9,6 +9,7 @@ import Quic.Packet
 import Quic.Frame
 import Quic.TransportParams
 import Quic.Ack
+import Quic.Recovery
 import Quic.Proof.Varint
 import Quic.Proof.PacketNumber
 import Quic.Proof.StreamId
@@ -19,6 +20,7 @@ import Quic.Proof.Packet
 import Quic.Proof.Frame
 import Quic.Proof.TransportParams
 import Quic.Proof.Ack
+import Quic.Proof.Recovery
 
 /-!
 # `Quic`

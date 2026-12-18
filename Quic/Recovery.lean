@@ -1,0 +1,447 @@
+import Quic.Ack
+
+/-!
+# Recovery: RTT estimation, loss detection, PTO, persistent congestion and NewReno
+
+This module implements the pure RFC 9002 recovery core for a single packet-number space:
+RTT/EWMA estimation, packet- and time-threshold loss detection, PTO with backoff, persistent
+congestion detection, NewReno congestion-control transitions and bytes-in-flight accounting.
+Every time value is an explicit `Time` (nanoseconds) supplied by the caller; no function reads a
+clock, opens a socket or uses FFI.
+
+* `RttState.update` applies the first-sample and 7/8-3/4 EWMA rules with ACK delay clamped to
+  `maxAckDelay` once the handshake is confirmed.
+* `RecoveryState.onAck` and `RecoveryState.onTimeout` advance a single-space recovery state,
+  returning acknowledged and lost packets and the resulting state.
+* `CongestionState` applies NewReno slow start, congestion avoidance, loss reduction, recovery
+  suppression and persistent-congestion collapse while maintaining `bytesInFlight`.
+-/
+
+namespace Quic
+
+/-- Timer granularity in nanoseconds (1 ms). -/
+def kGranularity : Time := 1_000_000
+
+/-- Initial RTT estimate in nanoseconds (333 ms). -/
+def kInitialRtt : Time := 333_000_000
+
+/-- Packet-number reordering threshold for loss detection. -/
+def kPacketThreshold : Nat := 3
+
+/-- Persistent congestion duration multiplier of the PTO base. -/
+def kPersistentCongestionThreshold : Nat := 3
+
+/-- Initial congestion window for a given maximum datagram size. -/
+def kInitialWindow (maxDatagramSize : Nat) : Nat :=
+  min (10 * maxDatagramSize) (max (2 * maxDatagramSize) 14720)
+
+/-- Minimum congestion window for a given maximum datagram size. -/
+def kMinimumWindow (maxDatagramSize : Nat) : Nat := 2 * maxDatagramSize
+
+/-- Absolute difference of two naturals. -/
+def natAbsDiff (a b : Nat) : Nat :=
+  if a ≥ b then a - b else b - a
+
+/-- RTT estimator state: latest sample, smoothed RTT, RTT variance and the minimum observed RTT. -/
+structure RttState where
+  latestRtt : Time
+  smoothedRtt : Time
+  rttVar : Time
+  minRtt : Option Time
+  deriving Repr, DecidableEq, BEq
+
+/-- Initial RTT state: smoothed RTT `kInitialRtt`, variance `kInitialRtt / 2`, no minimum yet. -/
+def RttState.initial : RttState :=
+  { latestRtt := 0, smoothedRtt := kInitialRtt, rttVar := kInitialRtt / 2, minRtt := none }
+
+/-- Update the RTT estimator with a sample `now - sentAt`.
+
+The first sample sets `latestRtt`, `smoothedRtt` and `minRtt` to the raw sample and `rttVar` to
+half of it, without subtracting ACK delay. Later samples subtract the ACK delay (clamped to
+`maxAckDelay`) only when the handshake is confirmed and only when the sample is at least
+`minRtt + delay`, update `minRtt` from the raw sample, and apply the 7/8 smoothed-RTT and 3/4
+RTT-variance EWMA. -/
+def RttState.update (r : RttState) (sentAt now ackDelay : Time)
+    (handshakeConfirmed : Bool) (maxAckDelay : Time) : RttState :=
+  let raw := now - sentAt
+  match r.minRtt with
+  | none =>
+      { latestRtt := raw
+        smoothedRtt := raw
+        rttVar := raw / 2
+        minRtt := some raw }
+  | some m =>
+      let delay := if handshakeConfirmed then min ackDelay maxAckDelay else 0
+      let adjusted := if raw ≥ m + delay then raw - delay else raw
+      { latestRtt := adjusted
+        smoothedRtt := (7 * r.smoothedRtt + adjusted) / 8
+        rttVar := (3 * r.rttVar + natAbsDiff r.smoothedRtt adjusted) / 4
+        minRtt := some (min m raw) }
+
+/-- Time-threshold loss delay: 9/8 of the larger of the latest and smoothed RTT, floored at the
+timer granularity. -/
+def RttState.lossDelay (r : RttState) : Time :=
+  max (((max r.latestRtt r.smoothedRtt) * 9) / 8) kGranularity
+
+/-- Base PTO duration before exponential backoff: smoothed RTT plus the larger of 4 times the RTT
+variance and the timer granularity, plus the peer's max ACK delay. -/
+def RttState.ptoBase (r : RttState) (maxAckDelay : Time) : Time :=
+  r.smoothedRtt + max (4 * r.rttVar) kGranularity + maxAckDelay
+
+/-- PTO duration with exponential backoff by the probe count. -/
+def RttState.pto (r : RttState) (maxAckDelay : Time) (ptoCount : Nat) : Time :=
+  RttState.ptoBase r maxAckDelay * 2 ^ ptoCount
+
+/-- Persistent-congestion duration: three times the PTO base. -/
+def persistentCongestionDuration (r : RttState) (maxAckDelay : Time) : Time :=
+  RttState.ptoBase r maxAckDelay * kPersistentCongestionThreshold
+
+/-- An in-flight sent packet: packet number, explicit send time, wire size and whether it is
+ACK-eliciting. -/
+structure SentPacket where
+  packetNumber : Nat
+  sentAt : Time
+  size : Nat
+  ackEliciting : Bool
+  deriving Repr, DecidableEq, BEq
+
+/-- Total wire bytes of a list of sent packets. -/
+def RecoveryState.sentBytes (ps : List SentPacket) : Nat :=
+  ps.foldl (fun acc p => acc + p.size) 0
+
+/-- NewReno congestion-control state for one maximum datagram size. -/
+structure CongestionState where
+  maxDatagramSize : Nat
+  cwnd : Nat
+  ssthresh : Option Nat
+  recoveryStartTime : Option Time
+  bytesInFlight : Nat
+  deriving Repr, DecidableEq, BEq
+
+/-- Initial congestion state: initial window, no slow-start threshold, no recovery epoch, no bytes
+in flight. -/
+def CongestionState.initial (maxDatagramSize : Nat) : CongestionState :=
+  { maxDatagramSize := maxDatagramSize,
+    cwnd := kInitialWindow maxDatagramSize,
+    ssthresh := none,
+    recoveryStartTime := none,
+    bytesInFlight := 0 }
+
+/-- Minimum congestion window of this state (`2 * maxDatagramSize`). -/
+def CongestionState.minimumWindow (c : CongestionState) : Nat :=
+  kMinimumWindow c.maxDatagramSize
+
+/-- Sending is permitted strictly below the congestion window. -/
+def CongestionState.canSend (c : CongestionState) : Bool :=
+  decide (c.bytesInFlight < c.cwnd)
+
+/-- Whether a packet sent at `sentAt` falls in the current recovery epoch: it was sent at or
+before the recovery start time. -/
+def CongestionState.inCongestionRecovery (c : CongestionState) (sentAt : Time) : Bool :=
+  match c.recoveryStartTime with
+  | some t => decide (sentAt ≤ t)
+  | none => false
+
+/-- Account for `bytes` sent by adding them to the bytes in flight. -/
+def CongestionState.onSent (c : CongestionState) (bytes : Nat) : CongestionState :=
+  { c with bytesInFlight := c.bytesInFlight + bytes }
+
+/-- NewReno acknowledgement transition.
+
+Subtract `ackedBytes` from the bytes in flight. A packet sent at or before the current recovery
+start time does not grow the window. Otherwise any recovery epoch is cleared, then the window
+grows in slow start by `ackedBytes` or in congestion avoidance by
+`maxDatagramSize * ackedBytes / cwnd` (floor). -/
+def CongestionState.onPacketAcked (c : CongestionState) (sentAt : Time)
+    (ackedBytes : Nat) : CongestionState :=
+  if CongestionState.inCongestionRecovery c sentAt then
+    { c with bytesInFlight := c.bytesInFlight - ackedBytes }
+  else
+    let c' := { c with bytesInFlight := c.bytesInFlight - ackedBytes,
+                       recoveryStartTime := none }
+    match c'.ssthresh with
+    | none => { c' with cwnd := c'.cwnd + ackedBytes }
+    | some s =>
+        if c'.cwnd < s then
+          { c' with cwnd := c'.cwnd + ackedBytes }
+        else
+          { c' with cwnd := c'.cwnd + c'.maxDatagramSize * ackedBytes / c'.cwnd }
+
+/-- NewReno loss transition.
+
+Subtract the lost packets' bytes from the bytes in flight. When no packets are lost the state is
+unchanged. Otherwise, if the most recent lost packet was sent at or before the recovery start
+time, the window is unchanged; else a new recovery epoch starts at `now`, `ssthresh` becomes
+`cwnd / 2` and `cwnd` becomes `max (cwnd / 2) (minimumWindow)`. -/
+def CongestionState.onPacketsLost (c : CongestionState) (now : Time)
+    (lost : List SentPacket) : CongestionState :=
+  match lost with
+  | [] => c
+  | _ =>
+      let lastSentAt := lost.foldl (fun acc p => max acc p.sentAt) 0
+      let c' := { c with bytesInFlight := c.bytesInFlight - RecoveryState.sentBytes lost }
+      if CongestionState.inCongestionRecovery c lastSentAt then
+        c'
+      else
+        { c' with
+          recoveryStartTime := some now
+          ssthresh := some (c.cwnd / 2)
+          cwnd := max (c.cwnd / 2) (CongestionState.minimumWindow c) }
+
+/-- Persistent-congestion response: collapse the congestion window to the minimum window. -/
+def CongestionState.onPersistentCongestion (c : CongestionState) : CongestionState :=
+  { c with cwnd := kMinimumWindow c.maxDatagramSize }
+
+/-- Single-space recovery state: RTT estimator, in-flight sent packets, largest sent and
+acknowledged packet numbers, loss timer, PTO count, congestion state, and the space's ACK delay
+parameters. -/
+structure RecoveryState where
+  rtt : RttState
+  sent : List SentPacket
+  largestSent : Option Nat
+  largestAcked : Option Nat
+  lossTime : Option Time
+  ptoCount : Nat
+  congestion : CongestionState
+  maxAckDelay : Time
+  ackDelayExponent : Nat
+  deriving Repr, DecidableEq, BEq
+
+/-- Initial recovery state for a space with the given maximum datagram size, max ACK delay and
+ACK delay exponent. -/
+def RecoveryState.initial (maxDatagramSize : Nat) (maxAckDelay : Time)
+    (ackDelayExponent : Nat) : RecoveryState :=
+  { rtt := RttState.initial
+    sent := []
+    largestSent := none
+    largestAcked := none
+    lossTime := none
+    ptoCount := 0
+    congestion := CongestionState.initial maxDatagramSize
+    maxAckDelay := maxAckDelay
+    ackDelayExponent := ackDelayExponent }
+
+/-- Well-formed recovery state: the congestion state's bytes in flight equal the in-flight sent
+bytes, the congestion window is at least the minimum window, packet numbers in flight are unique,
+the delay exponent is within 0..20, every in-flight packet number is at most `largestSent`, and
+`largestAcked` does not exceed `largestSent`. -/
+def RecoveryState.WellFormed (s : RecoveryState) : Prop :=
+  s.congestion.bytesInFlight = RecoveryState.sentBytes s.sent
+    ∧ kMinimumWindow s.congestion.maxDatagramSize ≤ s.congestion.cwnd
+    ∧ (s.sent.map SentPacket.packetNumber).Nodup
+    ∧ s.ackDelayExponent ≤ 20
+    ∧ (∀ p ∈ s.sent, match s.largestSent with
+        | none => False
+        | some l => p.packetNumber ≤ l)
+    ∧ (match s.largestAcked, s.largestSent with
+        | some a, some l => a ≤ l
+        | some _, none => False
+        | none, _ => True)
+
+/-- Record a newly sent packet: append it to the in-flight list, add its size to the bytes in
+flight and advance `largestSent`. The caller supplies a fresh packet number. -/
+def RecoveryState.onPacketSent (s : RecoveryState) (pn : Nat) (now : Time)
+    (size : Nat) (ackEliciting : Bool) : RecoveryState :=
+  { s with
+    sent := s.sent ++ [{ packetNumber := pn, sentAt := now, size := size,
+                         ackEliciting := ackEliciting }]
+    largestSent := some (match s.largestSent with
+      | none => pn
+      | some l => max l pn)
+    congestion := CongestionState.onSent s.congestion size }
+
+/-- Whether packet `p` is declared lost by packet or time threshold at `now`, given the largest
+acknowledged packet number. Packets above `largestAcked` are never lost by this check. -/
+def RecoveryState.isLostNow (rtt : RttState) (largestAcked : Option Nat)
+    (now : Time) (p : SentPacket) : Bool :=
+  match largestAcked with
+  | none => false
+  | some largest =>
+      decide (p.packetNumber ≤ largest) &&
+        (decide (p.packetNumber + kPacketThreshold ≤ largest) ||
+          decide (p.sentAt + RttState.lossDelay rtt ≤ now))
+
+/-- Persistent-congestion detection: some lost ACK-eliciting packet and some packet in
+`lost ++ remaining` span strictly more than the persistent-congestion duration. -/
+def RecoveryState.persistentCongestion (rtt : RttState) (maxAckDelay : Time)
+    (lost remaining : List SentPacket) : Bool :=
+  let duration := persistentCongestionDuration rtt maxAckDelay
+  lost.any (fun e =>
+    e.ackEliciting &&
+      (lost ++ remaining).any (fun b =>
+        decide (b.sentAt ≤ e.sentAt) &&
+          decide (e.sentAt - b.sentAt > duration)))
+
+/-- The in-flight packets whose packet numbers fall in the acknowledged ranges. -/
+def RecoveryState.newlyAcked (sent : List SentPacket) (ack : ReceivedAck) : List SentPacket :=
+  sent.filter (fun p => decide (rangesContain ack.ranges p.packetNumber))
+
+/-- The in-flight packets whose packet numbers fall outside the acknowledged ranges. -/
+def RecoveryState.sentAfterAck (sent : List SentPacket) (ack : ReceivedAck) : List SentPacket :=
+  sent.filter (fun p => !decide (rangesContain ack.ranges p.packetNumber))
+
+/-- The packets of `sent` declared lost at `now` for the given estimator state and largest
+acknowledged packet number. -/
+def RecoveryState.lostNow (rtt : RttState) (largestAcked : Option Nat) (now : Time)
+    (sent : List SentPacket) : List SentPacket :=
+  sent.filter (fun p => RecoveryState.isLostNow rtt largestAcked now p)
+
+/-- The packets of `sent` not declared lost at `now` for the given estimator state and largest
+acknowledged packet number. -/
+def RecoveryState.remainingNow (rtt : RttState) (largestAcked : Option Nat) (now : Time)
+    (sent : List SentPacket) : List SentPacket :=
+  sent.filter (fun p => !RecoveryState.isLostNow rtt largestAcked now p)
+
+/-- The packet with the maximum packet number in `ps`, if any. -/
+def RecoveryState.maxPacketNumber? : List SentPacket → Option SentPacket
+  | [] => none
+  | p :: ps =>
+      match RecoveryState.maxPacketNumber? ps with
+      | none => some p
+      | some q => if p.packetNumber ≥ q.packetNumber then some p else some q
+
+/-- Earliest loss time over the packets in `sent` whose packet numbers do not exceed
+`largestAcked`, or `none` when no packet is eligible. -/
+def RecoveryState.nextLossTime (rtt : RttState) (largestAcked : Option Nat)
+    (sent : List SentPacket) : Option Time :=
+  let eligible := sent.filter (fun p =>
+    match largestAcked with
+    | none => false
+    | some l => decide (p.packetNumber ≤ l))
+  eligible.foldl
+    (fun acc p =>
+      let t := p.sentAt + RttState.lossDelay rtt
+      match acc with
+      | none => some t
+      | some a => some (min a t))
+    none
+
+/-- RTT state after an ACK: update from the largest newly acknowledged packet, if any, using its
+send time and the ACK delay; unchanged when no packet was newly acknowledged. -/
+def RecoveryState.ackRtt (s : RecoveryState) (newlyAcked : List SentPacket) (now : Time)
+    (ackDelay : Time) (handshakeConfirmed : Bool) : RttState :=
+  match RecoveryState.maxPacketNumber? newlyAcked with
+  | none => s.rtt
+  | some p =>
+      RttState.update s.rtt p.sentAt now ackDelay handshakeConfirmed s.maxAckDelay
+
+/-- PTO deadline: the send time of the most recent ACK-eliciting in-flight packet plus the
+current PTO duration, or `none` when no ACK-eliciting packet is in flight. -/
+def RecoveryState.ptoDeadline (s : RecoveryState) : Option Time :=
+  let ae := s.sent.filter (fun p => p.ackEliciting)
+  match ae with
+  | [] => none
+  | p :: ps =>
+      let latest := ps.foldl (fun acc q => max acc q.sentAt) p.sentAt
+      some (latest + RttState.pto s.rtt s.maxAckDelay s.ptoCount)
+
+/-- Outcome of processing an ACK: the resulting state, the newly acknowledged and lost packets,
+and whether persistent congestion was detected. -/
+structure AckOutcome where
+  state : RecoveryState
+  acked : List SentPacket
+  lost : List SentPacket
+  persistentCongestion : Bool
+  deriving Repr, DecidableEq, BEq
+
+/-- Outcome of a timer expiry: the resulting state, any lost packets, and whether a probe must be
+sent. -/
+structure TimeoutOutcome where
+  state : RecoveryState
+  lost : List SentPacket
+  probe : Bool
+  deriving Repr, DecidableEq, BEq
+
+/-- Process a received ACK at explicit time `now`.
+
+Refuses `.ackForUnsentPacket` when nothing has been sent or `ack.largestAcked` exceeds
+`largestSent`. Otherwise the packets covered by the ACK ranges are removed, the RTT is updated
+from the largest newly acknowledged packet, the congestion state is advanced for each newly
+acknowledged packet in sent order, loss is detected among the remaining packets by packet and
+time threshold, the congestion state is advanced for lost packets, persistent congestion is
+detected over lost and remaining packets and collapses the window, the loss time is recomputed,
+and the PTO count resets when an ACK-eliciting packet was acknowledged. -/
+def RecoveryState.onAck (s : RecoveryState) (now : Time) (ack : ReceivedAck)
+    (handshakeConfirmed : Bool) : Except AckError AckOutcome :=
+  match s.largestSent with
+  | none => .error .ackForUnsentPacket
+  | some largestSent =>
+      if ack.largestAcked > largestSent then
+        .error .ackForUnsentPacket
+      else
+        let newlyAcked := RecoveryState.newlyAcked s.sent ack
+        let sentAfterAck := RecoveryState.sentAfterAck s.sent ack
+        let rtt' := RecoveryState.ackRtt s newlyAcked now ack.ackDelay handshakeConfirmed
+        let largestAcked' :=
+          some (match s.largestAcked with
+            | none => ack.largestAcked
+            | some a => max a ack.largestAcked)
+        let congestionAcked :=
+          newlyAcked.foldl
+            (fun c p => CongestionState.onPacketAcked c p.sentAt p.size)
+            s.congestion
+        let lost := RecoveryState.lostNow rtt' largestAcked' now sentAfterAck
+        let remaining := RecoveryState.remainingNow rtt' largestAcked' now sentAfterAck
+        let congestionLost := CongestionState.onPacketsLost congestionAcked now lost
+        let pc := RecoveryState.persistentCongestion rtt' s.maxAckDelay lost remaining
+        let congestion' :=
+          if pc then CongestionState.onPersistentCongestion congestionLost
+          else congestionLost
+        let lossTime' := RecoveryState.nextLossTime rtt' largestAcked' remaining
+        let ptoCount' :=
+          if newlyAcked.any (fun p => p.ackEliciting) then 0 else s.ptoCount
+        .ok
+          { state :=
+              { s with
+                rtt := rtt'
+                sent := remaining
+                largestAcked := largestAcked'
+                lossTime := lossTime'
+                ptoCount := ptoCount'
+                congestion := congestion' }
+            acked := newlyAcked
+            lost := lost
+            persistentCongestion := pc }
+
+/-- Process a timer expiry at explicit time `now`.
+
+When the loss time has expired (`lossTime = some t` with `t ≤ now`), recompute lost packets,
+remove them, apply loss and persistent-congestion transitions, recompute the loss time and
+return `probe = false`. Otherwise this is a PTO expiry: increment `ptoCount`, keep packets and
+window unchanged, and return `probe = true`. -/
+def RecoveryState.onTimeout (s : RecoveryState) (now : Time) : TimeoutOutcome :=
+  match s.lossTime with
+  | some t =>
+      if t ≤ now then
+        let lost := RecoveryState.lostNow s.rtt s.largestAcked now s.sent
+        let remaining := RecoveryState.remainingNow s.rtt s.largestAcked now s.sent
+        let congestionLost := CongestionState.onPacketsLost s.congestion now lost
+        let pc := RecoveryState.persistentCongestion s.rtt s.maxAckDelay lost remaining
+        let congestion' :=
+          if pc then CongestionState.onPersistentCongestion congestionLost
+          else congestionLost
+        let lossTime' := RecoveryState.nextLossTime s.rtt s.largestAcked remaining
+        { state :=
+            { s with
+              sent := remaining
+              lossTime := lossTime'
+              congestion := congestion' }
+          lost := lost
+          probe := false }
+      else
+        { state := { s with ptoCount := s.ptoCount + 1 }
+          lost := []
+          probe := true }
+  | none =>
+      { state := { s with ptoCount := s.ptoCount + 1 }
+        lost := []
+        probe := true }
+
+/-! ### Decidability of the public predicates -/
+
+instance (s : RecoveryState) : Decidable (RecoveryState.WellFormed s) := by
+  unfold RecoveryState.WellFormed
+  cases hs : s.largestSent <;> cases ha : s.largestAcked <;>
+    (dsimp only [hs, ha]; infer_instance)
+
+end Quic
