@@ -17,6 +17,9 @@ prefix, and preserves the reassembly invariant.
 with all received data and the receive limit, enters the terminal reset state, discards buffered
 segments while preserving the contiguous prefix, preserves the invariant, and refuses every later
 data or reset transition.
+`RecvData.consumeFrame_spec` states that consuming a frame through the stream-data boundary
+accepts exactly a STREAM frame whose stream ID matches the target stream and whose payload,
+offset, and FIN transition `receiveData` accepts.
 -/
 
 namespace Quic
@@ -434,6 +437,54 @@ theorem RecvData.receiveReset_spec
         have hnr := hs_no_reset c f
         simp [RecvData.receiveReset, hd_stream, hnr]
 
+theorem RecvData.consumeFrame_spec
+    (sid : StreamId) (d d' : RecvData) (f : Frame) :
+    RecvData.consumeFrame sid d f = .ok d'
+      ↔ ∃ fid : Varint, ∃ offset : Varint, ∃ fin : Bool, ∃ data : Bytes,
+          f = .stream fid offset fin data
+            ∧ fid.value = sid.value
+            ∧ RecvData.receiveData d offset.value data fin = .ok d' := by
+  cases f with
+  | stream fid offset fin data =>
+      simp only [RecvData.consumeFrame]
+      by_cases h : fid.value = sid.value
+      · simp only [h, ite_true]
+        constructor
+        · intro hd
+          exact ⟨fid, offset, fin, data, rfl, h, hd⟩
+        · rintro ⟨fid', offset', fin', data', hf, hfid, hd⟩
+          cases hf
+          exact hd
+      · simp only [h, ite_false]
+        constructor
+        · intro hok
+          cases hok
+        · rintro ⟨fid', offset', fin', data', hf, hfid, hd⟩
+          cases hf
+          exact absurd hfid h
+  | padding => simp [RecvData.consumeFrame]
+  | ping => simp [RecvData.consumeFrame]
+  | ack largest delay first ranges => simp [RecvData.consumeFrame]
+  | ackEcn largest delay first ranges ect0 ect1 ecnCe => simp [RecvData.consumeFrame]
+  | resetStream streamId errorCode finalSize => simp [RecvData.consumeFrame]
+  | stopSending streamId errorCode => simp [RecvData.consumeFrame]
+  | crypto offset data => simp [RecvData.consumeFrame]
+  | newToken token => simp [RecvData.consumeFrame]
+  | maxData maxData => simp [RecvData.consumeFrame]
+  | maxStreamData streamId limit => simp [RecvData.consumeFrame]
+  | maxStreams bidi maxStreams => simp [RecvData.consumeFrame]
+  | dataBlocked limit => simp [RecvData.consumeFrame]
+  | streamDataBlocked streamId limit => simp [RecvData.consumeFrame]
+  | streamsBlocked bidi limit => simp [RecvData.consumeFrame]
+  | newConnectionId sequenceNumber retirePriorTo cid resetToken =>
+      simp [RecvData.consumeFrame]
+  | retireConnectionId sequenceNumber => simp [RecvData.consumeFrame]
+  | pathChallenge data => simp [RecvData.consumeFrame]
+  | pathResponse data => simp [RecvData.consumeFrame]
+  | connectionClose errorCode frameType reason => simp [RecvData.consumeFrame]
+  | connectionCloseApp errorCode reason => simp [RecvData.consumeFrame]
+  | handshakeDone => simp [RecvData.consumeFrame]
+
 example : (RecvData.initial 10).Invariant := by
   simp [RecvData.Invariant, RecvData.initial]
 
@@ -468,6 +519,21 @@ def recvResetError (d : RecvData) (code : Varint) (finalSize : Nat) :
   | .ok _ => none
   | .error e => some e
 
+/-- Summarize the observable fields of an accepted frame consumption, or `none` on refusal. -/
+def consumeFrameSummary (sid : StreamId) (d : RecvData) (f : Frame) :
+    Option (RecvState × Nat × Option Nat × Nat × List Segment × Nat) :=
+  match RecvData.consumeFrame sid d f with
+  | .ok d' => some (d'.stream.state, d'.stream.highestOffset, d'.stream.finalSize,
+                    d'.stream.maxData, d'.segments, d'.contiguous)
+  | .error _ => none
+
+/-- The error of a refused frame consumption, or `none` on acceptance. -/
+def consumeFrameError (sid : StreamId) (d : RecvData) (f : Frame) :
+    Option StreamError :=
+  match RecvData.consumeFrame sid d f with
+  | .ok _ => none
+  | .error e => some e
+
 example :
     recvDataSummary (RecvData.initial 10) 0 [0xaa, 0xbb] false =
       some (.recv, 2, none, 10, [{ offset := 0, data := [0xaa, 0xbb] }], 2) := by
@@ -495,7 +561,31 @@ example :
      | .error e => some e) = some .invalidTransition := by
   decide
 
+example :
+    consumeFrameSummary ⟨0, by decide⟩ (RecvData.initial 10)
+      (.stream ⟨0, by decide⟩ ⟨0, by decide⟩ false [0x11]) =
+        some (.recv, 1, none, 10, [{ offset := 0, data := [0x11] }], 1) := by
+  decide
+
+example :
+    consumeFrameSummary ⟨0, by decide⟩ (RecvData.initial 10)
+      (.stream ⟨0, by decide⟩ ⟨0, by decide⟩ true [0x11]) =
+        some (.sizeKnown, 1, some 1, 10, [{ offset := 0, data := [0x11] }], 1) := by
+  decide
+
+example :
+    consumeFrameError ⟨0, by decide⟩ (RecvData.initial 10) .ping =
+      some .invalidTransition := by
+  decide
+
+example :
+    consumeFrameError ⟨0, by decide⟩ (RecvData.initial 10)
+      (.stream ⟨4, by decide⟩ ⟨0, by decide⟩ false [0x11]) =
+      some .invalidTransition := by
+  decide
+
 #print axioms RecvData.receiveData_spec
 #print axioms RecvData.receiveReset_spec
+#print axioms RecvData.consumeFrame_spec
 
 end Quic

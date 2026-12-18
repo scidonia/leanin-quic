@@ -8,7 +8,9 @@ Check vectors for receive-side stream data reassembly and final-size consistency
 ranges and gap filling, overlapping and duplicate retransmissions, contiguous-prefix monotonicity,
 FIN final-size bookkeeping, data/FIN refusals beyond the receive limit or known final size,
 RESET_STREAM agreement and conflict cases, and terminal reset refusal, with valid controls in the
-same groups.
+same groups. STREAM frame consumption vectors cover `StreamId.toVarint` values, matching-stream
+dispatch through `receiveData` including chained cases, wrong-stream and non-STREAM refusals, and
+malformed STREAM wire bytes refused by the frame codec beside valid decode-and-consume controls.
 -/
 
 namespace QuicCheck
@@ -38,6 +40,24 @@ private def recvSteps (d : RecvData) :
       match RecvData.receiveData d offset data fin with
       | .ok d' => recvSteps d' rest
       | .error e => .error e
+
+private def sid0 : StreamId := ⟨0, by decide⟩
+private def sid4 : StreamId := ⟨4, by decide⟩
+
+private inductive WireOutcome where
+  | decodedRefused (e : CodecError)
+  | consumed (d : RecvData) (rest : Bytes)
+  | consumeRefused (e : StreamError)
+  deriving Repr, DecidableEq, BEq
+
+private def decodeThenConsume (sid : StreamId) (d : RecvData) (bs : Bytes) :
+    WireOutcome :=
+  match decodeFrame bs with
+  | .error e => .decodedRefused e
+  | .ok (f, rest) =>
+      match RecvData.consumeFrame sid d f with
+      | .ok d' => .consumed d' rest
+      | .error e => .consumeRefused e
 
 /-- Out-of-order ranges stay buffered with gaps, gap filling advances the contiguous prefix
 monotonically, and overlapping or duplicate retransmissions are stored without regressing the
@@ -195,10 +215,141 @@ def resetCases : List CheckCase :=
       (RecvData.receiveReset fresh code1 0)
   ]
 
+/-- `StreamId.toVarint` maps each bounded stream-ID value to the matching `Varint`, including
+the canonical varint length boundaries, and round-trips through the varint codec. -/
+def toVarintCases : List CheckCase :=
+  [ checkEq "toVarint/zero" (vr 0 (by decide))
+      (StreamId.toVarint ⟨0, by decide⟩)
+  , checkEq "toVarint/one" (vr 1 (by decide))
+      (StreamId.toVarint ⟨1, by decide⟩)
+  , checkEq "toVarint/four" (vr 4 (by decide))
+      (StreamId.toVarint sid4)
+  , checkEq "toVarint/two-byte-min" (vr 64 (by decide))
+      (StreamId.toVarint ⟨64, by decide⟩)
+  , checkEq "toVarint/two-byte-max" (vr 16383 (by decide))
+      (StreamId.toVarint ⟨16383, by decide⟩)
+  , checkEq "toVarint/four-byte-min" (vr 16384 (by decide))
+      (StreamId.toVarint ⟨16384, by decide⟩)
+  , checkEq "toVarint/eight-byte-min" (vr 1073741824 (by decide))
+      (StreamId.toVarint ⟨1073741824, by decide⟩)
+  , checkEq "toVarint/max" (vr (2 ^ 62 - 1) (by decide))
+      (StreamId.toVarint ⟨2 ^ 62 - 1, by decide⟩)
+  , checkEq "toVarint/encode-four" [0x04] (Varint.encode (StreamId.toVarint sid4))
+  , checkEq "toVarint/roundtrip" (.ok (StreamId.toVarint sid4, []))
+      (Varint.decode (Varint.encode (StreamId.toVarint sid4)))
+  ]
+
+/-- A STREAM frame for the matching stream ID applies its offset, FIN flag, and payload through
+`RecvData.receiveData`, including chained receive/consume sequences and receive-side refusals;
+frames for another stream ID and non-STREAM frame types refuse with `.invalidTransition`, paired
+with matching-stream controls in the same group. -/
+def consumeCases : List CheckCase :=
+  let dOffset := rd .recv 3 none 10 none [seg 2 [0xcc]] 0
+  let dFilled :=
+    rd .recv 3 none 10 none [seg 0 [0xaa, 0xbb], seg 2 [0xcc]] 3
+  let dFin := rd .sizeKnown 3 (some 3) 10 none
+    [seg 0 [0xaa, 0xbb], seg 2 [0xcc]] 3
+  let dFinAt0 := rd .sizeKnown 2 (some 2) 10 none [seg 0 [0xaa, 0xbb]] 2
+  let dFinSize := rd .sizeKnown 2 (some 2) 10 none [seg 0 [0xaa, 0xbb]] 2
+  let dReset := rd .reset 2 (some 2) 10 (some (vr 1 (by decide))) [] 2
+  [ checkEq "consume/matching-in-order"
+      (.ok (rd .recv 2 none 10 none [seg 0 [0xaa, 0xbb]] 2))
+      (RecvData.consumeFrame sid0 fresh
+        (.stream (vr 0 (by decide)) (vr 0 (by decide)) false [0xaa, 0xbb]))
+  , checkEq "consume/matching-offset" (.ok dOffset)
+      (RecvData.consumeFrame sid0 fresh
+        (.stream (vr 0 (by decide)) (vr 2 (by decide)) false [0xcc]))
+  , checkEq "consume/matching-fin" (.ok dFinAt0)
+      (RecvData.consumeFrame sid0 fresh
+        (.stream (vr 0 (by decide)) (vr 0 (by decide)) true [0xaa, 0xbb]))
+  , checkEq "consume/chained-offset-then-fill" (.ok dFilled)
+      (match RecvData.consumeFrame sid0 fresh
+          (.stream (vr 0 (by decide)) (vr 2 (by decide)) false [0xcc]) with
+       | .ok d1 =>
+           RecvData.consumeFrame sid0 d1
+             (.stream (vr 0 (by decide)) (vr 0 (by decide)) false [0xaa, 0xbb])
+       | .error e => .error e)
+  , checkEq "consume/chained-fill-then-fin" (.ok dFin)
+      (match RecvData.consumeFrame sid0 fresh
+          (.stream (vr 0 (by decide)) (vr 2 (by decide)) false [0xcc]) with
+       | .ok d1 =>
+           match RecvData.consumeFrame sid0 d1
+               (.stream (vr 0 (by decide)) (vr 0 (by decide)) false [0xaa, 0xbb]) with
+           | .ok d2 =>
+               RecvData.consumeFrame sid0 d2
+                 (.stream (vr 0 (by decide)) (vr 3 (by decide)) true [])
+           | .error e => .error e
+       | .error e => .error e)
+  -- Receive-side refusals propagate unchanged from `receiveData`.
+  , checkEq "consume/receive-limit-refusal" (.error .flowControlExceeded)
+      (RecvData.consumeFrame sid4 (RecvData.initial 2)
+        (.stream (vr 4 (by decide)) (vr 0 (by decide)) false [0xaa, 0xbb, 0xcc]))
+  , checkEq "consume/receive-final-size-refusal" (.error .finalSizeMismatch)
+      (RecvData.consumeFrame sid4 dFinSize
+        (.stream (vr 4 (by decide)) (vr 2 (by decide)) false [0xcc]))
+  , checkEq "consume/terminal-reset-refusal" (.error .invalidTransition)
+      (RecvData.consumeFrame sid0 dReset
+        (.stream (vr 0 (by decide)) (vr 0 (by decide)) false [0xaa]))
+  -- Wrong stream ID refusals paired with the matching-stream controls above.
+  , checkEq "consume/wrong-stream-id" (.error .invalidTransition)
+      (RecvData.consumeFrame sid0 fresh
+        (.stream (vr 4 (by decide)) (vr 0 (by decide)) false [0xaa]))
+  , checkEq "consume/wrong-stream-id-reverse" (.error .invalidTransition)
+      (RecvData.consumeFrame sid4 fresh
+        (.stream (vr 0 (by decide)) (vr 0 (by decide)) false [0xaa]))
+  -- Non-STREAM frame refusals paired with the matching controls above.
+  , checkEq "consume/non-stream-ping" (.error .invalidTransition)
+      (RecvData.consumeFrame sid0 fresh .ping)
+  , checkEq "consume/non-stream-padding" (.error .invalidTransition)
+      (RecvData.consumeFrame sid0 fresh .padding)
+  , checkEq "consume/non-stream-reset" (.error .invalidTransition)
+      (RecvData.consumeFrame sid0 fresh
+        (.resetStream (vr 0 (by decide)) (vr 1 (by decide)) (vr 2 (by decide))))
+  , checkEq "consume/non-stream-max-data" (.error .invalidTransition)
+      (RecvData.consumeFrame sid0 fresh (.maxData (vr 5 (by decide))))
+  -- Valid control: matching-stream FIN frame accepted in the same group as the refusals.
+  , checkEq "control/matching-fin" (.ok dFinAt0)
+      (RecvData.consumeFrame sid0 fresh
+        (.stream (vr 0 (by decide)) (vr 0 (by decide)) true [0xaa, 0xbb]))
+  ]
+
+/-- Malformed STREAM wire bytes are refused by the existing frame codec while equivalent valid
+wire bytes decode and consume through `RecvData.consumeFrame`, including wrong-stream and
+non-STREAM frames decoded from valid wire bytes. -/
+def wireCases : List CheckCase :=
+  let dDecoded := rd .recv 2 none 10 none [seg 0 [0x11, 0x22]] 2
+  let dDecodedOffFin := rd .sizeKnown 3 (some 3) 10 none [seg 2 [0x33]] 0
+  [ checkEq "wire/malformed-truncated-stream-id" (.decodedRefused .truncated)
+      (decodeThenConsume sid4 fresh [0x0a])
+  , checkEq "wire/malformed-truncated-length-field" (.decodedRefused .truncated)
+      (decodeThenConsume sid4 fresh [0x0a, 0x04])
+  , checkEq "wire/malformed-overlong-payload" (.decodedRefused .truncated)
+      (decodeThenConsume sid4 fresh [0x0a, 0x04, 0x02, 0x11])
+  , checkEq "wire/malformed-noncanonical-stream-id" (.decodedRefused .nonCanonical)
+      (decodeThenConsume sid4 fresh [0x08, 0x40, 0x01])
+  , checkEq "wire/malformed-truncated-offset" (.decodedRefused .truncated)
+      (decodeThenConsume sid4 fresh [0x0e, 0x04, 0x40])
+  -- Valid decode-and-consume controls in the same group.
+  , checkEq "wire/valid-decode-consume" (.consumed dDecoded [])
+      (decodeThenConsume sid4 fresh [0x0a, 0x04, 0x02, 0x11, 0x22])
+  , checkEq "wire/valid-decode-consume-off-fin" (.consumed dDecodedOffFin [])
+      (decodeThenConsume sid4 fresh [0x0f, 0x04, 0x02, 0x01, 0x33])
+  , checkEq "wire/valid-decode-consume-trailing" (.consumed (rd .recv 1 none 10 none
+        [seg 0 [0xaa]] 1) [0x01])
+      (decodeThenConsume sid4 fresh [0x0a, 0x04, 0x01, 0xaa, 0x01])
+  , checkEq "wire/decoded-wrong-stream-refused" (.consumeRefused .invalidTransition)
+      (decodeThenConsume sid4 fresh [0x0a, 0x00, 0x01, 0xaa])
+  , checkEq "wire/decoded-non-stream-refused" (.consumeRefused .invalidTransition)
+      (decodeThenConsume sid4 fresh [0x01])
+  ]
+
 def groups : List CheckGroup :=
   [ { name := "streamdata/reassembly", cases := reassemblyCases }
   , { name := "streamdata/final-size", cases := finalSizeCases }
   , { name := "streamdata/reset", cases := resetCases }
+  , { name := "streamdata/to-varint", cases := toVarintCases }
+  , { name := "streamdata/consume", cases := consumeCases }
+  , { name := "streamdata/consume-wire", cases := wireCases }
   ]
 
 end StreamData

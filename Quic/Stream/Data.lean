@@ -20,6 +20,11 @@ segments cover without a gap. `RecvData.receiveReset` delegates to `RecvStream.r
 enters the terminal reset state on acceptance, discards buffered segments, and preserves the
 already-established contiguous prefix.
 
+`RecvData.consumeFrame` routes a STREAM frame for the matching stream ID through
+`RecvData.receiveData` at the frame's offset, FIN flag, and payload, refusing any other frame or
+a mismatched stream ID with `.invalidTransition`. `StreamId.toVarint` maps a stream ID's bounded
+62-bit value to its canonical `Varint`.
+
 Every operation returns `Except StreamError ...`; a refusal carries no state and therefore leaves
 the caller's value unchanged.
 -/
@@ -38,6 +43,14 @@ namespace Segment
 def endOffset (seg : Segment) : Nat := seg.offset + seg.data.length
 
 end Segment
+
+namespace StreamId
+
+/-- Map a stream ID's bounded 62-bit value to its canonical `Varint` representation. -/
+def toVarint (id : StreamId) : Varint :=
+  ⟨id.value, id.isLt⟩
+
+end StreamId
 
 /-- Receive-side stream data: the underlying stream state, the buffered segments ordered by
 offset, and the reassembled contiguous prefix length. -/
@@ -121,6 +134,21 @@ def receiveReset (d : RecvData) (code : Varint) (finalSize : Nat) :
       .ok { stream := stream'
             segments := []
             contiguous := d.contiguous }
+
+/-- Consume frame `f` on the receive path for stream `sid`.
+
+Accepts only a `.stream` frame whose stream ID equals `sid.value`, applying the frame's offset,
+payload, and FIN flag through `RecvData.receiveData`. Any other frame type or a stream ID
+mismatch is refused with `.invalidTransition`; a refusal carries no state. -/
+def consumeFrame (sid : StreamId) (d : RecvData) (f : Frame) :
+    Except StreamError RecvData :=
+  match f with
+  | .stream fid offset fin data =>
+      if fid.value = sid.value then
+        RecvData.receiveData d offset.value data fin
+      else
+        .error .invalidTransition
+  | _ => .error .invalidTransition
 
 end RecvData
 

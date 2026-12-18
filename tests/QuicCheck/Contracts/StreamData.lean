@@ -238,10 +238,196 @@ def resetCases : List CheckCase :=
       (RecvData.receiveReset fresh code1 0)
   ]
 
+private def sid0 : StreamId := ⟨0, by decide⟩
+private def sid4 : StreamId := ⟨4, by decide⟩
+
+private def consumeFrames (sid : StreamId) (d : RecvData) :
+    List Frame → Except StreamError RecvData
+  | [] => .ok d
+  | f :: rest =>
+      match RecvData.consumeFrame sid d f with
+      | .ok d' => consumeFrames sid d' rest
+      | .error e => .error e
+
+private inductive WireOutcome where
+  | decodedRefused (e : CodecError)
+  | consumed (d : RecvData) (rest : Bytes)
+  | consumeRefused (e : StreamError)
+  deriving Repr, DecidableEq, BEq
+
+private def decodeThenConsume (sid : StreamId) (d : RecvData) (bs : Bytes) :
+    WireOutcome :=
+  match decodeFrame bs with
+  | .error e => .decodedRefused e
+  | .ok (f, rest) =>
+      match RecvData.consumeFrame sid d f with
+      | .ok d' => .consumed d' rest
+      | .error e => .consumeRefused e
+
+/-- Scenario 4: `StreamId.toVarint` value mapping and varint codec roundtrip.
+
+`StreamId.toVarint` maps a bounded `StreamId` value to the exact `Varint` with the same numeric
+value, including the canonical varint-width boundaries; the resulting `Varint` encodes to the
+canonical QUIC varint wire bytes and decodes back to an equal value.
+-/
+def toVarintCases : List CheckCase :=
+  [ checkEq "to-varint/zero" (v 0 (by decide))
+      (StreamId.toVarint ⟨0, by decide⟩)
+  , checkEq "to-varint/four" (v 4 (by decide)) (StreamId.toVarint sid4)
+  , checkEq "to-varint/two-byte-min" (v 64 (by decide))
+      (StreamId.toVarint ⟨64, by decide⟩)
+  , checkEq "to-varint/two-byte-max" (v 16383 (by decide))
+      (StreamId.toVarint ⟨16383, by decide⟩)
+  , checkEq "to-varint/four-byte-min" (v 16384 (by decide))
+      (StreamId.toVarint ⟨16384, by decide⟩)
+  , checkEq "to-varint/eight-byte-min" (v 1073741824 (by decide))
+      (StreamId.toVarint ⟨1073741824, by decide⟩)
+  , checkEq "to-varint/max" (v (2 ^ 62 - 1) (by decide))
+      (StreamId.toVarint ⟨2 ^ 62 - 1, by decide⟩)
+  , checkEq "to-varint/encode-one-byte" [0x04]
+      (Varint.encode (StreamId.toVarint sid4))
+  , checkEq "to-varint/encode-two-byte" [0x40, 0x40]
+      (Varint.encode (StreamId.toVarint ⟨64, by decide⟩))
+  , checkEq "to-varint/roundtrip" (.ok (v 4 (by decide), []))
+      (Varint.decode (Varint.encode (StreamId.toVarint sid4)))
+  ]
+
+/-- Scenario 5: `RecvData.consumeFrame` stream dispatch and refusals with valid controls.
+
+`RecvData.consumeFrame sid d f` accepts exactly a `.stream fid offset fin data` frame whose
+`fid.value = sid.value`, applying the frame's offset, FIN flag, and payload through
+`RecvData.receiveData` and returning the full updated `RecvData`; a frame for another stream ID
+or any non-STREAM frame refuses with `.invalidTransition`, and receive-side refusals propagate
+unchanged, with valid matching-stream controls in the same group.
+-/
+def consumeCases : List CheckCase :=
+  let dFinSize := rd .sizeKnown 2 (some 2) 10 none [seg 0 [0xaa, 0xbb]] 2
+  let dReset := rd .reset 2 (some 2) 10 (some (v 1 (by decide))) [] 2
+  [ checkEq "consume/matching-in-order"
+      (okData (rd .recv 2 none 10 none [seg 0 [0xaa, 0xbb]] 2))
+      (RecvData.consumeFrame sid0 fresh
+        (.stream (v 0 (by decide)) (v 0 (by decide)) false [0xaa, 0xbb]))
+  , checkEq "consume/matching-offset"
+      (okData (rd .recv 3 none 10 none [seg 2 [0xcc]] 0))
+      (RecvData.consumeFrame sid0 fresh
+        (.stream (v 0 (by decide)) (v 2 (by decide)) false [0xcc]))
+  , checkEq "consume/matching-fin"
+      (okData (rd .sizeKnown 2 (some 2) 10 none [seg 0 [0xaa, 0xbb]] 2))
+      (RecvData.consumeFrame sid0 fresh
+        (.stream (v 0 (by decide)) (v 0 (by decide)) true [0xaa, 0xbb]))
+  , checkEq "consume/matching-distinct-serial"
+      (okData (rd .recv 3 none 10 none [seg 2 [0xcc]] 0))
+      (RecvData.consumeFrame sid4 fresh
+        (.stream (v 4 (by decide)) (v 2 (by decide)) false [0xcc]))
+  , checkEq "consume/matching-off-fin"
+      (okData (rd .sizeKnown 3 (some 3) 10 none [seg 2 [0x33]] 0))
+      (RecvData.consumeFrame sid4 fresh
+        (.stream (v 4 (by decide)) (v 2 (by decide)) true [0x33]))
+  , checkEq "consume/chained-offset-then-fill"
+      (okData (rd .recv 3 none 10 none
+        [seg 0 [0xaa, 0xbb], seg 2 [0xcc]] 3))
+      (consumeFrames sid0 fresh
+        [ .stream (v 0 (by decide)) (v 2 (by decide)) false [0xcc]
+        , .stream (v 0 (by decide)) (v 0 (by decide)) false [0xaa, 0xbb] ])
+  , checkEq "consume/chained-fill-then-fin"
+      (okData (rd .sizeKnown 3 (some 3) 10 none
+        [seg 0 [0xaa, 0xbb], seg 2 [0xcc]] 3))
+      (consumeFrames sid0 fresh
+        [ .stream (v 0 (by decide)) (v 2 (by decide)) false [0xcc]
+        , .stream (v 0 (by decide)) (v 0 (by decide)) false [0xaa, 0xbb]
+        , .stream (v 0 (by decide)) (v 3 (by decide)) true [] ])
+  , -- Receive-side refusals paired with accepted controls in the same run.
+    checkEq "consume/receive-limit-refusal" (errData .flowControlExceeded)
+      (RecvData.consumeFrame sid4 (RecvData.initial 2)
+        (.stream (v 4 (by decide)) (v 0 (by decide)) false [0xaa, 0xbb, 0xcc]))
+  , checkEq "consume/receive-final-size-refusal" (errData .finalSizeMismatch)
+      (RecvData.consumeFrame sid4 dFinSize
+        (.stream (v 4 (by decide)) (v 2 (by decide)) false [0xcc]))
+  , checkEq "consume/terminal-reset-refusal" (errData .invalidTransition)
+      (RecvData.consumeFrame sid0 dReset
+        (.stream (v 0 (by decide)) (v 0 (by decide)) false [0xaa]))
+  , checkEq "consume/wrong-stream-id" (errData .invalidTransition)
+      (RecvData.consumeFrame sid0 fresh
+        (.stream (v 4 (by decide)) (v 0 (by decide)) false [0xaa]))
+  , checkEq "consume/wrong-stream-id-reverse" (errData .invalidTransition)
+      (RecvData.consumeFrame sid4 fresh
+        (.stream (v 0 (by decide)) (v 0 (by decide)) false [0xaa]))
+  , checkEq "consume/wrong-stream-id-exact-value" (errData .invalidTransition)
+      (RecvData.consumeFrame sid0 fresh
+        (.stream (v 1 (by decide)) (v 0 (by decide)) false [0xaa]))
+  , checkEq "consume/non-stream-ping" (errData .invalidTransition)
+      (RecvData.consumeFrame sid0 fresh .ping)
+  , checkEq "consume/non-stream-padding" (errData .invalidTransition)
+      (RecvData.consumeFrame sid0 fresh .padding)
+  , checkEq "consume/non-stream-reset" (errData .invalidTransition)
+      (RecvData.consumeFrame sid0 fresh
+        (.resetStream (v 0 (by decide)) (v 1 (by decide)) (v 2 (by decide))))
+  , checkEq "consume/non-stream-max-data" (errData .invalidTransition)
+      (RecvData.consumeFrame sid0 fresh (.maxData (v 5 (by decide))))
+  , -- Valid controls in the same run.
+    checkEq "control/matching-fin"
+      (okData (rd .sizeKnown 2 (some 2) 10 none [seg 0 [0xaa, 0xbb]] 2))
+      (RecvData.consumeFrame sid0 fresh
+        (.stream (v 0 (by decide)) (v 0 (by decide)) true [0xaa, 0xbb]))
+  , checkEq "control/terminal-reset-state" (okData dReset)
+      (RecvData.receiveReset
+        (rd .recv 2 none 10 none [seg 0 [0xaa, 0xbb]] 2) (v 1 (by decide)) 2)
+  , checkEq "control/final-size-accepted" (okData dFinSize)
+      (RecvData.consumeFrame sid4 dFinSize
+        (.stream (v 4 (by decide)) (v 2 (by decide)) false []))
+  , checkEq "control/limit-exact-accepted"
+      (okData (rd .recv 2 none 2 none [seg 0 [0xaa, 0xbb]] 2))
+      (RecvData.consumeFrame sid4 (RecvData.initial 2)
+        (.stream (v 4 (by decide)) (v 0 (by decide)) false [0xaa, 0xbb]))
+  ]
+
+/-- Scenario 6: STREAM wire decode followed by receive-path consumption.
+
+Malformed STREAM wire bytes are refused by `Frame.decodeFrame` with the typed `CodecError` and
+never reach `RecvData.consumeFrame`; valid wire bytes decode to the exact `.stream` frame and
+consume at the matching `StreamId`, preserving any trailing suffix, while decoded wrong-stream
+or non-STREAM frames are refused with `.invalidTransition`, with valid decode-and-consume
+controls in the same group.
+-/
+def wireCases : List CheckCase :=
+  let dDecoded := rd .recv 2 none 10 none [seg 0 [0x11, 0x22]] 2
+  let dDecodedOffFin := rd .sizeKnown 3 (some 3) 10 none [seg 2 [0x33]] 0
+  [ checkEq "wire/decode-len-frame"
+      (.ok (.stream (v 4 (by decide)) (v 0 (by decide)) false [0x11, 0x22], []))
+      (decodeFrame [0x0a, 0x04, 0x02, 0x11, 0x22])
+  , checkEq "wire/decode-off-fin-frame"
+      (.ok (.stream (v 4 (by decide)) (v 2 (by decide)) true [0x33], []))
+      (decodeFrame [0x0f, 0x04, 0x02, 0x01, 0x33])
+  , checkEq "wire/malformed-truncated-stream-id" (.decodedRefused .truncated)
+      (decodeThenConsume sid4 fresh [0x0a])
+  , checkEq "wire/malformed-truncated-length-field" (.decodedRefused .truncated)
+      (decodeThenConsume sid4 fresh [0x0a, 0x04])
+  , checkEq "wire/malformed-overlong-payload" (.decodedRefused .truncated)
+      (decodeThenConsume sid4 fresh [0x0a, 0x04, 0x02, 0x11])
+  , checkEq "wire/malformed-noncanonical-stream-id" (.decodedRefused .nonCanonical)
+      (decodeThenConsume sid4 fresh [0x08, 0x40, 0x01])
+  , checkEq "wire/malformed-truncated-offset" (.decodedRefused .truncated)
+      (decodeThenConsume sid4 fresh [0x0e, 0x04, 0x40])
+  , checkEq "wire/valid-decode-consume" (.consumed dDecoded [])
+      (decodeThenConsume sid4 fresh [0x0a, 0x04, 0x02, 0x11, 0x22])
+  , checkEq "wire/valid-decode-consume-off-fin" (.consumed dDecodedOffFin [])
+      (decodeThenConsume sid4 fresh [0x0f, 0x04, 0x02, 0x01, 0x33])
+  , checkEq "wire/valid-decode-consume-trailing"
+      (.consumed (rd .recv 1 none 10 none [seg 0 [0xaa]] 1) [0x01])
+      (decodeThenConsume sid4 fresh [0x0a, 0x04, 0x01, 0xaa, 0x01])
+  , checkEq "wire/decoded-wrong-stream-refused" (.consumeRefused .invalidTransition)
+      (decodeThenConsume sid4 fresh [0x0a, 0x00, 0x01, 0xaa])
+  , checkEq "wire/decoded-non-stream-refused" (.consumeRefused .invalidTransition)
+      (decodeThenConsume sid4 fresh [0x01])
+  ]
+
 def groups : List CheckGroup :=
   [ { name := "contract/streamdata/reassembly", cases := reassemblyCases }
   , { name := "contract/streamdata/final-size", cases := finalSizeCases }
   , { name := "contract/streamdata/reset", cases := resetCases }
+  , { name := "contract/streamdata/to-varint", cases := toVarintCases }
+  , { name := "contract/streamdata/consume", cases := consumeCases }
+  , { name := "contract/streamdata/consume-wire", cases := wireCases }
   ]
 
 end StreamData
