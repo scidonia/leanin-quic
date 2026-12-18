@@ -647,7 +647,12 @@ carrier needs `sc-tls-lean#19` merged and tagged.
       ]
     }
   ],
-  "settlements": [],
+  "settlements": [
+    {
+      "interface": "TP",
+      "commit": "ec7643b17a52550a9f49d95e64648494a5bbcc8b"
+    }
+  ],
   "items": [
     {
       "id": "PA",
@@ -685,8 +690,12 @@ carrier needs `sc-tls-lean#19` merged and tagged.
       "id": "CE",
       "title": "Pure connection engine",
       "outcome": "The pure core provides a deterministic QUIC v1 event/action connection engine over explicit time and the delivered Quic.Handshake/Quic.Tls seam: per-level packet-number spaces and keys, packet assembly and parsing, CRYPTO handshake exchange, transport-parameter and connection-ID handling, ACK/recovery/PTO/NewReno integration, stream multiplexing over the stream core, anti-amplification, close and idle timeout; scripted client/server exchanges against an independent scripted peer pass and kernel-checked engine invariants hold with allowed axioms.",
-      "dependsOn": ["PA"],
-      "consumes": ["TP"],
+      "dependsOn": [
+        "PA"
+      ],
+      "consumes": [
+        "TP"
+      ],
       "ownedPaths": [
         "Quic/Connection/Engine.lean",
         "Quic/Connection/Engine/",
