@@ -19,10 +19,18 @@ which of the two ran.
 
 - `lake build` builds the `Quic` library: root module `Quic` plus every module under `Quic/`.
   Everything under `tests/` and `packages/` stays out of the default target.
-- `lake build` is compilation evidence only: it proves no packet exchange, handshake, stream, or
-  peer behavior, and exercises no socket.
-- Status: the repository is an empty scaffold. Only the library root exists; no protocol module
-  or carrier package has landed.
+- The runnable check executable is not part of the default target: run
+  `nix develop "path:$PWD" -c lake exe quic-check` (67 groups, 1271 cases at Milestone 1).
+- `lake build` and `quic-check` are coding and check evidence only: neither performs a packet
+  exchange, handshake, operational connection, or peer behavior, and neither exercises a socket.
+- Status: Milestone 1 delivers the pure, FFI-free Q1 wire core (variable-length integers,
+  packet-number encoding and reconstruction, long and short packet headers, frames, transport
+  parameters) and the Q3 stream/flow core (stream IDs, sending and receiving state machines,
+  flow-control accounting), with 9 proof modules and 15 kernel-checked theorem declarations
+  under `Quic/Proof/` and the runnable `quic-check` executable under `tests/` (67 groups, 1271
+  cases). Packet protection (Q2), the connection engine (Q4), recovery (Q5), the LeanIn carrier
+  (Q6, `packages/quic-leanin`), and the TLS adapter are not yet built and remain planned;
+  HTTP/3 stays in `sc-http-lean`.
 
 ## Proofs
 
@@ -39,8 +47,10 @@ which of the two ran.
 ## Structure
 
 - `Quic` is the root module; `Quic/` holds the pure protocol core.
-- `packages/` holds runtime adapters; the LeanIn carrier is planned as `packages/quic-leanin`.
-- `tests/` holds executable checks, loopback peer fixtures, and behavior scenarios.
+- `packages/` is planned to hold runtime adapters; the LeanIn carrier is planned as
+  `packages/quic-leanin`.
+- `tests/` holds the `quic-check` executable, vector checks, and contract checks; loopback peer
+  fixtures and behavior scenarios are planned.
 - `ROADMAP.md` records the exploration, decisions, upstream requirements, and sequencing.
 
 ## Commits

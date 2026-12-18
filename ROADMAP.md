@@ -1,10 +1,15 @@
 # A QUIC stack for Lean — exploration, layering, and upstream requirements
 
-Status: exploration. The repository is an empty scaffold: `Quic.lean` is the library root and
-no protocol module, proof, carrier package, or check has landed. This note records what building
-leanin-quic takes: what QUIC requires, what "verified" should mean here, how the pure core and
-the LeanIn carrier split, the support needed from sibling repositories, and a proposed order of
-work.
+Status: Milestone 1 delivers the pure, FFI-free Q1 wire core (variable-length integers,
+packet-number encoding and reconstruction, long and short packet headers, frames, transport
+parameters) and the Q3 stream/flow core (stream IDs, sending and receiving state machines,
+flow-control accounting), with 9 proof modules and 15 kernel-checked theorem declarations under
+`Quic/Proof/` plus the runnable `quic-check` executable (67 groups, 1271 cases) under `tests/`.
+Packet protection (Q2), the connection engine (Q4), recovery (Q5), the LeanIn carrier (Q6,
+`packages/quic-leanin`), and the TLS adapter are not yet built and remain planned; HTTP/3 stays
+in `sc-http-lean`. This note records what building leanin-quic takes: what QUIC requires, what
+"verified" should mean here, how the pure core and the LeanIn carrier split, the support needed
+from sibling repositories, and a proposed order of work.
 
 Revisions this note was measured against:
 
@@ -438,7 +443,7 @@ Items can overlap once their interfaces are fixed; the first three are the risk-
 
 | id | outcome | depends on | profile |
 | --- | --- | --- | --- |
-| S0 | Repository scaffold: buildable empty `Quic` library, flake, documentation, this exploration | — | done |
+| S0 | Repository scaffold: buildable `Quic` library, flake, documentation, this exploration | — | done |
 | E0 | TLS 1.3 handshake spike in `sc-tls-lean` scratch: a record-free handshake session over OpenSSL 3.5's external QUIC TLS callbacks completes a loopback handshake against an independent peer, exports traffic secrets, exchanges opaque extension payloads and ALPN; pin the generic `Tls.Handshake` surface and verify no QUIC constants leak into it | — | Assurance |
 | E1 | Crypto support in `sc-crypto-lean`: HKDF/Expand-Label, AES-GCM, ChaCha20-Poly1305, header-protection masks, CSPRNG, RFC vectors | — | Standard |
 | Q1 | Pure wire layer: varint, packet headers, packet-number encoding/reconstruction, frame and transport-parameter codecs; canonical-form and totality theorems; RFC vectors | S0 | Assurance |
