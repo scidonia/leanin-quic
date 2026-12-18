@@ -15,6 +15,14 @@ bytes, and a `preferred_address` carries 4- and 16-byte addresses, 16-bit ports 
 connection ID of at most 20 bytes. A structurally invalid set is refused with
 `.structurallyInvalid (validationError tp)`.
 
+The `preferred_address` structural check follows the `Quic.PreferredAddress` model in
+`Quic.TransportParams`, which omits the 16-byte stateless reset token that RFC 9000 §18.2
+places after the preferred-address connection ID: the modeled value is 4-byte IPv4, 2-byte
+IPv4 port, 16-byte IPv6, 2-byte IPv6 port, and a 1- to 20-byte connection ID, and the codec's
+encoder and decoder end the value after the connection ID. Full §18.2 wire-level
+`preferred_address` support, including that token field, is deferred to a separate codec
+repair; this module validates only the modeled shape.
+
 A server validating client parameters refuses the client-forbidden server-only parameters in
 parameter-ID order: `original_destination_connection_id`, `stateless_reset_token`,
 `preferred_address`, then `retry_source_connection_id`. Both roles require a present
