@@ -1,0 +1,496 @@
+# A QUIC stack for Lean — exploration, layering, and upstream requirements
+
+Status: exploration. The repository is an empty scaffold: `Quic.lean` is the library root and
+no protocol module, proof, carrier package, or check has landed. This note records what building
+leanin-quic takes: what QUIC requires, what "verified" should mean here, how the pure core and
+the LeanIn carrier split, the support needed from sibling repositories, and a proposed order of
+work.
+
+Revisions this note was measured against:
+
+- `leanin` checkout `v0.20.0` (`b9ec88b`), release tags through `v0.22.1`; the `v0.22.1`
+  `LeanIn/Net/Udp.lean` exports the same public datagram operations as the checkout.
+- `sc-http-lean` checkout `main` at `cfdd9cf` (`v0.18.1-2-gcfdd9cf`), release tags through
+  `v0.23.0`.
+- `sc-tls-lean` `v0.7.0` (`bc21224`).
+- `sc-crypto-lean` `v0.1.0`.
+- The locked nixpkgs input resolves OpenSSL `3.5.8`, which carries the external QUIC TLS
+  interface (`SSL_set_quic_tls_cbs`).
+- QUIC: RFC 8999 (version-independent invariants), RFC 9000 (transport), RFC 9001 (TLS),
+  RFC 9002 (loss detection and congestion control), RFC 9221 (unreliable datagram extension),
+  RFC 9369 (QUIC v2). HTTP/3: RFC 9114, QPACK RFC 9204, HTTP datagrams RFC 9297.
+
+## 1. Verdict
+
+The pure QUIC core and a LeanIn datagram carrier are tractable Lean engineering: Lean already
+has the `sc-http-lean` shape to copy (a runtime-free, effect-free core whose decisions are
+consumed by runtime-owned pumps), and the wire formats, state machines and invariants are
+ordinary data and transition functions. The risk is concentrated elsewhere:
+
+1. **TLS 1.3 at QUIC's message and secret seam.** QUIC does not carry a TLS record stream; the
+   handshake rides in `CRYPTO` frames per encryption level, transport parameters travel inside
+   a TLS extension, and QUIC derives packet keys from TLS-exported secrets. `sc-tls-lean` today
+   exposes a memory-BIO TLS stream, not a record-free handshake session. The raw primitive
+   belongs there; the RFC 9001 binding (levels, transport parameters, QUIC key labels, alert
+   and key-update rules) belongs in `leanin-quic`. This is the largest unknown and deserves a
+   spike before the core is shaped around it.
+1. **Scope of "verified".** A clause-by-clause, refined model of all of RFC 9000/9001/9002 is a
+   multi-month programme. The useful first target is an executable core with explicit theorem
+   obligations per layer and a trusted interface around crypto and TLS, rather than promising a
+   full formalization up front.
+1. **RFC 9002 recovery and congestion control.** The decisions are stateful and timing-sensitive;
+   proving the whole specification is not realistic in the first pass, and testing needs a
+   deterministic clock and loss model. Invariants plus scripted simulation are the right start.
+1. **Upstream status.** LeanIn ships the UDP datagram client (`Udp.Client` and owner-pinned
+   `Udp.PinnedClient`), and v0.24.0 adds the controlled no-loss receive (`RecvFromControls`,
+   `recvFromWith?` on both handles, private retained reader + owner-lane composition contract;
+   `scidonia/leanin#238` closed). Remaining LeanIn wants are packet metadata for ECN/path
+   validation (`#239`) and batching/throughput (`#178`, `#240`, awaiting measured use).
+   `sc-crypto-lean` v0.2.0 ships the HKDF/AEAD/header-protection/random primitives in
+   `sc-crypto-ffi`. `sc-tls-lean` implements the record-free TLS 1.3 handshake session as
+   `Tls.Handshake` on local branch `tls-handshake-session` (`bf55884`, contract tests
+   included); it is not yet merged or tagged (`scidonia/sc-tls-lean#19` is open and main is
+   still v0.7.0). `sc-http-lean` lacks HTTP/3 and QPACK. Section 5 separates what genuinely does
+   not exist from what exists but needs a spike or a doc.
+1. **HTTP/3 is separate work.** QPACK's dynamic table and blocking unidirectional streams are a
+   substantial codec in `sc-http-lean`, parallel to the existing HPACK work. leanin-quic should
+   expose the stream seam H3 needs and stay free of HTTP.
+
+The most valuable early contract is the pure engine's event/action seam: given an event (a
+datagram, a TLS secret, a timer, a caller stream write) the core returns new state and actions
+(send this datagram, arm this timer, deliver these stream bytes). That seam is what makes
+deterministic simulation, LeanIn carrier checks, and later proven invariants all observe the
+same protocol.
+
+## 2. What QUIC actually requires
+
+| layer | RFC | what the core must contain |
+| --- | --- | --- |
+| invariants and wire primitives | 8999, 9000 §16 | variable-length integers (1/2/4/8-byte canonical forms); long/short packet header forms; version negotiation and Retry packets; coaleasced UDP datagrams |
+| packet number | 9000 §12.3, 9001 §5.4 | packet number encoding and truncation; reconstruction from a truncated value and expected window; packet number spaces: Initial, Handshake, Application |
+| frames | 9000 §19 | PADDING, PING, ACK/ACK_ECN, RESET_STREAM, STOP_SENDING, CRYPTO, NEW_TOKEN, STREAM, MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS (both types), DATA_BLOCKED, STREAM_DATA_BLOCKED, STREAMS_BLOCKED, NEW_CONNECTION_ID, RETIRE_CONNECTION_ID, PATH_CHALLENGE, PATH_RESPONSE, CONNECTION_CLOSE (transport and application), HANDSHAKE_DONE; DATAGRAM (9221) as an extension |
+| packet protection | 9001 §5–6 | initial secrets from connection IDs; HKDF-Expand-Label for key, IV, header protection, key update; nonce = IV XOR packet number; AEAD seals with associated header; header protection masking and removal; 1-RTT key update with key phase bit; usage limits; AEAD limits |
+| TLS 1.3 integration | 9001 §4, §8 | handshake messages carried in CRYPTO frames per encryption level; transport parameters extension (`quic_transport_parameters`, 0x39); ALPN `h3` for HTTP/3; TLS alerts mapped to QUIC CRYPTO_ERROR connection close; client and server roles; session resumption and 0-RTT deferred; key update driven by the Key Phase bit and the `quic ku` label, not a TLS `KeyUpdate` message |
+| transport parameters | 9000 §7.4, 9001 §8.2 | all parameters with validation rules: `original_destination_connection_id`, `max_idle_timeout`, `stateless_reset_token`, `max_udp_payload_size`, `initial_max_data`, `initial_max_stream_data_bidi_local/remote`, `initial_max_stream_data_uni`, `initial_max_streams_bidi/uni`, `ack_delay_exponent`, `max_ack_delay`, `disable_active_migration`, `preferred_address`, `active_connection_id_limit`, `initial_source_connection_id`, `retry_source_connection_id`; forbidden values and role constraints |
+| connection state machine | 9000 §2–§10 | handshake state and encryption levels; connection IDs (issue, retire, route); peer address validation and anti-amplification; Retry and token use; idle timeout; connection close (transport/application, in-flight close repetition); version negotiation; stateless reset; path validation and migration deferred |
+| streams | 9000 §2–§3, §4 | stream IDs (client/server, bidi/uni, the low-bit scheme); full sending and receiving state machines (Ready/Send/Data/Sent/Reset, Recv/Size Known/Data/Reset, FIN, RESET_STREAM, STOP_SENDING, final size); `MAX_STREAMS` credit; connection and stream flow control (`MAX_DATA`, `MAX_STREAM_DATA`, blocked frames); stream data retransmission via STREAM frames |
+| loss detection and congestion control | 9002 | ACK ranges and ACK delay; RTT sample and EWMA; packet threshold and time threshold loss detection; PTO; persistent congestion; congestion control (NewReno minimum: slow start, congestion avoidance, recovery, cwnd minimum, bytes in flight); anti-amplification; handshake confirmation rules; pacing optional |
+| extensions | 9221, 9369, 9368 | unreliable datagrams; QUIC v2 version profile (same invariants, different vnums/labels); compatible version negotiation; GREASE and reserved-bit handling |
+
+HTTP/3 belongs in `sc-http-lean`: RFC 9114 framing (`HEADERS`, `DATA`, `CANCEL_PUSH`,
+`SETTINGS`, `PUSH_PROMISE`, `GOAWAY`, `MAX_PUSH_ID`), the control stream, QPACK encoder/decoder
+streams and dynamic table (RFC 9204), unidirectional vs bidirectional stream roles, request and
+response pseudo-header mapping, and cancellation via QUIC resets. H3 is a client of the QUIC
+stream seam, not part of this core.
+
+## 3. What "lean-verified" should mean here
+
+Two models are on the table:
+
+- **Executable core as both specification and implementation**, with theorem obligations stated
+  per module and checked against that core. This mirrors `sc-http-lean`'s pure core: values and
+  transitions are ordinary Lean definitions, and the theorems constrain them.
+- **A separate executable specification plus an independent implementation and refinement
+  proof**, as `specamqp` does for AMQP. That doubles the surface and is justified only where an
+  independent reading is the point.
+
+Recommendation: start with the first. Add a clause/requirement ledger and the RFC's known-answer
+vectors as the completeness instrument; keep the option of a second model only for the stream
+and flow-control state machines if a proving effort shows the executable core alone hides a
+misreading. Do not promise refinement of all of RFC 9000 before the core exists.
+
+Concrete obligations, in the order they become useful:
+
+- **Codecs:** variable-length integer encode/decode round-trips on canonical forms and refuses
+  non-canonical encodings; frame decode is total on `ByteArray` and returns a typed refusal on any
+  truncated, overlong or reserved input; packet header parse rejects malformed lengths.
+- **Packet protection:** packet number encode/truncate/decode reconstructs within the permitted
+  window; the nonce derivation is injective on the packet-number range of one key phase, and no
+  key phase reuses a packet number; header protection apply/remove is a two-sided inverse
+  (stated over the masking interface, not over an implementation of AES).
+- **Streams and flow control:** stream IDs allocated by one endpoint are unique and monotone
+  within their type/role class; the legal transition relation is closed (no data after FIN or
+  reset, FIN is final, reset is terminal); sent offsets never exceed a granted limit; final
+  sizes are consistent between `FIN`, `RESET_STREAM`, and the receive accounting; connection
+  credit accounts per-stream and total limits without double-counting.
+- **Connection:** encryption levels only advance (Initial → Handshake → 1-RTT for sending keys;
+  receiving may arrive slightly out of order per RFC 9001 §4.1.4 but keys are installed in the
+  spec's order); no packet is built without an installed key; transport-parameter validation
+  rejects each forbidden role/value pair; connection ID issue/retire never reuses a sequence
+  number; close is absorbing for the connection state.
+- **Recovery:** `bytes_in_flight` stays non-negative and equals the accounted unacknowledged
+  bytes; `cwnd` stays above the minimum; loss declared by threshold is a subset of sent packets
+  not yet acknowledged; ACK ranges are disjoint, ordered and within the sent range; PTO is
+  bounded below by the RTT variance rule stated in the model.
+
+The trusted boundary is explicit: OpenSSL's TLS 1.3 handshake and AEAD/HKDF primitives are
+trusted interfaces, pinned by known-answer vectors (`RFC 9001` Appendix A packet protection
+vectors, RFC 5869 HKDF, RFC 8439 ChaCha20-Poly1305, NIST AES-GCM), not by theorems about
+OpenSSL. The proofs do not cover the OS socket, kernel packet loss, or real-time scheduling.
+The allowed axiom set for delivered theorems is `{propext, Classical.choice, Quot.sound}` with
+non-triviality witnesses and an axiom report, matching the sibling repositories.
+
+## 4. Proposed layering
+
+```mermaid
+flowchart TB
+  subgraph sc["sc-http-lean (consumer)"]
+    H3["Http.H3: framing, control stream, QPACK"]
+    AD["H3 adapter over a QUIC connection"]
+  end
+
+  subgraph quic["leanin-quic"]
+    subgraph pure["Pure core — no IO, no runtime"]
+      W["Quic.Varint / Packet / Frame / TransportParams"]
+      P["Quic.Crypto / Keys / Protection"]
+      S["Quic.Stream: state machine + flow control"]
+      C["Quic.Connection / Quic.Tls: spaces, ACK, close, RFC 9001 mapping"]
+      R["Quic.Recovery: loss, PTO, congestion decisions"]
+      PR["Quic.Proof: invariants"]
+    end
+    subgraph carrier["packages/quic-leanin"]
+      L["LeanIn.Net.Udp.PinnedClient loop, Runtime.Clock timers"]
+      D["connection demux, TLS adapter, stream handles, wakeups"]
+    end
+  end
+
+  subgraph ext["Sibling libraries"]
+    TLS["sc-tls-lean: raw TLS 1.3 handshake session (no records)"]
+    CRY["sc-crypto-lean: HKDF, AEAD, header protection, random"]
+    LN["leanin: UDP PinnedClient, clock, tasks"]
+  end
+
+  H3 --> S
+  AD --> D
+  pure --> CRY
+  carrier --> LN
+  carrier --> TLS
+  carrier --> pure
+```
+
+### 4.1 Pure core (`Quic`)
+
+The core imports neither `LeanIn` nor `Std.Async`, reads no clock and opens no socket. Proposed
+modules, each arriving with its own vectors and theorems:
+
+- `Quic.Error`: typed connection, stream, transport, crypto and codec refusals, each naming the
+  layer that produced it.
+- `Quic.Varint`, `Quic.Packet`, `Quic.Frame`, `Quic.TransportParams`: wire syntax and typed
+  codecs; no I/O.
+- `Quic.Crypto`: the primitive interface (`hkdfExpandLabel`, `seal`, `open`, `headerMask`,
+  `randomBytes`) plus QUIC's key derivation, nonce construction, key phases and usage limits.
+  The interface is a structure of functions, so the core carries no FFI dependency and tests can
+  inject deterministic primitives.
+- `Quic.Stream`: stream ID allocation, sending/receiving state machines, per-stream and
+  connection flow control, reset and stop-sending decisions.
+- `Quic.Connection`: the pure engine. Its boundary is an event/action step function — events
+  are received datagrams, timer expiries, a TLS handshake result, and caller requests; actions
+  are datagrams to send, timers to arm, stream events to deliver, and a connection close. Time
+  is an explicit input value, never read. TLS is behind a `Quic.Handshake` interface over a raw
+  TLS 1.3 handshake session: feed handshake message bytes, take outgoing messages in TLS phase
+  order, receive exported traffic secrets, exchange one opaque application-extension payload,
+  and read ALPN and alerts. The interface names TLS phases, not QUIC encryption levels; the
+  concrete session comes from `sc-tls-lean`, driven by the adapter, and tests use a fake.
+- `Quic.Tls`: the RFC 9001 binding, pure in the core: assigns each handshake message to a QUIC
+  encryption level and its CRYPTO stream, encodes and validates the `quic_transport_parameters`
+  extension (0x39), derives Initial secrets from connection IDs, derives packet protection
+  keys, IVs and header-protection keys from the exported TLS secrets with the QUIC labels,
+  enforces QUIC's cipher-suite restrictions, maps TLS alerts to CRYPTO_ERROR close codes, and
+  drives key updates with `quic ku`.
+- `Quic.Recovery`: ACK processing, RTT estimation, loss detection, PTO, NewReno congestion
+  decisions, expressed as pure state transitions over the same explicit time.
+- `Quic.Proof`: theorem statements and proofs, with the obligations in section 3.
+
+The engine decides; it never sends. A driver feeds it events and executes its actions. That is
+the same separation `Http.Engine` uses, and it is what makes scripted loss/reorder tests and the
+LeanIn pump comparable.
+
+### 4.2 LeanIn carrier (`packages/quic-leanin`)
+
+The carrier owns the socket, the clock, the executor lane and the driver loop:
+
+- **Socket:** one `LeanIn.Net.Udp.PinnedClient` bound to the local endpoint. A single owner-lane
+  loop owns the one admitted `recvFrom`; replies go through `sendTo` to the datagram's source.
+  For a client, one loop drives one connection. For a server, the loop demultiplexes datagrams
+  by destination connection ID to connection objects, and creates a connection for an Initial
+  that carries a server-supported version. No kernel socket is shared between lanes.
+- **Timers:** the loop asks the core for the earliest timer and arms it on the injected runtime
+  clock (`Runtime.Clock`; the deterministic harness clock in tests), racing the next receive and
+  the next caller command.
+- **Driver:** accepts caller commands (open stream, write bytes, finish, reset, stop sending,
+  close), drives the `Tls.Handshake` session through `Quic.Tls` when the core asks for
+  handshake work, feeds the core, executes the returned send actions as UDP datagrams
+  (coalescing per the peer's `max_udp_payload_size`), and wakes stream waiters when the core
+  emits data, FIN, reset or connection failure.
+- **Surface:** an owner-only connection handle with stream handles. Per-stream operations are
+  open/accept (bidi and uni), read bounded bytes, write bytes, finish, reset with an application
+  error code, stop-sending with an error code, and close. The surface is QUIC-shaped, not
+  HTTP-shaped; where it matches LeanIn's `ConnectedStream` semantics a thin adapter can wrap a
+  stream, and `Listener`/`Connector` adapters can wrap the connection entry points, but HTTP/3
+  needs unidirectional streams and reset codes that a plain byte-stream record does not carry.
+- **No runtime policy:** retry, cookie, certificate selection and session resumption policy are
+  caller configuration; the carrier does not open public networks in checks.
+
+### 4.3 HTTP/3 in `sc-http-lean`
+
+`sc-http-lean` gains `Http.H3` over a stream seam that `Quic.Stream` satisfies: open a control
+stream and two QPACK streams (client unidirectional), send `SETTINGS`, encode/decode `HEADERS`
+and `DATA` on request streams, map `Http.Request`/`Http.Response` values, apply `GOAWAY`, and
+map cancellation to QUIC resets. The H3 core should be written and checked against an in-memory
+stream fake first, so QPACK and framing are not blocked on the QUIC stack being complete. The
+transport package that wires H3 to a LeanIn QUIC connection depends on `quic` and
+`quic-leanin`; the dependency direction is one-way (`sc-http-lean` → `leanin-quic`), and
+`leanin-quic` never imports HTTP.
+
+## 5. Upstream support needed
+
+Part of the exploration's result is what has to change outside this repository. The protocol
+stays here; these are the generic capabilities and seams the sibling libraries own.
+
+### 5.1 `leanin`
+
+LeanIn has UDP today: `LeanIn.Net.Udp.Client` and the owner-pinned `Udp.PinnedClient` expose a
+bound datagram endpoint with `open` (bind), `sendTo`, `recvFrom maxSize`, `close` and
+`localAddr`; `RecvFrom` carries the payload, source address, actual `datagramSize` and the
+`truncated` flag; one receive is admitted at a time; and the pinned handle enforces owner-lane
+operations with typed `LeanIn.Net.Error`. `Runtime.Clock` and `HarnessClock` also exist with
+scheduling and virtual-time advance. That bound handle is already the served endpoint a QUIC
+client or single-socket server loop needs: one `recvFrom` loop demultiplexes datagrams by
+connection ID and `sendTo` replies on the same handle; no new `Udp.Listener` with an `accept`
+step is required, because QUIC's connections are not kernel sockets. LeanIn's transport docs
+name QUIC as a non-goal, so the protocol, connection lifecycle and stream model stay in
+`leanin-quic`.
+
+LeanIn status and remaining wants:
+
+1. **A cancellable receive that composes with timers — shipped in LeanIn v0.24.0.** The older
+   UDP native path had no readiness-only, `MSG_PEEK` or withdrawable receive (`uv_poll_t`
+   watched readable only while a native `recvmsg(MSG_TRUNC)` was armed, so racing `recvFrom`
+   with `withTimeout`/select was not safe). `scidonia/leanin#238` is closed: v0.24.0
+   (merge `1377b35`) adds `LeanIn.Net.Udp.RecvFromControls` (`maxSize := 65536`, optional
+   `deadline`, optional `stop`) and `Client.recvFromWith?` / `PinnedClient.recvFromWith?`
+   taking `(clock) (controls)` and returning `Task.EAsync LeanIn.Net.Error RecvFrom`, with
+   outcomes separating `.ok` from `.error .closed/.deadline/.cancelled/.busy/.io` and the
+   `RecvFrom` fields preserved. A private retained reader owns every native receive at the
+   65536 cap, publishes into a capacity-one slot, and a controlled call slices by its own
+   `maxSize`; a stop or deadline ends only the wait without consuming a datagram. The pinned
+   owner-lane composition contract is documented (parked receive + `sendTo` + timer/command
+   wakeups on the owner lane, no new helper). The carrier targets LeanIn >= v0.24.0;
+   `scidonia/leanin#209` covered the `PinnedConn` analogue.
+1. **Packet metadata (ECN and path validation).** `RecvFrom` and `sendTo` carry no ECN
+   codepoint and no local destination address, so ACK_ECN/congestion feedback and connection
+   migration/path validation cannot be implemented against the current signatures. LeanIn's
+   `recvmsg` path exists only for `MSG_TRUNC` (no control buffer/ancillary data), and sends use
+   `sendto`, so metadata needs an additive ancillary-data path with typed unsupported per
+   platform. Initial v1 without ECN or migration does not need it; filed as
+   `scidonia/leanin#239` for when those items are scoped.
+1. **Buffer and batch paths (throughput).** `recvFrom` allocates a payload and reports
+   truncation; `sendTo` sends one datagram. A reusable receive buffer is tracked by
+   `scidonia/leanin#178` (closed awaiting measured use case, naming QUIC as the candidate
+   consumer); batched send is filed as `scidonia/leanin#240` under the same awaiting-use-case
+   condition. Neither matters for correctness.
+1. **Optional capability adapters.** `LeanIn.Net.Listener`/`Connector` in
+   `LeanIn.Net.Capability` are implemented for TCP only. A UDP or QUIC adapter can live in the
+   carrier package; it is a uniform-vocabulary convenience, not a LeanIn change.
+
+### 5.2 `sc-tls-lean`
+
+`Tls.Session` is a memory-BIO OpenSSL session for a TLS record stream: it owns record framing,
+encrypts and decrypts application bytes, and expects a socket-shaped BIO. QUIC has no TLS
+records and no application plaintext handled by TLS: it needs the TLS 1.3 handshake as messages
+plus traffic secrets, and it owns packet protection and key updates itself. The raw primitive
+`sc-tls-lean` should expose is therefore a record-free, runtime-free **TLS 1.3 handshake
+session**, not a QUIC module (filed as `scidonia/sc-tls-lean#19`):
+
+1. **Surface:** a client/server handshake session that takes handshake message bytes in, yields
+   the handshake message bytes to send in TLS phase order, exports the handshake and
+   application traffic secrets per direction (with the negotiated cipher suite and ALPN),
+   accepts and exposes opaque application-extension payloads, reports certificate-verification
+   refusals and TLS alerts, and has a terminal release. No record layer, no BIO/socket, no
+   application read/write, and no QUIC vocabulary: no encryption levels, CRYPTO frames, QUIC
+   key labels (`quic key`/`quic iv`/`quic hp`/`quic ku`), transport-parameter semantics, or
+   CONNECTION_CLOSE codes. TLS 1.3 phase order gives the consumer stages; QUIC maps those
+   stages to its levels.
+1. **Implementation:** OpenSSL's only public message-level handshake surface is its external
+   QUIC TLS interface (`SSL_set_quic_tls_cbs` in the locked 3.5.8), whose callbacks are
+   QUIC-shaped internally (per-encryption-level callbacks and a transport-parameters callback).
+   Use it behind the generic `Tls.Handshake` surface, documenting the internal mapping, and
+   keep the exported Lean API record-free and QUIC-free. If the callbacks' level parameter
+   cannot be presented as TLS phases, say so at the bridge and keep the interpretation of which
+   phase becomes which QUIC level in `leanin-quic`; do not let `sc-tls-lean` acquire QUIC
+   constants or packet-protection labels.
+1. **Policy stays here:** certificate verification, platform trust store, CA and client-identity
+   configuration and the error taxonomy are already solved in `sc-tls-lean`; the handshake
+   session reuses them. Structure the API for a server role from the start (HTTP/3 servers and
+   connection accept need it) and implement the client first.
+1. **Evidence:** a loopback handshake against an independent QUIC peer (ngtcp2/quiche/curl),
+   RFC 9001 Appendix A secret vectors checked by the consumer, and the same fail-closed refusal
+   checks (untrusted CA, hostname mismatch, missing identity) as the stream session. If the
+   handshake session does not fit `Tls.Session`'s safety and release model, keep it a sibling
+   module or package rather than bending the stream session.
+
+The RFC 9001 mapping then lives in `leanin-quic` (`Quic.Tls` plus the adapter that drives
+`Tls.Handshake`): message-to-level assignment, transport parameters extension, QUIC key
+derivation, alerts to close codes, and key update. A thin `Tls.Quic` convenience over the raw
+session could live in either repository later; it is not the primitive.
+
+Implementation status: `sc-tls-lean` branch `tls-handshake-session` (`bf55884`) exports
+`Tls.Handshake` (`Phase` plaintext/early/handshake/application, `Role`, `Direction`,
+`CipherSuite`, `Secret`, `Complete`, `Event.output/secret/complete`, error taxonomy with
+`keyUpdate`, `Config` defaulting to the SHA-256 suites, `Session.new/feed/drive/drain/abort/free`)
+and an independent OpenSSL peer contract. The client and server roles are both in the branch,
+0-RTT early yields remain unimplemented as agreed, and the branch is awaiting merge/tag.
+
+The boundary agreed with the `sc-tls-lean` side after checking OpenSSL 3.5:
+
+- OpenSSL's only message-level API is the external QUIC TLS interface, whose callbacks are
+  QUIC-shaped internally (write/read level tracking via `yield_secret`, a fixed extension 0x39
+  slot, no cipher-suite argument in the secret callback). A generic Lean surface still carries
+  the key-epoch tag because TLS handshake bytes and secrets belong to a phase; that tag is TLS
+  state, not a QUIC encryption level.
+- The phase tags are plaintext, early, handshake and application; `Quic.Tls` maps plaintext to
+  Initial (Initial keys come from the connection ID, not TLS), early to 0-RTT (deferred),
+  handshake to Handshake and application to 1-RTT. No flight-stage scheme: bytes must be
+  attributable to the key epoch that protects them.
+- One opaque 0x39 payload slot is enough, with absent distinguished from present-but-empty;
+  the consumer owns transport-parameter encoding and validation. ALPN is configured through TLS.
+- Outbound/local TLS alerts are surfaced as codes and kept out of handshake output (QUIC maps
+  them to CONNECTION_CLOSE 0x100 + alert); incoming peer alerts arrive as QUIC CONNECTION_CLOSE
+  and only need a terminal session abort. A handshake-complete result is reported separately.
+- The session reports the negotiated cipher suite with the yielded secrets. The first client
+  offer is TLS_AES_128_GCM_SHA256 (and optionally TLS_CHACHA20_POLY1305_SHA256);
+  TLS_AES_256_GCM_SHA384 waits for HKDF-SHA384 in `sc-crypto-lean`.
+- Handshake I/O is chunked `(phase, bytes)` in and out, with arbitrary chunk boundaries on
+  both sides; the QUIC layer reassembles/deduplicates CRYPTO offsets and sees each byte once in
+  order. Drain ordering must expose a newly derived secret before the next phase's protected
+  bytes can be fed. Server role lands after the client role with symmetric shared types.
+- The `sc-tls-lean` OpenSSL 3.5.8 spike confirmed the ordering: plaintext ClientHello and
+  ServerHello, then handshake secrets before handshake-phase I/O, then application secrets as
+  each direction's keys are installed; secrets are yielded with the negotiated suite
+  queryable at that moment. `Tls.Handshake` therefore carries an explicit cipher-suite
+  selection whose default is the SHA-256 set (`TLS_AES_128_GCM_SHA256`,
+  `TLS_CHACHA20_POLY1305_SHA256`) rather than OpenSSL's default (which selected AES-256-GCM),
+  and `Quic.Tls` also enforces that allowlist.
+- The peer transport-parameters payload is surfaced only on handshake complete as
+  `Option ByteArray` (absent distinguished from present-but-empty), after certificate and
+  Finished verification; early unauthenticated callback data stays internal. NewSessionTicket
+  is suppressed while resumption is deferred. A TLS KeyUpdate is rejected as a distinct
+  terminal error so QUIC closes with PROTOCOL_VIOLATION instead of a crypto error.
+
+### 5.3 `sc-crypto-lean`
+
+The core depends on a small crypto interface. The primitives below were requested in
+`scidonia/sc-crypto-lean#1` and shipped in `sc-crypto-lean` v0.2.0 (`sc-crypto-ffi` only; the
+carrier/adapter will pin v0.2.0 and link `-lcrypto`, while the pure `Quic` core stays FFI-free).
+The TLS_AES_256_GCM_SHA384 suite also needs HKDF-SHA384, deferred with that suite:
+
+1. **HKDF** with SHA-256: extract and expand, plus (or letting the core construct) RFC 8446
+   `HKDF-Expand-Label` with the `tls13 ` label prefix and `quic key`/`quic iv`/`quic hp`/
+   `quic ku` labels.
+1. **AEAD:** AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305, with the nonce and associated-data
+   API QUIC needs.
+1. **Header protection:** low-level AES-ECB single-block encryption and ChaCha20 block at a
+   caller-supplied counter and nonce; QUIC's sample offsets, counter/nonce derivation and
+   5-byte extraction stay in the consumer.
+1. **Random bytes:** an OS CSPRNG route (`randomBytes : Nat → IO (Except CryptoError ByteArray)`)
+   for connection IDs, initial salts, tokens and stateless reset tokens (never a Lean RNG).
+1. Known-answer vectors from RFC 9001 Appendix A and the primitive RFCs in its gate. Shipped
+   shape in v0.2.0: the four primitives are `sc-crypto-ffi`-only (the pure package keeps its
+   existing surface and cannot be required alongside the FFI package), with typed `CryptoError`
+   cases, an `AeadAlgorithm` selector, HKDF extract/expand plus the labeled helper, low-level
+   AES-ECB/ChaCha20 block operations, and `randomBytes : Nat → IO (Except CryptoError ByteArray)`.
+   A pure implementation can come later; the QUIC proofs rest on the primitive's stated
+   semantics, not on a verified primitive at first.
+
+### 5.4 `sc-http-lean`
+
+1. **HTTP/3 core** under `Http/H3` with QPACK (RFC 9204): static table, dynamic table with
+   blocked streams, encoder/decoder unidirectional streams, `SETTINGS`, control stream,
+   request/response bidi stream mapping, `GOAWAY`, `MAX_PUSH_ID`, cancellation and error codes.
+   QPACK is not HPACK and should not be forced into `Http/H2/Codec/Hpack`; the existing
+   HPACK/Bytes helpers are a reference for style and Huffman handling, not a substitute.
+1. **The stream seam** declared early: H3 needs open-bidirectional, open-unidirectional,
+   accept, read, write, finish, reset, stop-sending and typed stream/connection errors, plus
+   connection-level close and ALPN `h3`. Having the seam as an interface lets `Http.H3` be
+   checked over an in-memory fake QUIC carrier before the LeanIn carrier is complete, and lets
+   `leanin-quic` keep its stream API free of HTTP concepts.
+1. **Adapter package** wiring the H3 core to a `leanin-quic` connection (client first; server
+   when the QUIC server path lands), with loopback interop against `nghttp3`/curl.
+1. HTTP/3 uses `Http.Request`/`Http.Response` values where the mapping is shared; HTTP/3's
+   header rules (no connection-specific fields, lowercase field names on the wire, pseudo-header
+   ordering) stay in the H3 module.
+
+## 6. Decisions to settle before implementation
+
+| decision | recommendation | why |
+| --- | --- | --- |
+| Handshake ownership | `sc-tls-lean` exposes a record-free TLS 1.3 handshake session (messages by TLS phase, exported secrets, opaque extension payload, ALPN, alerts; no records or QUIC vocabulary). `leanin-quic` owns the RFC 9001 mapping in `Quic.Tls` and the adapter that drives `Tls.Handshake`; OpenSSL's external QUIC callbacks are an implementation detail inside the `sc-tls-lean` bridge. | TLS is a general primitive and belongs with TLS policy and verification; QUIC's binding is protocol work in this repository; the pure core stays FFI-free and testable with a fake handshake. |
+| Crypto ownership | Core defines primitive interface; implementation in `sc-crypto-lean` (FFI first, vectors pinned). | One shared crypto package; the core can use deterministic test primitives. |
+| Core shape | Pure event/action engine with explicit time; carrier pumps it. | Mirrors `Http.Engine`; enables deterministic simulation and proofs over transitions. |
+| Verification scope | Executable core + per-layer theorem obligations + clause/vector ledger; no independent reference implementation at first. | Full RFC refinement is not a first milestone; concrete invariants catch the dangerous classes (nonce reuse, flow-control overrun, illegal transitions). |
+| Stream API | QUIC-shaped streams (bidi/uni, FIN, reset, stop-sending, error codes, backpressure) separate from H3. | H3 needs uni streams and resets; a plain byte-stream interface would hide them. |
+| Version/scope | RFC 9000 v1 both roles; v2 as a version profile later; 0-RTT, migration, ECN, Retry, stateless reset, datagrams deferred behind named items. | H3 client needs v1 + streams + TLS + recovery; the rest should not dilute the first cut. |
+| Where HTTP/3 lives | `sc-http-lean` only; `Http.H3` over an in-memory seam first, adapter to `leanin-quic` second. | Keeps leanin-quic general-purpose and makes QPACK work parallelizable. |
+
+## 7. Proposed order of work
+
+Items can overlap once their interfaces are fixed; the first three are the risk-retirement pass.
+
+| id | outcome | depends on | profile |
+| --- | --- | --- | --- |
+| S0 | Repository scaffold: buildable empty `Quic` library, flake, documentation, this exploration | — | done |
+| E0 | TLS 1.3 handshake spike in `sc-tls-lean` scratch: a record-free handshake session over OpenSSL 3.5's external QUIC TLS callbacks completes a loopback handshake against an independent peer, exports traffic secrets, exchanges opaque extension payloads and ALPN; pin the generic `Tls.Handshake` surface and verify no QUIC constants leak into it | — | Assurance |
+| E1 | Crypto support in `sc-crypto-lean`: HKDF/Expand-Label, AES-GCM, ChaCha20-Poly1305, header-protection masks, CSPRNG, RFC vectors | — | Standard |
+| Q1 | Pure wire layer: varint, packet headers, packet-number encoding/reconstruction, frame and transport-parameter codecs; canonical-form and totality theorems; RFC vectors | S0 | Assurance |
+| Q2 | Packet protection: initial secrets, key schedule, nonce, AEAD/header protection over the crypto seam, key update; RFC 9001 Appendix A vectors; nonce and key-phase theorems | Q1, E1 | Assurance |
+| Q3 | Stream and flow-control machine: IDs, send/receive states, FIN/reset/stop-sending, `MAX_*` credit; transition-safety and no-overrun theorems | Q1 | Assurance |
+| Q4 | Connection engine: encryption levels, handshake seam, ACK ranges, connection IDs, close, idle timeout, transport-parameter validation; deterministic scripted-exchange simulation against an independent scripted peer | E0, Q2, Q3 | Assurance |
+| Q5 | Recovery: RTT, loss detection, PTO, NewReno, anti-amplification; invariants plus a deterministic loss/reorder/time simulation | Q4 | Assurance |
+| Q6 | LeanIn carrier `packages/quic-leanin`: UDP loop, demux, timers, stream handles, connect and close; loopback exchange against an independent QUIC peer; owner-lane and deadline checks | Q4, Q5, LeanIn v0.24.0 | Assurance |
+| H1 | HTTP/3 core in `sc-http-lean`: `Http.H3` framing, control stream, QPACK over an in-memory stream seam; vectors and malformed-input checks | stream seam agreed | Assurance |
+| H2 | H3 client adapter over `leanin-quic`; loopback interop with `nghttp3`/curl; H3 over LeanIn carrier | Q6, H1 | Assurance |
+| L1 | Server-side connection accept in the carrier (demux on one bound endpoint), server TLS role | Q6, E0 | Assurance |
+| X1+ | Optional extensions, each its own item: 0-RTT, connection migration and path validation, ECN, Retry/token and stateless reset, QUIC v2, datagrams, H3 server and extended CONNECT | core | as scoped |
+
+Gate shape follows the sibling repositories: pure checks and kernel-checked theorem modules run
+through `nix develop "path:$PWD" -c ...`; behavior is shown with loopback peers the check starts
+and reaps, never a public network or a language model; proofs pass an axiom audit restricted to
+`{propext, Classical.choice, Quot.sound}`. A build is never treated as behavior evidence.
+
+## 8. Interop and fixtures
+
+- **Known-answer vectors:** RFC 9001 Appendix A (initial secrets, Retry integrity, header
+  protection, protected packets, ChaCha20 and AES-GCM examples), RFC 9000 packet/varint/frame
+  examples, RFC 5869 and RFC 8439 for primitives.
+- **Independent peers:** `ngtcp2`/`nghttp3` and `quiche` (and `curl` with HTTP/3) built as
+  loopback peers under temporary directories; an OpenSSL 3.5 QUIC peer for the TLS seam. Add
+  these to the dev shell when interop work starts so the library build stays free of them.
+- **Deterministic simulation:** scripted loss, reordering, duplication, delay and timers against
+  the pure engine, with no live clock; only one bounded real-clock deadline case in the carrier
+  check, as the HTTP suite does.
+- **Malformed corpus:** truncated headers, non-canonical varints, reserved bits, invalid frame
+  lengths, flow-control overruns, illegal stream transitions; every refusal typed and paired
+  with a valid control in the same run.
+
+## 9. Risks and unknowns
+
+1. **OpenSSL 3.5 external QUIC TLS callbacks** — the feasibility, API stability and threading
+   model of `SSL_set_quic_tls_cbs` for a non-OpenSSL transport are untested here, and the
+   callbacks are QUIC-shaped internally. E0 is deliberately before Q2/Q4: prove the handshake
+   against a real peer and settle how the bridge presents TLS phases without leaking QUIC
+   levels or labels into `sc-tls-lean`'s API.
+1. **Verification effort** — proving RFC 9002 and the full connection state machine can grow
+   without bound. Fix the per-layer theorem list and review it before writing proofs; keep
+   crypto/TLS outside the trusted boundary but inside the vector gate.
+1. **LeanIn UDP concurrency and timers** — the single-receive `PinnedClient`, owner-lane rules
+   and clock races must be checked against the carrier loop design; a gap here is an upstream
+   change request, not a reason to fold QUIC into LeanIn.
+1. **QPACK blocking** — the H3 codec's dynamic table with blocked streams and per-stream
+   unidirectional flows is the largest piece inside `sc-http-lean`; start with static-table and
+   small-dynamic-table cases over a fake stream seam.
+1. **Performance** — batching, GSO, buffer reuse and pacing are deferred until correctness and
+   interop hold on loopback; the first carrier will be one receive loop per bound endpoint on
+   the owner lane and will not promise throughput parity with C stacks.
+1. **Scope creep** — "general-purpose QUIC" invites 0-RTT, migration, multipath, datagrams and
+   server features before a client can complete an H3 request. The ordering in section 7 keeps
+   the client-to-H3 path as the spine and names each extension separately.
