@@ -15,23 +15,29 @@ consistency across FIN and RESET_STREAM, STREAM frame consumption and production
 raw TLS 1.3 session and the `Quic.Tls` mapping of TLS phases to QUIC encryption levels and
 CRYPTO streams, the `quic_transport_parameters` extension (0x39), TLS alerts and binding errors
 to CRYPTO_ERROR close codes, the cipher-suite allowlist and key mapping, and the QUIC key-update
-rules, and connection support from Q4: connection-ID issue and retirement with unique strictly
+rules, connection support from Q4: connection-ID issue and retirement with unique strictly
 increasing sequence numbers, active routing, active-only stateless-reset token lookup, refusal
 to reuse a stateless-reset token across active and retired entries (RFC 9000 §10.3) with retired
 entries retaining their issued token value as history, and role-dependent transport-parameter
 validation over `Quic.TransportParams` (client-forbidden server-only parameters, connection-ID
-correlations, and forbidden value bounds). It contains 17 proof modules with 57 kernel-checked
-theorem declarations under `Quic/Proof/`, and the runnable `quic-check` executable under
-`tests/` covers 169 groups and 2930 cases, including RFC 9001 Appendix A vectors, scripted
-fake-handshake cases, and packet-protection, TLS-binding, and connection-support behavior
-contracts. The rest of the connection engine (Q4: encryption levels, ACK ranges, close, idle
-timeout, and scripted exchange), the concrete `sc-tls-lean` adapter and driver, recovery (Q5),
-the LeanIn carrier (Q6, `packages/quic-leanin`), and HTTP/3 (in `sc-http-lean`) remain unbuilt
-and planned. The `preferred_address` transport-parameter model omits the RFC 9000 §18.2 16-byte
-stateless reset token field; full wire-level `preferred_address` support is deferred to a
-separate codec repair. `ROADMAP.md` records the exploration: what QUIC requires, what "verified"
-should mean here, the proposed layering, the upstream support needed from `leanin`,
-`sc-tls-lean`, `sc-crypto-lean` and `sc-http-lean`, and the order of work.
+correlations, and forbidden value bounds), and the pure Q5 recovery core (`Quic/Ack.lean`,
+`Quic/Recovery.lean`): ACK range and ACK delay maintenance and decoding, RTT/EWMA estimation,
+packet- and time-threshold loss detection, PTO with backoff, persistent congestion, NewReno
+congestion decisions, and bytes-in-flight accounting over explicit caller `Time` values. It
+contains 19 proof modules with 63 kernel-checked theorem declarations under `Quic/Proof/`, and
+the runnable `quic-check` executable under `tests/` covers 185 groups and 3898 cases,
+including RFC 9001 Appendix A vectors, scripted fake-handshake cases, and packet-protection,
+TLS-binding, connection-support, and recovery behavior contracts. The recovery core is a single
+packet-number-space state machine with no anti-amplification, packet exchange, handshake,
+connection engine, or socket behavior. The rest of the connection engine (Q4: encryption levels,
+ACK ranges, close, idle timeout, and scripted exchange), the concrete `sc-tls-lean` adapter and
+driver, anti-amplification and connection-integrated recovery simulation, the LeanIn carrier
+(Q6, `packages/quic-leanin`), and HTTP/3 (in `sc-http-lean`) remain unbuilt and planned. The
+`preferred_address` transport-parameter model omits the RFC 9000 §18.2 16-byte stateless reset
+token field; full wire-level `preferred_address` support is deferred to a separate codec
+repair. `ROADMAP.md` records the exploration: what QUIC requires, what "verified" should mean
+here, the proposed layering, the upstream support needed from `leanin`, `sc-tls-lean`,
+`sc-crypto-lean` and `sc-http-lean`, and the order of work.
 
 ## Intended shape
 
@@ -54,7 +60,7 @@ nix develop "path:$PWD" -c lake exe quic-check
 ```
 
 `lake build` builds the pure `Quic` library, the only default target. `quic-check` is the
-runnable check executable under `tests/` (169 groups, 2930 cases); it is not part of the default
+runnable check executable under `tests/` (185 groups, 3898 cases); it is not part of the default
 target, and test and carrier sources stay out of it. Carrier packages remain planned. See
 `ROADMAP.md` for the planned layout and `AGENTS.md` for the repository's build and proof
 decisions.

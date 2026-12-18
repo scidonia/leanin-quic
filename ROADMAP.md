@@ -13,23 +13,29 @@ consistency across FIN and RESET_STREAM, STREAM frame consumption and production
 raw TLS 1.3 session and the `Quic.Tls` mapping of TLS phases to QUIC encryption levels and
 CRYPTO streams, the `quic_transport_parameters` extension (0x39), TLS alerts and binding errors
 to CRYPTO_ERROR close codes, the cipher-suite allowlist and key mapping, and the QUIC key-update
-rules, and connection support from Q4: connection-ID issue and retirement with unique strictly
+rules, connection support from Q4: connection-ID issue and retirement with unique strictly
 increasing sequence numbers, active routing, active-only stateless-reset token lookup, refusal
 to reuse a stateless-reset token across active and retired entries (RFC 9000 §10.3) with retired
 entries retaining their issued token value as history, and role-dependent transport-parameter
 validation over `Quic.TransportParams` (client-forbidden server-only parameters, connection-ID
-correlations, and forbidden value bounds), with 17 proof modules and 57 kernel-checked theorem
-declarations under `Quic/Proof/` plus the runnable `quic-check` executable (169 groups, 2930
-cases, including RFC 9001 Appendix A vectors, scripted fake-handshake cases, and
-packet-protection, TLS-binding, and connection-support behavior contracts) under `tests/`. The
-rest of the connection engine (Q4: encryption levels, ACK ranges, close, idle timeout, and
-scripted exchange), the concrete `sc-tls-lean` session adapter and driver, recovery (Q5), the
-LeanIn carrier (Q6, `packages/quic-leanin`) and HTTP/3 remain unbuilt and planned; HTTP/3 stays
-in `sc-http-lean`. The `preferred_address` transport-parameter model omits the RFC 9000 §18.2
-16-byte stateless reset token field; full wire-level `preferred_address` support is deferred to
-a separate codec repair. This note records what building leanin-quic takes: what QUIC requires,
-what "verified" should mean here, how the pure core and the LeanIn carrier split, the support needed
-from sibling repositories, and a proposed order of work.
+correlations, and forbidden value bounds), and the pure Q5 recovery core (`Quic/Ack.lean`,
+`Quic/Recovery.lean`): ACK range and ACK delay maintenance and decoding, RTT/EWMA estimation,
+packet- and time-threshold loss detection, PTO with backoff, persistent congestion, NewReno
+congestion decisions, and bytes-in-flight accounting over explicit caller `Time` values, with 19
+proof modules and 63 kernel-checked theorem declarations under `Quic/Proof/` plus the runnable
+`quic-check` executable (185 groups, 3898 cases, including RFC 9001 Appendix A vectors, scripted
+fake-handshake cases, and packet-protection, TLS-binding, connection-support, and recovery
+behavior contracts) under `tests/`. The recovery core is a single packet-number-space state
+machine with no anti-amplification, packet exchange, handshake, connection engine, or socket
+behavior. The rest of the connection engine (Q4: encryption levels, ACK ranges, close, idle
+timeout, and scripted exchange), the concrete `sc-tls-lean` session adapter and driver,
+anti-amplification and connection-integrated recovery simulation, the LeanIn carrier (Q6,
+`packages/quic-leanin`) and HTTP/3 remain unbuilt and planned; HTTP/3 stays in `sc-http-lean`.
+The `preferred_address` transport-parameter model omits the RFC 9000 §18.2 16-byte stateless
+reset token field; full wire-level `preferred_address` support is deferred to a separate codec
+repair. This note records what building leanin-quic takes: what QUIC requires, what "verified"
+should mean here, how the pure core and the LeanIn carrier split, the support needed from
+sibling repositories, and a proposed order of work.
 
 Revisions this note was measured against:
 
@@ -170,7 +176,7 @@ flowchart TB
       P["Quic.Crypto / Keys / Protection"]
       S["Quic.Stream: state machine + flow control"]
       C["Quic.Connection / Quic.Tls: spaces, ACK, close, RFC 9001 mapping"]
-      R["Quic.Recovery: loss, PTO, congestion decisions"]
+      R["Quic.Ack / Quic.Recovery: ACK ranges, loss, PTO, congestion decisions"]
       PR["Quic.Proof: invariants"]
     end
     subgraph carrier["packages/quic-leanin"]
@@ -244,8 +250,11 @@ each arriving with its own vectors and theorems:
   AES-128-GCM-SHA256 and ChaCha20-Poly1305-SHA256, maps TLS alerts and binding errors to
   CRYPTO_ERROR/close codes (including TLS `KeyUpdate` → 0x010a), and gates key updates to
   1-RTT after handshake confirmation and current-phase acknowledgment.
-- `Quic.Recovery` (planned): ACK processing, RTT estimation, loss detection, PTO, NewReno
-  congestion decisions, expressed as pure state transitions over the same explicit time.
+- `Quic.Ack`, `Quic.Recovery` (delivered): the pure, single-packet-number-space recovery core:
+  ACK ranges and ACK delay, ACK field decode, RTT/EWMA estimation, packet- and time-threshold
+  loss detection, PTO with backoff, persistent congestion, NewReno congestion decisions, and
+  bytes-in-flight accounting, expressed as pure state transitions over the same explicit time.
+  Connection integration and anti-amplification remain with `Quic.Connection`.
 - `Quic.Proof`: theorem statements and proofs, with the obligations in section 3.
 
 The engine decides; it never sends. A driver feeds it events and executes its actions. That is
@@ -493,7 +502,7 @@ Items can overlap once their interfaces are fixed; the first three are the risk-
 | Q2 | Packet protection: initial secrets, key schedule, nonce, AEAD/header protection over the crypto seam, key update; RFC 9001 Appendix A vectors; nonce and key-phase theorems | Q1, E1 | Assurance |
 | Q3 | Stream and flow-control machine: IDs, send/receive states, FIN/reset/stop-sending, `MAX_*` credit; transition-safety and no-overrun theorems | Q1 | Assurance |
 | Q4 | Connection engine: connection state over encryption levels and the delivered `Quic.Handshake`/`Quic.Tls` binding, ACK ranges, connection IDs (`Quic.Connection.Ids` delivered), close, idle timeout, transport-parameter validation (`Quic.Connection.Params` delivered); deterministic scripted-exchange simulation against an independent scripted peer. The connection engine itself remains unbuilt | E0, Q2, Q3 | Assurance |
-| Q5 | Recovery: RTT, loss detection, PTO, NewReno, anti-amplification; invariants plus a deterministic loss/reorder/time simulation | Q4 | Assurance |
+| Q5 | Recovery: ACK ranges/delay, RTT/EWMA, loss detection, PTO, persistent congestion, NewReno, bytes-in-flight, anti-amplification; invariants plus a deterministic loss/reorder/time simulation. Pure single-space core delivered (`Quic/Ack`, `Quic/Recovery`, `Quic/Proof/Ack`, `Quic/Proof/Recovery`) with explicit-clock vector/contract checks; anti-amplification and connection-integrated simulation remain planned with Q4 | Q4 | Assurance |
 | Q6 | LeanIn carrier `packages/quic-leanin`: UDP loop, demux, timers, stream handles, connect and close; loopback exchange against an independent QUIC peer; owner-lane and deadline checks | Q4, Q5, LeanIn v0.24.0 | Assurance |
 | H1 | HTTP/3 core in `sc-http-lean`: `Http.H3` framing, control stream, QPACK over an in-memory stream seam; vectors and malformed-input checks | stream seam agreed | Assurance |
 | H2 | H3 client adapter over `leanin-quic`; loopback interop with `nghttp3`/curl; H3 over LeanIn carrier | Q6, H1 | Assurance |

@@ -15,6 +15,8 @@ import QuicCheck.Vectors.Handshake
 import QuicCheck.Vectors.Tls
 import QuicCheck.Vectors.ConnectionIds
 import QuicCheck.Vectors.ConnectionParams
+import QuicCheck.Vectors.Ack
+import QuicCheck.Vectors.Recovery
 
 /-!
 # Registered vector check groups
@@ -32,6 +34,7 @@ def groups : List CheckGroup :=
     ++ StreamFlow.groups ++ Crypto.groups ++ Keys.groups ++ Protection.groups
     ++ StreamData.groups ++ Handshake.groups ++ Tls.groups
     ++ ConnectionIds.groups ++ ConnectionParams.groups
+    ++ Ack.groups ++ Recovery.groups
 
 end Vectors
 end QuicCheck
