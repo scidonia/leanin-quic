@@ -6,8 +6,10 @@ import Quic.Connection.Params
 The `Quic` transport-parameter validation theorems characterize the structural refusal path,
 server-only parameter refusals in parameter-ID order, `initial_source_connection_id` checks for
 both roles, client connection-ID correlation rules, forbidden-value bounds and ordered refusals,
-and overall acceptance and identity-on-acceptance for `validateTransportParameters`. Concrete
-witness examples check each characterization and its boundary.
+and overall acceptance and identity-on-acceptance for `validateTransportParameters`.
+`preferred_address_token_refusal` pins the structural refusal of a token-malformed
+`preferred_address` to `.structurallyInvalid .invalidLength` before role and correlation rules.
+Concrete witness examples check each characterization and its boundary.
 -/
 
 namespace Quic
@@ -979,6 +981,55 @@ theorem validate_transport_parameters_spec
         simp [eq_comm]
 
 
+
+theorem preferred_address_token_refusal
+    (ctx : TransportParameterContext) (tp : TransportParameters) (pa : PreferredAddress)
+    (hpa : tp.preferredAddress = some pa)
+    (hcidOrig : validCid tp.originalDestinationConnectionId = true)
+    (htoken : validToken tp.statelessResetToken = true)
+    (hipv4 : pa.ipv4.length = 4) (hipv6 : pa.ipv6.length = 16)
+    (hport4 : pa.ipv4Port < 65536) (hport6 : pa.ipv6Port < 65536)
+    (hcid1 : 1 ≤ pa.connectionId.length) (hcid20 : pa.connectionId.length ≤ 20)
+    (htok : pa.statelessResetToken.length ≠ 16) :
+    validateTransportParameters ctx tp = .error (.structurallyInvalid .invalidLength) := by
+  have hvpa : validPreferredAddress pa = false := by
+    have hvp : validPreferredAddress pa = true ↔
+        pa.ipv4.length = 4 ∧ pa.ipv6.length = 16 ∧
+        pa.ipv4Port < 65536 ∧ pa.ipv6Port < 65536 ∧
+        1 ≤ pa.connectionId.length ∧ pa.connectionId.length ≤ 20 ∧
+        pa.statelessResetToken.length = 16 := by
+      simp [validPreferredAddress, Bool.and_eq_true, and_assoc]
+    cases h : validPreferredAddress pa with
+    | false => rfl
+    | true => exact absurd (hvp.mp h).2.2.2.2.2.2 htok
+  have hpaOpt : validPreferredAddressOpt tp.preferredAddress = false := by
+    rw [hpa]
+    simp [validPreferredAddressOpt, hvpa]
+  have herr : preferredAddressError pa = .invalidLength := by
+    have hne4 : ¬ (pa.ipv4.length ≠ 4) := by omega
+    have hne6 : ¬ (pa.ipv6.length ≠ 16) := by omega
+    have hge4 : ¬ (pa.ipv4Port ≥ 65536) := by omega
+    have hge6 : ¬ (pa.ipv6Port ≥ 65536) := by omega
+    have hcidcond : (decide (pa.connectionId.length = 0)
+        || decide (pa.connectionId.length > 20)) = false := by
+      have h1 : ¬ (pa.connectionId.length = 0) := by omega
+      have h2 : ¬ (pa.connectionId.length > 20) := by omega
+      simp [h1, h2]
+    have hcidguard : ¬ ((decide (pa.connectionId.length = 0)
+        || decide (pa.connectionId.length > 20)) = true) := by
+      rw [hcidcond]
+      simp
+    unfold preferredAddressError
+    rw [ite_eq_right hne4, ite_eq_right hne6, ite_eq_right hge4, ite_eq_right hge6,
+      ite_eq_right hcidguard, ite_eq_left htok]
+  have hstructFalse : structurallyValid tp = false := by
+    simp [structurallyValid, hcidOrig, htoken, hpaOpt]
+  have hverr : validationError tp = .invalidLength := by
+    unfold validationError
+    rw [hcidOrig, htoken, hpaOpt]
+    rw [hpa]
+    simp [herr]
+  simp [validateTransportParameters, hstructFalse, hverr]
 private instance exceptDecidableEq {ε α : Type} [DecidableEq ε] [DecidableEq α] :
     DecidableEq (Except ε α) := fun a b =>
   match a, b with
@@ -1012,6 +1063,13 @@ private def witnessPreferredAddr : PreferredAddress :=
 
 private def witnessPreferredAddr20 : PreferredAddress :=
   { witnessPreferredAddr with connectionId := witnessCid20 }
+
+private def witnessPreferredAddrToken15 : PreferredAddress :=
+  { witnessPreferredAddr with statelessResetToken := List.replicate 15 (0 : UInt8) }
+
+private def witnessTokenRefusalTp : TransportParameters :=
+  { initialSourceConnectionId := some witnessCidA
+    preferredAddress := some witnessPreferredAddrToken15 }
 
 private def witnessClientBase : TransportParameters :=
   { initialSourceConnectionId := some witnessCidA }
@@ -1206,6 +1264,22 @@ example :
       .ok witnessFullServerTp := by
   decide
 
+example :
+    witnessTokenRefusalTp.preferredAddress = some witnessPreferredAddrToken15 ∧
+    validCid witnessTokenRefusalTp.originalDestinationConnectionId = true ∧
+    validToken witnessTokenRefusalTp.statelessResetToken = true ∧
+    witnessPreferredAddrToken15.ipv4.length = 4 ∧
+    witnessPreferredAddrToken15.ipv6.length = 16 ∧
+    witnessPreferredAddrToken15.ipv4Port < 65536 ∧
+    witnessPreferredAddrToken15.ipv6Port < 65536 ∧
+    1 ≤ witnessPreferredAddrToken15.connectionId.length ∧
+    witnessPreferredAddrToken15.connectionId.length ≤ 20 ∧
+    witnessPreferredAddrToken15.statelessResetToken.length ≠ 16 ∧
+    validateTransportParameters (TransportParameterContext.forServer [0x11, 0x22])
+        witnessTokenRefusalTp =
+      .error (.structurallyInvalid .invalidLength) := by
+  decide
+
 end Quic
 #print axioms Quic.structural_refusal_iff
 #print axioms Quic.server_only_refusal_characterization
@@ -1214,3 +1288,4 @@ end Quic
 #print axioms Quic.forbidden_value_bounds_characterization
 #print axioms Quic.forbidden_value_refusal_characterization
 #print axioms Quic.validate_transport_parameters_spec
+#print axioms Quic.preferred_address_token_refusal
