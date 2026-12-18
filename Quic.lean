@@ -24,6 +24,9 @@ import Quic.Proof.Packet
 import Quic.Proof.Frame
 import Quic.Proof.TransportParams
 
+import Quic.Handshake
+import Quic.Proof.Handshake
+
 /-!
 # `Quic`
 

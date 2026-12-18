@@ -3,10 +3,10 @@
 
 `Bytes` is the pure byte-list representation used by every codec in this milestone. `CodecError`
 classifies wire-level refusals, `StreamError` classifies stream and flow-control refusals,
-`CryptoError` classifies cryptographic primitive and key-schedule refusals, and `ProtectionError`
-classifies packet-protection, header-protection, and usage-limit refusals. All are plain
-inductive types with decidable equality and `Repr` instances so check executables can compare and
-print them.
+`CryptoError` classifies cryptographic primitive and key-schedule refusals, `ProtectionError`
+classifies packet-protection, header-protection, and usage-limit refusals, and `HandshakeError`
+classifies raw TLS handshake seam refusals. All are plain inductive types with decidable equality
+and `Repr` instances so check executables can compare and print them.
 -/
 
 namespace Quic
@@ -67,6 +67,14 @@ inductive ProtectionError where
   | confidentialityLimitExceeded
   | integrityLimitExceeded
   | crypto (cause : CryptoError)
+  deriving Repr, DecidableEq, BEq
+
+-- TLS handshake seam refusals.
+
+/-- Refusals produced by the raw TLS handshake seam. -/
+inductive HandshakeError where
+  | alert (description : UInt8)
+  | keyUpdate
   deriving Repr, DecidableEq, BEq
 
 end Quic
