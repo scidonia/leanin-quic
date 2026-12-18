@@ -556,10 +556,20 @@ the LeanIn carrier (Q6), and HTTP/3 remain later work.
       "id": "P2PROT",
       "name": "Pure packet protection and QUIC key schedule",
       "owner": "P2",
-      "surface": ["Quic/Crypto.lean", "Quic/Keys.lean", "Quic/Protection.lean"]
+      "surface": [
+        "Quic/Crypto.lean",
+        "Quic/Keys.lean",
+        "Quic/Protection.lean"
+      ]
     }
   ],
-  "settlements": [],
+  "settlements": [
+    {
+      "interface": "P2PROT",
+      "commit": "4feb870dc9bf1f02c56bfee961d71898dda45713",
+      "reason": "P2 packet-protection interface merged into dag/m2-core"
+    }
+  ],
   "items": [
     {
       "id": "P2",
@@ -706,8 +716,12 @@ the LeanIn carrier (Q6), and HTTP/3 remain later work.
       "id": "TB",
       "title": "RFC 9001 TLS binding",
       "outcome": "The pure core defines the fakeable Quic.Handshake seam and Quic.Tls mapping: TLS phase to QUIC encryption level and CRYPTO stream, transport-parameters extension handling, alert-to-CRYPTO_ERROR close mapping, cipher-suite allowlist enforcement, and key-update rules; scripted fake-handshake cases, behavior contracts and kernel-checked mapping invariants pass with allowed axioms.",
-      "dependsOn": ["P2"],
-      "consumes": ["P2PROT"],
+      "dependsOn": [
+        "P2"
+      ],
+      "consumes": [
+        "P2PROT"
+      ],
       "ownedPaths": [
         "Quic/Handshake.lean",
         "Quic/Tls.lean",
