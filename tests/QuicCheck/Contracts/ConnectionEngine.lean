@@ -1,4 +1,5 @@
 import QuicCheck.Contracts.ConnectionEngine.Packet
+import QuicCheck.Contracts.ConnectionEngine.Handshake
 
 /-!
 # Connection-engine behavior contract groups
@@ -10,7 +11,7 @@ namespace QuicCheck
 namespace Contracts
 namespace ConnectionEngine
 
-def groups : List CheckGroup := Packet.groups
+def groups : List CheckGroup := Packet.groups ++ Handshake.groups
 
 end ConnectionEngine
 end Contracts

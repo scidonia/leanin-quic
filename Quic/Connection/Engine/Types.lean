@@ -422,6 +422,10 @@ structure State (S : Type) where
   keyUpdate : KeyUpdateState :=
     { confirmed := false, updatesInitiated := 0, currentPhaseAcknowledged := false }
   integrity : Option IntegrityState := none
+  initialCryptoFed : Nat := 0
+  handshakeCryptoFed : Nat := 0
+  applicationCryptoFed : Nat := 0
+  pendingCrypto : List (EncryptionLevel × Bytes) := []
   deriving Repr, DecidableEq, BEq
 
 /-- Connection-engine events: received datagrams, timer expiries, application stream and

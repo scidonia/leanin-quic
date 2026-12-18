@@ -393,7 +393,7 @@ def createCases : List CheckCase :=
       (fieldOf clientState? (fun st => st.peerConnectionIds))
   , checkEq "server/peer-cids-empty" (some ([] : List ConnectionIdEntry))
       (fieldOf serverState? (fun st => st.peerConnectionIds))
-  , checkEq "client/session-none" (some (none : Option Unit))
+  , checkEq "client/session-started" (some (some ()))
       (fieldOf clientState? (fun st => st.session))
   , checkEq "client/handshake-complete-false" (some false)
       (fieldOf clientState? (fun st => st.handshakeComplete))
@@ -518,6 +518,21 @@ def keysSpacesCases : List CheckCase :=
     | some st, some bs => decodedError st bs
     | _, _ => none
   let validInitial := validClientInitial?
+  let expectedIssueIds? :=
+    serverState?.bind (fun st =>
+      match ConnectionIds.issue st.localConnectionIds [0x09] none with
+      | .ok (_, ids) => some ids
+      | .error _ => none)
+  let expectedIssueState? :=
+    match serverState?, expectedIssueIds? with
+    | some st, some ids => some { st with localConnectionIds := ids }
+    | _, _ => none
+  let issueResult := stepFrom .server t0 (.issueConnectionId [0x09] none)
+  let issueState? :=
+    issueResult.bind (fun r =>
+      match r with
+      | .ok (st, actions) => if actions = [] then some st else none
+      | .error _ => none)
   [ checkEq "handshake/send-absent" (some (none : Option PacketSendState))
       (stateField .client (fun st => (st.keysAt .handshake).send))
   , checkEq "handshake/receive-absent" (some (none : Option PacketKeys))
@@ -594,8 +609,26 @@ def keysSpacesCases : List CheckCase :=
       (stepFrom .server t0 (.openStream .bidi))
   , checkEq "open-event/close" (some (.error .unsupportedFeature))
       (stepFrom .server t0 (.close 0 []))
-  , checkEq "open-event/issue-cid" (some (.error .unsupportedFeature))
-      (stepFrom .server t0 (.issueConnectionId [0x09] none))
+  , checkEq "open-event/issue-cid"
+      (expectedIssueState?.map (fun st =>
+        (.ok (st, ([] : List Action)) : Except ConnectionError (State Unit × List Action))))
+      issueResult
+  , checkEq "open-event/issue-cid/actions" (some (.ok ([] : List Action)))
+      (issueResult.map stepActions)
+  , checkEq "open-event/issue-cid/next-sequence" (some 2)
+      (issueState?.map (fun st => ConnectionIds.nextSequence st.localConnectionIds))
+  , checkEq "open-event/issue-cid/issued-entry"
+      (some ({ sequence := 1
+               connectionId := [0x09]
+               statelessResetToken := none
+               status := ConnectionIdStatus.active } : ConnectionIdEntry))
+      (issueState?.bind (fun st =>
+        (ConnectionIds.activeEntries st.localConnectionIds).find? (fun e => e.sequence == 1)))
+  , checkEq "open-event/issue-cid/initial-entry-retained"
+      (serverState?.map (fun st =>
+        st.localConnectionIds.entries.filter (fun e => e.sequence == 0)))
+      (issueState?.map (fun st =>
+        st.localConnectionIds.entries.filter (fun e => e.sequence == 0)))
   , checkEq "open-event/read-stream" (some (.error .unsupportedFeature))
       (stepFrom .server t1 (.readStream sid0 0))
   ]

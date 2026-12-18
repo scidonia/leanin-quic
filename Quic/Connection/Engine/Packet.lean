@@ -378,6 +378,19 @@ def decodeDatagram (prim : CryptoPrimitives) (state : State S) (bs : Bytes) :
     Except ConnectionError (List DecodedPacket) :=
   decodeDatagramAux (bs.length + 1) prim state bs
 
+/-- Decode the first protected packet of a datagram and return the remaining coalesced bytes.
+Long-header packets consume their declared length; a short-header packet consumes the rest of
+the datagram. -/
+def decodeFirstPacket (prim : CryptoPrimitives) (state : State S) (bs : Bytes) :
+    Except ConnectionError (DecodedPacket × Bytes) :=
+  match bs with
+  | [] => .error (.codec .truncated)
+  | b0 :: _ =>
+      if (b0.toNat / 128) % 2 == 1 then
+        decodeLongPacket prim state bs
+      else
+        decodeShortPacket prim state bs
+
 /-- Canonical QUIC varint wire width for a value below `2 ^ 62`. -/
 private def varintWireWidth (n : Nat) : Nat :=
   if n < 2 ^ 6 then 1
