@@ -1,10 +1,12 @@
 /-!
-# Core wire and stream types
+# Core wire, stream, and cryptographic refusal types
 
 `Bytes` is the pure byte-list representation used by every codec in this milestone. `CodecError`
-classifies wire-level refusals and `StreamError` classifies stream and flow-control refusals.
-Both are plain inductive types with decidable equality and `Repr` instances so check executables
-can compare and print them.
+classifies wire-level refusals, `StreamError` classifies stream and flow-control refusals,
+`CryptoError` classifies cryptographic primitive and key-schedule refusals, and `ProtectionError`
+classifies packet-protection, header-protection, and usage-limit refusals. All are plain
+inductive types with decidable equality and `Repr` instances so check executables can compare and
+print them.
 -/
 
 namespace Quic
@@ -41,6 +43,30 @@ inductive StreamError where
   | streamLimitExceeded
   | finalSizeMismatch
   | streamIdBoundExceeded
+  deriving Repr, DecidableEq, BEq
+
+/-- Refusals produced by cryptographic primitive and key-schedule operations. -/
+inductive CryptoError where
+  | invalidKeyLength
+  | invalidIvLength
+  | invalidHpKeyLength
+  | invalidSecretLength
+  | invalidSampleLength
+  | invalidOutputLength
+  | invalidCidLength
+  | invalidPacketNumber
+  | authenticationFailed
+  deriving Repr, DecidableEq, BEq
+
+/-- Refusals produced by packet protection, header protection, and usage-limit transitions. -/
+inductive ProtectionError where
+  | truncated
+  | invalidPacketNumberOffset
+  | invalidMaskLength
+  | insufficientSample
+  | confidentialityLimitExceeded
+  | integrityLimitExceeded
+  | crypto (cause : CryptoError)
   deriving Repr, DecidableEq, BEq
 
 end Quic
