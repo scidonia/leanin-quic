@@ -39,12 +39,22 @@ def secretLength : Nat := 32
 /-- Derive the initial secret from the client's Destination Connection ID (RFC 9001 §5.2).
 
 Refuses a connection ID longer than 20 bytes with `.invalidCidLength`; otherwise calls
-HKDF-Extract with `initialSalt` and the connection ID. -/
+HKDF-Extract with `initialSalt` and the connection ID and validates that the result is
+`secretLength` bytes, propagating primitive errors unchanged. -/
 def initialSecret (prim : CryptoPrimitives) (dcid : Bytes) : Except CryptoError Bytes :=
   if dcid.length > 20 then .error .invalidCidLength
-  else prim.hkdfExtract initialSalt dcid
+  else
+    match prim.hkdfExtract initialSalt dcid with
+    | .error e => .error e
+    | .ok secret =>
+        if secret.length ≠ secretLength then .error .invalidSecretLength
+        else .ok secret
 
-/-- Derive the client or server initial secret from the Initial PRK (RFC 9001 §5.2). -/
+/-- Derive the client or server initial secret from the Initial PRK (RFC 9001 §5.2).
+
+Refuses a malformed initial or direction secret with `.invalidSecretLength`,
+validating the HKDF-Expand-Label result against `secretLength` and propagating primitive
+errors unchanged. -/
 def initialDirectionSecret (prim : CryptoPrimitives) (dcid : Bytes) (dir : Direction) :
     Except CryptoError Bytes :=
   match initialSecret prim dcid with
@@ -53,7 +63,11 @@ def initialDirectionSecret (prim : CryptoPrimitives) (dcid : Bytes) (dir : Direc
       let label := match dir with
         | .client => "client in"
         | .server => "server in"
-      prim.hkdfExpandLabel secret label secretLength
+      match prim.hkdfExpandLabel secret label secretLength with
+      | .error e => .error e
+      | .ok out =>
+          if out.length ≠ secretLength then .error .invalidSecretLength
+          else .ok out
 
 /-- Derive the AEAD key and IV from a 32-byte traffic secret (RFC 9001 §5.1).
 

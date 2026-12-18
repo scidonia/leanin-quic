@@ -95,6 +95,28 @@ private def failingExtractPrimitives : CryptoPrimitives :=
   { testPrimitives with
     hkdfExtract := fun _ _ => .error .invalidOutputLength }
 
+private def shortExtractPrimitives : CryptoPrimitives :=
+  { testPrimitives with
+    hkdfExtract := fun _ _ => .ok (List.replicate (secretLength - 1) (0 : UInt8)) }
+
+private def longExtractPrimitives : CryptoPrimitives :=
+  { testPrimitives with
+    hkdfExtract := fun _ _ => .ok (List.replicate (secretLength + 1) (0 : UInt8)) }
+
+private def shortDirectionExpandPrimitives : CryptoPrimitives :=
+  { testPrimitives with
+    hkdfExpandLabel := fun secret label len =>
+      if label = "client in" ∨ label = "server in" then
+        .ok (List.replicate (len - 1) (0 : UInt8))
+      else testPrimitives.hkdfExpandLabel secret label len }
+
+private def longDirectionExpandPrimitives : CryptoPrimitives :=
+  { testPrimitives with
+    hkdfExpandLabel := fun secret label len =>
+      if label = "client in" ∨ label = "server in" then
+        .ok (List.replicate (len + 1) (0 : UInt8))
+      else testPrimitives.hkdfExpandLabel secret label len }
+
 /-- Public algorithm metadata and nonce construction. -/
 def algorithmCases : List CheckCase :=
   [ checkEq "aes128/keyLength" 16 (AeadAlgorithm.keyLength .aes128Gcm)
@@ -162,6 +184,44 @@ def initialCases : List CheckCase :=
   -- Valid control beside the propagation case.
   , checkEq "extract/control-valid" (okBytes a1InitialSecret)
       (initialSecret testPrimitives a1Cid)
+  -- Malformed HKDF-Extract output lengths paired with valid controls.
+  , checkEq "extract/short-secret" (errBytes .invalidSecretLength)
+      (initialSecret shortExtractPrimitives a1Cid)
+  , checkEq "extract/long-secret" (errBytes .invalidSecretLength)
+      (initialSecret longExtractPrimitives a1Cid)
+  , checkEq "extract/short-secret-keys" (errKeys .invalidSecretLength)
+      (deriveInitialKeys shortExtractPrimitives a1Cid .client)
+  , checkEq "extract/long-secret-keys" (errKeys .invalidSecretLength)
+      (deriveInitialKeys longExtractPrimitives a1Cid .client)
+  , checkEq "extract/control-secret" (okBytes a1InitialSecret)
+      (initialSecret testPrimitives a1Cid)
+  , checkEq "extract/control-keys" (okKeys clientInitialKeys)
+      (deriveInitialKeys testPrimitives a1Cid .client)
+  -- Malformed HKDF-Expand-Label direction outputs paired with valid controls.
+  , checkEq "expand/client-short" (errBytes .invalidSecretLength)
+      (initialDirectionSecret shortDirectionExpandPrimitives a1Cid .client)
+  , checkEq "expand/client-long" (errBytes .invalidSecretLength)
+      (initialDirectionSecret longDirectionExpandPrimitives a1Cid .client)
+  , checkEq "expand/server-short" (errBytes .invalidSecretLength)
+      (initialDirectionSecret shortDirectionExpandPrimitives a1Cid .server)
+  , checkEq "expand/server-long" (errBytes .invalidSecretLength)
+      (initialDirectionSecret longDirectionExpandPrimitives a1Cid .server)
+  , checkEq "expand/client-short-keys" (errKeys .invalidSecretLength)
+      (deriveInitialKeys shortDirectionExpandPrimitives a1Cid .client)
+  , checkEq "expand/client-long-keys" (errKeys .invalidSecretLength)
+      (deriveInitialKeys longDirectionExpandPrimitives a1Cid .client)
+  , checkEq "expand/server-short-keys" (errKeys .invalidSecretLength)
+      (deriveInitialKeys shortDirectionExpandPrimitives a1Cid .server)
+  , checkEq "expand/server-long-keys" (errKeys .invalidSecretLength)
+      (deriveInitialKeys longDirectionExpandPrimitives a1Cid .server)
+  , checkEq "expand/control-client" (okBytes a1ClientSecret)
+      (initialDirectionSecret testPrimitives a1Cid .client)
+  , checkEq "expand/control-server" (okBytes a1ServerSecret)
+      (initialDirectionSecret testPrimitives a1Cid .server)
+  , checkEq "expand/control-client-keys" (okKeys clientInitialKeys)
+      (deriveInitialKeys testPrimitives a1Cid .client)
+  , checkEq "expand/control-server-keys" (okKeys serverInitialKeys)
+      (deriveInitialKeys testPrimitives a1Cid .server)
   ]
 
 /-- TLS-secret key/IV/hp derivation and malformed secret/primitive-output cases. -/
