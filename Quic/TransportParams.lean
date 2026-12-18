@@ -8,24 +8,29 @@ import Quic.Varint
 `encodeTransportParameters` emits each present known parameter in ascending parameter-ID order,
 using canonical varint IDs and lengths, and refuses structurally invalid values: connection IDs
 longer than 20 bytes, a `stateless_reset_token` that is not 16 bytes, and a structurally malformed
-`preferred_address`. `decodeTransportParameters` is total: it refuses truncated input, non-canonical
+`preferred_address` (addresses, ports, connection-ID length, or a stateless reset token that is
+not 16 bytes). `decodeTransportParameters` is total: it refuses truncated input, non-canonical
 varints, duplicate parameter IDs (including unknown ones), malformed value lengths, invalid fixed
 lengths and invalid connection-ID lengths, and skips well-formed unknown parameters carrying a
-valid varint length. Role and forbidden-value validation is deferred to Q4 and is not performed
-here.
+valid varint length. A `preferred_address` value is decoded as the IPv4 address and port, IPv6
+address and port, connection-ID length and connection ID, followed by exactly the 16-byte
+stateless reset token; a missing, short, or extra trailing token fails. Role and forbidden-value
+validation is deferred to Q4 and is not performed here.
 -/
 
 namespace Quic
 
 /-- A server-preferred address transport parameter value (RFC 9000 §18.2). Addresses are raw
 network-order bytes: `ipv4` is four bytes and `ipv6` is sixteen bytes. Ports are 16-bit values.
-`connectionId` is a non-empty server connection ID of at most 20 bytes. -/
+`connectionId` is a non-empty server connection ID of at most 20 bytes, and `statelessResetToken`
+is the 16-byte stateless reset token that RFC 9000 §18.2 places after the connection ID. -/
 structure PreferredAddress where
   ipv4 : Bytes
   ipv4Port : Nat
   ipv6 : Bytes
   ipv6Port : Nat
   connectionId : Bytes
+  statelessResetToken : Bytes
   deriving Repr, DecidableEq, BEq
 
 /-- The QUIC v1 transport parameters (RFC 9000 §18). Absent parameters are `none`;
@@ -60,10 +65,13 @@ def u16OfBytes : Bytes → Nat
   | [hi, lo] => hi.toNat * 256 + lo.toNat
   | _ => 0
 
-/-- Encode a preferred address as its transport parameter value bytes. -/
+/-- Encode a preferred address as its transport parameter value bytes: IPv4 address and port,
+IPv6 address and port, one-byte connection-ID length, connection ID, and the trailing 16-byte
+stateless reset token. -/
 def preferredAddressBytes (pa : PreferredAddress) : Bytes :=
   pa.ipv4 ++ (u16Bytes pa.ipv4Port ++ (pa.ipv6 ++ (u16Bytes pa.ipv6Port
-    ++ ([Varint.byteOf pa.connectionId.length] ++ pa.connectionId))))
+    ++ ([Varint.byteOf pa.connectionId.length]
+      ++ (pa.connectionId ++ pa.statelessResetToken)))))
 
 /-- Structural validity of an optional connection ID: present values are at most 20 bytes. -/
 def validCid (o : Option Bytes) : Bool :=
@@ -77,12 +85,13 @@ def validToken (o : Option Bytes) : Bool :=
   | none => true
   | some tok => decide (tok.length = 16)
 
-/-- Structural validity of a preferred address: 4/16-byte addresses, 16-bit ports, and a
-non-empty connection ID of at most 20 bytes. -/
+/-- Structural validity of a preferred address: 4/16-byte addresses, 16-bit ports, a non-empty
+connection ID of at most 20 bytes, and a 16-byte stateless reset token. -/
 def validPreferredAddress (pa : PreferredAddress) : Bool :=
   decide (pa.ipv4.length = 4) && decide (pa.ipv6.length = 16)
     && decide (pa.ipv4Port < 65536) && decide (pa.ipv6Port < 65536)
     && decide (1 ≤ pa.connectionId.length) && decide (pa.connectionId.length ≤ 20)
+    && decide (pa.statelessResetToken.length = 16)
 
 /-- Structural validity of an optional preferred address. -/
 def validPreferredAddressOpt : Option PreferredAddress → Bool
@@ -104,6 +113,7 @@ def preferredAddressError (pa : PreferredAddress) : CodecError :=
   else if pa.ipv4Port ≥ 65536 then .invalidValue
   else if pa.ipv6Port ≥ 65536 then .invalidValue
   else if pa.connectionId.length = 0 || pa.connectionId.length > 20 then .invalidCidLength
+  else if pa.statelessResetToken.length ≠ 16 then .invalidLength
   else .invalidValue
 
 /-- The first structural refusal of a transport parameter set. -/
@@ -262,7 +272,8 @@ def parseDisableMigration : Option Bytes → Except CodecError Bool
       if bs.length = 0 then .ok true else .error .invalidLength
 
 /-- Decode a preferred address value: IPv4 address and port, IPv6 address and port, one-byte
-connection-ID length, and connection ID. -/
+connection-ID length, connection ID, and the trailing 16-byte stateless reset token. Fewer than
+16 bytes after the connection ID or any extra trailing bytes are refused as `.invalidLength`. -/
 def decodePreferredAddressBytes (val : Bytes) : Except CodecError PreferredAddress :=
   match splitParamExact 4 val with
   | .error _ => .error .invalidLength
@@ -285,14 +296,18 @@ def decodePreferredAddressBytes (val : Bytes) : Except CodecError PreferredAddre
                         match splitParamExact cidLen rest with
                         | .error _ => .error .invalidLength
                         | .ok (cid, r5) =>
-                            match r5 with
-                            | [] =>
-                                .ok { ipv4 := ipv4
-                                      ipv4Port := u16OfBytes port4
-                                      ipv6 := ipv6
-                                      ipv6Port := u16OfBytes port6
-                                      connectionId := cid }
-                            | _ :: _ => .error .invalidLength
+                            match splitParamExact 16 r5 with
+                            | .error _ => .error .invalidLength
+                            | .ok (tok, r6) =>
+                                match r6 with
+                                | [] =>
+                                    .ok { ipv4 := ipv4
+                                          ipv4Port := u16OfBytes port4
+                                          ipv6 := ipv6
+                                          ipv6Port := u16OfBytes port6
+                                          connectionId := cid
+                                          statelessResetToken := tok }
+                                | _ :: _ => .error .invalidLength
 
 /-- Decode an optional preferred address value. -/
 def parsePreferredAddressOpt : Option Bytes → Except CodecError (Option PreferredAddress)

@@ -20,7 +20,7 @@ which of the two ran.
 - `lake build` builds the `Quic` library: root module `Quic` plus every module under `Quic/`.
   Everything under `tests/` and `packages/` stays out of the default target.
 - The runnable check executable is not part of the default target: run
-  `nix develop "path:$PWD" -c lake exe quic-check` (185 groups, 3898 cases).
+  `nix develop "path:$PWD" -c lake exe quic-check` (185 groups, 3960 cases).
 - `lake build` and `quic-check` are coding and check evidence only: neither performs a packet
   exchange, handshake, operational connection, or peer behavior, and neither exercises a socket.
 - Status: the pure, FFI-free core delivers the Q1 wire core (variable-length integers,
@@ -45,9 +45,9 @@ which of the two ran.
   bounds), and the pure Q5 recovery core (`Quic/Ack.lean`, `Quic/Recovery.lean`): ACK range and
   ACK delay maintenance and decoding, RTT/EWMA estimation, packet- and time-threshold loss
   detection, PTO with backoff, persistent congestion, NewReno congestion decisions, and
-  bytes-in-flight accounting over explicit caller `Time` values, with 19 proof modules and 63
+  bytes-in-flight accounting over explicit caller `Time` values, with 19 proof modules and 69
   kernel-checked theorem declarations under `Quic/Proof/` and the runnable `quic-check`
-  executable under `tests/` (185 groups, 3898 cases, including RFC 9001 Appendix A vectors,
+  executable under `tests/` (185 groups, 3960 cases, including RFC 9001 Appendix A vectors,
   scripted fake-handshake cases, and packet-protection, TLS-binding, connection-support, and
   recovery behavior contracts). The recovery core is a single packet-number-space state machine
   with no anti-amplification, packet exchange, handshake, connection engine, or socket behavior.
@@ -55,9 +55,8 @@ which of the two ran.
   scripted exchange), the concrete `sc-tls-lean` session adapter and driver, anti-amplification
   and connection-integrated recovery simulation, and the LeanIn carrier (Q6,
   `packages/quic-leanin`) remain unbuilt and planned; HTTP/3 stays in `sc-http-lean`. The
-  `preferred_address` transport-parameter model omits the RFC 9000 §18.2 16-byte stateless reset
-  token field; full wire-level `preferred_address` support is deferred to a separate codec
-  repair.
+  `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
+  reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 
 ## Proofs
 

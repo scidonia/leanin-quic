@@ -5,12 +5,13 @@ import QuicCheck.Check
 # Behavior contracts for `Quic.Connection.Params`
 
 Public-API contracts for transport-parameter validation: structural validity delegated to the
-transport-parameter codec and checked before role and value rules, client-forbidden server-only
-parameters in parameter-ID order, required and matched `initial_source_connection_id` for both
-roles, server `original_destination_connection_id` matching the client's first-Initial
-destination CID, conditional `retry_source_connection_id`, `preferred_address` with a
-zero-length server handshake CID, forbidden-value bounds in both roles, and accepted parameters
-returned unchanged. Every refusal is paired with a valid control in the same group.
+transport-parameter codec (including the `preferred_address` trailing 16-byte stateless reset
+token) and checked before role and value rules, client-forbidden server-only parameters in
+parameter-ID order, required and matched `initial_source_connection_id` for both roles, server
+`original_destination_connection_id` matching the client's first-Initial destination CID,
+conditional `retry_source_connection_id`, `preferred_address` with a zero-length server handshake
+CID, forbidden-value bounds in both roles, and accepted parameters returned unchanged. Every
+refusal is paired with a valid control in the same group.
 -/
 
 namespace QuicCheck
@@ -42,7 +43,14 @@ private def preferredAddr : PreferredAddress :=
     ipv4Port := 443
     ipv6 := zeros 16
     ipv6Port := 8443
-    connectionId := [0xaa, 0xbb, 0xcc, 0xdd] }
+    connectionId := [0xaa, 0xbb, 0xcc, 0xdd]
+    statelessResetToken := resetTok }
+
+private def token15Addr : PreferredAddress :=
+  { preferredAddr with statelessResetToken := zeros 15 }
+
+private def token17Addr : PreferredAddress :=
+  { preferredAddr with statelessResetToken := zeros 17 }
 
 private def preferredAddr20 : PreferredAddress :=
   { preferredAddr with connectionId := cid20 }
@@ -206,6 +214,35 @@ def structuralCases : List CheckCase :=
     ++ structurallyRefuses "preferred-address/cid-21" (clientCtx cidA odcid)
       { serverBase with preferredAddress := some { preferredAddr with connectionId := cid21 } }
       .invalidCidLength
+    ++ structurallyRefuses "preferred-address/token-15-client-role" (clientCtx cidA odcid)
+      { serverBase with preferredAddress := some token15Addr } .invalidLength
+    ++ structurallyRefuses "preferred-address/token-17-client-role" (clientCtx cidA odcid)
+      { serverBase with preferredAddress := some token17Addr } .invalidLength
+    ++ structurallyRefuses "preferred-address/token-15-server-role" (serverCtx cidA)
+      { clientBase with preferredAddress := some token15Addr } .invalidLength
+    ++ structurallyRefuses "preferred-address/token-15-before-server-only" (serverCtx cidA)
+      { clientBase with
+          originalDestinationConnectionId := some odcid
+          preferredAddress := some token15Addr } .invalidLength
+    ++ structurallyRefuses "preferred-address/token-15-before-missing-iscid"
+      (clientCtx cidA odcid)
+      { serverBase with
+          initialSourceConnectionId := none
+          preferredAddress := some token15Addr } .invalidLength
+    ++ structurallyRefuses "preferred-address/token-15-before-odcid-and-retry"
+      (clientCtx cidA odcid)
+      { initialSourceConnectionId := some cidA
+        originalDestinationConnectionId := none
+        retrySourceConnectionId := some retryCid
+        preferredAddress := some token15Addr } .invalidLength
+    ++ structurallyRefuses "preferred-address/token-15-before-zero-length-server-cid"
+      (clientCtx [] odcid)
+      { zeroIscidBase with preferredAddress := some token15Addr } .invalidLength
+    ++ structurallyRefuses "preferred-address/token-15-before-forbidden-value"
+      (clientCtx cidA odcid)
+      { serverBase with
+          maxUdpPayloadSize := some (v 1199 (by decide))
+          preferredAddress := some token15Addr } .invalidLength
     ++ structurallyRefuses "precedence/structural-before-server-only" (serverCtx cidA)
       { clientBase with
           originalDestinationConnectionId := some odcid
@@ -236,6 +273,8 @@ def structuralCases : List CheckCase :=
       { serverBase with statelessResetToken := some resetTok }
     ++ accepts "control/preferred-address-valid" (clientCtx cidA odcid)
       { serverBase with preferredAddress := some preferredAddr }
+    ++ accepts "preferred-address/token-16-accepted-client" (clientCtx cidA odcid)
+      { serverBase with preferredAddress := some preferredAddr }
 
 /-- A server validating client parameters refuses every client-sent server-only parameter in
 parameter-ID order, before connection-ID and forbidden-value rules, with client-side controls
@@ -248,6 +287,9 @@ def clientForbiddenCases : List CheckCase :=
       { clientBase with statelessResetToken := some resetTok }
       .clientSentStatelessResetToken
     ++ refuses "client-sent/preferred-address" (serverCtx cidA)
+      { clientBase with preferredAddress := some preferredAddr }
+      .clientSentPreferredAddress
+    ++ refuses "preferred-address/token-16-server-role-client-forbidden" (serverCtx cidA)
       { clientBase with preferredAddress := some preferredAddr }
       .clientSentPreferredAddress
     ++ refuses "client-sent/retry-scid" (serverCtx cidA)
