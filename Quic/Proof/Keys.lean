@@ -21,7 +21,6 @@ private def witnessPrimitives : CryptoPrimitives where
   aeadSeal := fun _ _ _ _ _ => .ok []
   aeadOpen := fun _ _ _ _ _ => .ok []
   headerMask := fun _ _ _ => .ok (List.replicate 5 0)
-  randomBytes := fun _ => pure (.ok [])
 
 private theorem deriveKeyIv_spec (prim : CryptoPrimitives) (alg : AeadAlgorithm)
     (secret keyOut ivOut : Bytes)

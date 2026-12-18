@@ -8,8 +8,7 @@ Pure-Lean reference implementations of the cryptographic primitives the packet-p
 is parameterised by: SHA-256, HMAC-SHA256, HKDF-SHA256 with the TLS 1.3 HKDF-Expand-Label
 encoding, AES-128-GCM, AES-128-ECB header masking, ChaCha20, ChaCha20-Poly1305, and the ChaCha20
 header mask. `QuicCheck.TestCrypto.testPrimitives` packages them as a deterministic
-`Quic.CryptoPrimitives` value (with fixed-zero `randomBytes`) for the key-schedule and protection
-checks.
+`Quic.CryptoPrimitives` value for the key-schedule and protection checks.
 
 The groups below pin the primitive implementations against RFC 9001 Appendix A.1 label bytes and
 Initial key vectors, Appendix A.5 key-update vectors, the Appendix A.2 AES-ECB header mask, the
@@ -484,7 +483,6 @@ def testPrimitives : CryptoPrimitives where
           let counter := (leWord32 arr 0).toNat
           let nonce := (sample.drop 4).take 12
           .ok ((chachaBlock hpKey counter nonce).take 5)
-  randomBytes := fun n => pure (.ok (List.replicate n (0 : UInt8)))
 
 end TestCrypto
 end QuicCheck

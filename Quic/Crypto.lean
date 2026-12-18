@@ -7,7 +7,7 @@ import Quic.Varint
 `AeadAlgorithm` records the RFC 9001 §5.3–§5.4 key, IV, tag, header-protection key, sample,
 and usage-limit sizes for the two cipher suites this core supports: `AEAD_AES_128_GCM` and
 `AEAD_CHACHA20_POLY1305`. `CryptoPrimitives` is the caller-supplied primitive interface
-(HKDF-Extract, HKDF-Expand-Label, AEAD seal/open, header mask, and randomness); the pure core
+(HKDF-Extract, HKDF-Expand-Label, AEAD seal/open, and header mask); the pure core
 carries no FFI dependency, so callers inject concrete implementations and tests inject
 deterministic ones.
 
@@ -63,11 +63,10 @@ def integrityLimit : AeadAlgorithm → Nat
 
 end AeadAlgorithm
 
-/-- Caller-supplied cryptographic primitives for QUIC packet protection.
+/-- Caller-supplied deterministic cryptographic primitives for QUIC packet protection.
 
 Every operation validates its inputs and returns a typed `CryptoError`; the pure core never
-performs OS, network, clock, or FFI effects itself. `randomBytes` is part of the interface for
-later connection-ID and token callers and is not called by the packet-protection core. -/
+performs OS, network, clock, or FFI effects itself. -/
 structure CryptoPrimitives where
   /-- HKDF-Extract with the selected hash (SHA-256 for the supported cipher suites). -/
   hkdfExtract : Bytes → Bytes → Except CryptoError Bytes
@@ -80,8 +79,6 @@ structure CryptoPrimitives where
   aeadOpen : AeadAlgorithm → Bytes → Bytes → Bytes → Bytes → Except CryptoError Bytes
   /-- Header-protection mask of 5 bytes for the algorithm, hp key, and 16-byte sample. -/
   headerMask : AeadAlgorithm → Bytes → Bytes → Except CryptoError Bytes
-  /-- `n` random bytes for connection IDs and tokens. -/
-  randomBytes : Nat → IO (Except CryptoError Bytes)
 
 /-- Element-wise XOR of two byte sequences, truncated to the shorter length. -/
 def xorBytes : Bytes → Bytes → Bytes
