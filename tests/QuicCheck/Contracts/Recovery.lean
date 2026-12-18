@@ -91,21 +91,34 @@ private def expectAckError (label : String) (expected : AckError)
     (result : Except AckError AckOutcome) : CheckCase :=
   checkEq label (ackErr expected) result
 
-private def ackTraceState (oldPn : Nat) (nextPn : Nat → Nat) (n : Nat) : RecoveryState :=
+/-- One old in-flight packet is kept while `n` fresh packets are sent and acknowledged; any ACK
+error or unexpected per-step `acked`/`lost`/remaining outcome propagates as `.error`, so an
+errored step becomes a failing check rather than a plausible continuation state. -/
+private def ackTraceState (label : String) (oldPn : Nat) (nextPn : Nat → Nat) (n : Nat) :
+    Except String RecoveryState :=
   let start := (RecoveryState.initial 1200 0 3).onPacketSent oldPn 100 1200 true
   (List.range n).foldl
-    (fun s i =>
-      let pn := nextPn i
-      let s1 := s.onPacketSent pn (101 + i) 1200 true
-      match s1.onAck (1_000 + i)
-        { ranges := [{ low := pn, high := pn }], ackDelay := 0, largestAcked := pn } false with
-      | .ok o => o.state
-      | .error _ => s1)
-    start
-
-private def dState : RecoveryState := ackTraceState 100 (fun i => 99 - i) 100
-
-private def aState : RecoveryState := ackTraceState 100000 (fun i => 1 + i) 100
+    (fun acc i =>
+      match acc with
+      | .error msg => .error msg
+      | .ok s =>
+          let pn := nextPn i
+          let s1 := s.onPacketSent pn (101 + i) 1200 true
+          match s1.onAck (1_000 + i)
+            { ranges := [{ low := pn, high := pn }], ackDelay := 0, largestAcked := pn } false with
+          | .error e =>
+              .error s!"{label}/step-{i}/ack-error: pn={pn} error={reprStr e}"
+          | .ok o =>
+              let expected : SentPacket :=
+                { packetNumber := pn, sentAt := 101 + i, size := 1200, ackEliciting := true }
+              let lost := o.lost.map SentPacket.packetNumber
+              let remaining := o.state.sent.map SentPacket.packetNumber
+              if o.acked == [expected] && lost == [] && remaining == [oldPn] &&
+                  decide (RecoveryState.WellFormed o.state) then
+                .ok o.state
+              else
+                .error s!"{label}/step-{i}/unexpected-outcome: pn={pn} acked={reprStr (o.acked.map SentPacket.packetNumber)} lost={reprStr lost} remaining={reprStr remaining}")
+    (.ok start)
 
 /-- Scenario 1: RTT and EWMA estimation.
 
@@ -370,7 +383,9 @@ control with the same size and ACK timing updates the RTT from a first sample an
 `firstRttSample`. Long-trace controls over descending and ascending fresh packet numbers
 (non-increasing packet numbers are allowed) bound the map to one entry per in-flight packet
 regardless of how many send/ACK events occur, and acknowledging the old packet clears the map.
-A valid ACK control and `canSend` boundary controls accompany them.
+Each trace step asserts its expected `acked`/`lost`/remaining outcome, and any ACK error or
+unexpected outcome becomes a failing trace check rather than a continuation state. A valid ACK
+control and `canSend` boundary controls accompany them.
 -/
 def lossCases : List CheckCase :=
   let rtt4 : RttState :=
@@ -647,6 +662,8 @@ def lossCases : List CheckCase :=
     { otSent with lossTime := none, ackedAfter := [(1, 300), (9, 700)] }
   let otPtoExpected : TimeoutOutcome :=
     { state := { otPtoState with ptoCount := 1 }, lost := [], probe := true }
+  let dTrace := ackTraceState "bounded/descending" 100 (fun i => 99 - i) 100
+  let aTrace := ackTraceState "bounded/ascending" 100000 (fun i => 1 + i) 100
   expectAck "packet-threshold/mixed" sA expectedA (sA.onAck 2_000_000 ackA false)
     ++ expectAck "time-threshold/mixed" sB expectedB (sB.onAck 2_000_000 ackB false)
     ++ [ checkEq "loss/packet-inclusive-acked-numbers" [2, 7]
@@ -724,37 +741,57 @@ def lossCases : List CheckCase :=
        , checkEq "history/timeout-pto-preserves" otPtoExpected (otPtoState.onTimeout 100)
        , checkEq "history/timeout-pto-preserves-ackedAfter" [(1, 300), (9, 700)]
            (otPtoState.onTimeout 100).state.ackedAfter
-       , checkEq "bounded/descending/sent" [100]
-           (dState.sent.map SentPacket.packetNumber)
-       , checkEq "bounded/descending/sent-length" 1 dState.sent.length
-       , checkEq "bounded/descending/ackedAfter" [(100, 101)] dState.ackedAfter
-       , checkBool "bounded/descending/cardinality"
-           (decide (dState.ackedAfter.length ≤ dState.sent.length))
-       , checkBool "bounded/descending/well-formed" (decide (RecoveryState.WellFormed dState))
-       , checkEq "bounded/descending/largestAcked" (some 99) dState.largestAcked
-       , checkEq "bounded/ascending/sent" [100000]
-           (aState.sent.map SentPacket.packetNumber)
-       , checkEq "bounded/ascending/ackedAfter" [(100000, 101)] aState.ackedAfter
-       , checkBool "bounded/ascending/cardinality"
-           (decide (aState.ackedAfter.length = 1 ∧ aState.ackedAfter.length ≤ aState.sent.length))
-       , checkBool "bounded/ascending/well-formed" (decide (RecoveryState.WellFormed aState))
-       , checkEq "bounded/ascending/largestAcked" (some 100) aState.largestAcked
        ]
-    ++ (match dState.onAck 1_101
-          { ranges := [{ low := 100, high := 100 }], ackDelay := 0, largestAcked := 100 }
-          false with
-        | .ok o =>
-            [ checkEq "bounded/clear/sent" ([] : List SentPacket) o.state.sent
-            , checkEq "bounded/clear/ackedAfter" [] o.state.ackedAfter
-            , checkBool "bounded/clear/well-formed"
-                (decide (RecoveryState.WellFormed o.state))
-            , checkEq "bounded/clear/acked" [100]
-                (o.acked.map SentPacket.packetNumber)
-            , checkEq "bounded/clear/lost" [] o.lost ]
-        | .error e =>
-            [ { label := "bounded/clear/ok"
+    ++ (match dTrace with
+        | .error msg =>
+            [ { label := "bounded/descending/trace-ok"
                 passed := false
-                detail := s!"expected ok, observed error {reprStr e}" } ])
+                detail := msg } ]
+        | .ok dState =>
+            [ checkEq "bounded/descending/sent" [100]
+                (dState.sent.map SentPacket.packetNumber)
+            , checkEq "bounded/descending/sent-length" 1 dState.sent.length
+            , checkEq "bounded/descending/ackedAfter" [(100, 101)] dState.ackedAfter
+            , checkBool "bounded/descending/cardinality"
+                (decide (dState.ackedAfter.length ≤ dState.sent.length))
+            , checkBool "bounded/descending/well-formed"
+                (decide (RecoveryState.WellFormed dState))
+            , checkEq "bounded/descending/largestAcked" (some 99) dState.largestAcked
+            ])
+    ++ (match aTrace with
+        | .error msg =>
+            [ { label := "bounded/ascending/trace-ok"
+                passed := false
+                detail := msg } ]
+        | .ok aState =>
+            [ checkEq "bounded/ascending/sent" [100000]
+                (aState.sent.map SentPacket.packetNumber)
+            , checkEq "bounded/ascending/ackedAfter" [(100000, 101)] aState.ackedAfter
+            , checkBool "bounded/ascending/cardinality"
+                (decide (aState.ackedAfter.length = 1 ∧
+                  aState.ackedAfter.length ≤ aState.sent.length))
+            , checkBool "bounded/ascending/well-formed"
+                (decide (RecoveryState.WellFormed aState))
+            , checkEq "bounded/ascending/largestAcked" (some 100) aState.largestAcked
+            ])
+    ++ (match dTrace with
+        | .error _ => []
+        | .ok dState =>
+            match dState.onAck 1_101
+              { ranges := [{ low := 100, high := 100 }], ackDelay := 0, largestAcked := 100 }
+              false with
+            | .ok o =>
+                [ checkEq "bounded/clear/sent" ([] : List SentPacket) o.state.sent
+                , checkEq "bounded/clear/ackedAfter" [] o.state.ackedAfter
+                , checkBool "bounded/clear/well-formed"
+                    (decide (RecoveryState.WellFormed o.state))
+                , checkEq "bounded/clear/acked" [100]
+                    (o.acked.map SentPacket.packetNumber)
+                , checkEq "bounded/clear/lost" [] o.lost ]
+            | .error e =>
+                [ { label := "bounded/clear/ok"
+                    passed := false
+                    detail := s!"expected ok, observed error {reprStr e}" } ])
 
 /-- Scenario 3: PTO, timeout expiry and persistent congestion.
 
