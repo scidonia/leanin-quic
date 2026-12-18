@@ -7,10 +7,12 @@ initial-secret and TLS-secret key schedule, nonce construction, AEAD seal/open, 
 protection, key update, and key-phase and usage limits for AES-128-GCM and ChaCha20-Poly1305;
 AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry with its Appendix A.4
 integrity vectors is deferred), and the Q3 stream/flow core (stream IDs, sending and receiving
-state machines, flow-control accounting), with 12 proof modules and 25 kernel-checked theorem
-declarations under `Quic/Proof/` plus the runnable `quic-check` executable (91 groups, 1617
-cases, including RFC 9001 Appendix A.1/A.2/A.3/A.5 vectors and packet-protection behavior
-contracts) under `tests/`. The connection engine (Q4), recovery (Q5), the LeanIn carrier (Q6,
+state machines, flow-control accounting, receive-side stream-data reassembly with final-size
+consistency across FIN and RESET_STREAM, STREAM frame consumption and production, and
+`MAX_STREAMS` credit), with 13 proof modules and 33 kernel-checked theorem declarations under
+`Quic/Proof/` plus the runnable `quic-check` executable (116 groups, 1926 cases, including
+RFC 9001 Appendix A.1/A.2/A.3/A.5 vectors and packet-protection behavior contracts) under
+`tests/`. The connection engine (Q4), recovery (Q5), the LeanIn carrier (Q6,
 `packages/quic-leanin`), and the TLS adapter are not yet built and remain planned; HTTP/3 stays
 in `sc-http-lean`. This note records what building leanin-quic takes: what QUIC requires, what
 "verified" should mean here, how the pure core and the LeanIn carrier split, the support needed
@@ -197,8 +199,9 @@ modules, each arriving with its own vectors and theorems:
   operation uses randomness, and connection-ID and token randomness is deferred to the
   connection-layer work. AES-256-GCM/`TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry
   with its Appendix A.4 integrity vectors remains deferred.
-- `Quic.Stream`: stream ID allocation, sending/receiving state machines, per-stream and
-  connection flow control, reset and stop-sending decisions.
+- `Quic.Stream`: stream ID allocation, sending/receiving state machines, receive-side
+  reassembly and final-size consistency, STREAM frame consumption and production, per-stream and
+  connection flow control, `MAX_STREAMS` credit, reset and stop-sending decisions.
 - `Quic.Connection`: the pure engine. Its boundary is an event/action step function — events
   are received datagrams, timer expiries, a TLS handshake result, and caller requests; actions
   are datagrams to send, timers to arm, stream events to deliver, and a connection close. Time

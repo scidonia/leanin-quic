@@ -43,6 +43,7 @@ inductive StreamError where
   | streamLimitExceeded
   | finalSizeMismatch
   | streamIdBoundExceeded
+  | offsetOutOfRange
   deriving Repr, DecidableEq, BEq
 
 /-- Refusals produced by cryptographic primitive and key-schedule operations. -/

@@ -20,7 +20,7 @@ which of the two ran.
 - `lake build` builds the `Quic` library: root module `Quic` plus every module under `Quic/`.
   Everything under `tests/` and `packages/` stays out of the default target.
 - The runnable check executable is not part of the default target: run
-  `nix develop "path:$PWD" -c lake exe quic-check` (91 groups, 1617 cases).
+  `nix develop "path:$PWD" -c lake exe quic-check` (116 groups, 1926 cases).
 - `lake build` and `quic-check` are coding and check evidence only: neither performs a packet
   exchange, handshake, operational connection, or peer behavior, and neither exercises a socket.
 - Status: the pure, FFI-free core delivers the Q1 wire core (variable-length integers,
@@ -30,12 +30,14 @@ which of the two ran.
   protection, key update, and key-phase and usage limits for AES-128-GCM and
   ChaCha20-Poly1305; AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry
   with its Appendix A.4 integrity vectors is deferred), and the Q3 stream/flow core (stream
-  IDs, sending and receiving state machines, flow-control accounting), with 12 proof modules
-  and 25 kernel-checked theorem declarations under `Quic/Proof/` and the runnable `quic-check`
-  executable under `tests/` (91 groups, 1617 cases, including RFC 9001 Appendix A.1/A.2/A.3/A.5
-  vectors and packet-protection behavior contracts). The connection engine (Q4), recovery
-  (Q5), the LeanIn carrier (Q6, `packages/quic-leanin`), and the TLS adapter are not yet built
-  and remain planned; HTTP/3 stays in `sc-http-lean`.
+  IDs, sending and receiving state machines, flow-control accounting, receive-side stream-data
+  reassembly with final-size consistency across FIN and RESET_STREAM, STREAM frame consumption
+  and production, and `MAX_STREAMS` credit), with 13 proof modules and 33 kernel-checked
+  theorem declarations under `Quic/Proof/` and the runnable `quic-check` executable under
+  `tests/` (116 groups, 1926 cases, including RFC 9001 Appendix A.1/A.2/A.3/A.5 vectors and
+  packet-protection behavior contracts). The connection engine (Q4), recovery (Q5), the LeanIn
+  carrier (Q6, `packages/quic-leanin`), and the TLS adapter are not yet built and remain
+  planned; HTTP/3 stays in `sc-http-lean`.
 
 ## Proofs
 
