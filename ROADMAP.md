@@ -499,3 +499,234 @@ and reaps, never a public network or a language model; proofs pass an axiom audi
 1. **Scope creep** — "general-purpose QUIC" invites 0-RTT, migration, multipath, datagrams and
    server features before a client can complete an H3 request. The ordering in section 7 keeps
    the client-to-H3 path as the spine and names each extension separately.
+
+## 10. Milestone 2 core layers
+
+Milestone 1 delivered the pure wire and stream/flow primitives. Milestone 2 builds the next
+independent core layers before the connection engine converges them:
+
+- **P2 — Packet protection and key schedule.** Initial secrets, QUIC key/IV/header-protection
+  and key-update derivation, nonce construction, AEAD and header protection over an injectable
+  primitive seam, key phases, and usage limits. Pinned by RFC 9001 Appendix A vectors and
+  kernel-checked protection theorems.
+- **SD — Stream data and stream limits.** Send and receive data handling over the Q3 state
+  machines: reassembly, final-size consistency, STREAM frame consumption/production, and
+  `MAX_STREAMS` credit.
+- **RC — ACK processing and recovery.** ACK range sets, RTT/ACK-delay accounting, packet and
+  time-threshold loss detection, PTO, persistent congestion, NewReno congestion decisions, and
+  bytes-in-flight accounting with explicit time.
+- **CS — Connection support.** Connection-ID issue/retire and sequence-uniqueness management,
+  stateless-reset token handling, and role-dependent transport-parameter validation.
+- **TB — RFC 9001 TLS binding.** The pure `Quic.Handshake` seam and `Quic.Tls` mapping:
+  TLS phase to QUIC encryption level, CRYPTO stream assignment, transport-parameters
+  extension, alert-to-close mapping, cipher-suite restrictions, and key-update rules. It
+  consumes the packet-protection interface from P2 and is checked with a fake handshake
+  session; the concrete `sc-tls-lean` driver is a later item.
+
+Packet protection (P2), stream data (SD), recovery (RC), and connection support (CS) are
+independent and may land concurrently. TB depends on P2. The shared registry files
+(`Quic.lean`, `Quic/Error.lean`, `tests/QuicCheck/Vectors.lean`,
+`tests/QuicCheck/Contracts.lean`) and status documentation (`README.md`, `AGENTS.md`,
+`ROADMAP.md`) are advisory shared surfaces: items add separate imports, entries, and prose,
+which are merged and re-gated. The connection engine (Q4), concrete TLS/crypto adapters,
+the LeanIn carrier (Q6), and HTTP/3 remain later work.
+
+```json
+{
+  "version": 2,
+  "collector": "dag/m2-core",
+  "base": "32b06aeca94e590e46acc653e584038760d0811f",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && lake exe quic-check'",
+  "interfaces": [
+    {
+      "id": "P2PROT",
+      "name": "Pure packet protection and QUIC key schedule",
+      "owner": "P2",
+      "surface": ["Quic/Crypto.lean", "Quic/Keys.lean", "Quic/Protection.lean"]
+    }
+  ],
+  "settlements": [],
+  "items": [
+    {
+      "id": "P2",
+      "title": "Packet protection and key schedule",
+      "outcome": "The pure core exposes the crypto primitive interface, initial-secret and TLS-secret key/IV/header-protection/key-update derivation, nonce construction, AEAD seal/open, header-protection apply/remove, key phases and usage limits; RFC 9001 Appendix A vectors and malformed/limit cases pass through quic-check, and the protection theorems are kernel-checked with allowed axioms.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Quic/Crypto.lean",
+        "Quic/Keys.lean",
+        "Quic/Protection.lean",
+        "Quic/Proof/Crypto.lean",
+        "Quic/Proof/Keys.lean",
+        "Quic/Proof/Protection.lean",
+        "tests/QuicCheck/Vectors/Crypto.lean",
+        "tests/QuicCheck/Vectors/Keys.lean",
+        "tests/QuicCheck/Vectors/Protection.lean",
+        "tests/QuicCheck/Contracts/Crypto.lean",
+        "tests/QuicCheck/Contracts/Keys.lean",
+        "tests/QuicCheck/Contracts/Protection.lean",
+        "Quic.lean",
+        "Quic/Error.lean",
+        "tests/QuicCheck/Vectors.lean",
+        "tests/QuicCheck/Contracts.lean",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Quic.lean, Quic/Error.lean, tests/QuicCheck/Vectors.lean, tests/QuicCheck/Contracts.lean, README.md, AGENTS.md and ROADMAP.md are shared with SD, RC, CS and TB; imports, entries and prose are separate regions merged with three-way apply and re-gated.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/p2-packet-protection",
+      "evidence": [
+        "RFC 9001 Appendix A initial-secret, key, IV, header-protection and protected-packet vectors through quic-check",
+        "pinned behavior contracts for the packet-protection boundary through quic-check",
+        "kernel-checked protection theorems with omp-proof receipts and allowed-axiom reports",
+        "clean lake build and lake exe quic-check with malformed and limit cases paired with valid controls"
+      ],
+      "commit": "crypto: add pure packet protection and key schedule"
+    },
+    {
+      "id": "SD",
+      "title": "Stream data and stream limits",
+      "outcome": "The stream core handles send and receive data over the existing state machines: reassembly of out-of-order ranges, final-size consistency with FIN and RESET_STREAM, STREAM frame consumption and production, and MAX_STREAMS credit; the stream-data behavior contracts and kernel-checked invariants pass with allowed axioms.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Quic/Stream/Data.lean",
+        "Quic/Proof/StreamData.lean",
+        "tests/QuicCheck/Vectors/StreamData.lean",
+        "tests/QuicCheck/Contracts/StreamData.lean",
+        "Quic.lean",
+        "Quic/Error.lean",
+        "tests/QuicCheck/Vectors.lean",
+        "tests/QuicCheck/Contracts.lean",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Quic.lean, Quic/Error.lean, tests/QuicCheck/Vectors.lean, tests/QuicCheck/Contracts.lean, README.md, AGENTS.md and ROADMAP.md are shared with P2, RC, CS and TB; imports, entries and prose are separate regions merged with three-way apply and re-gated.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/sd-stream-data",
+      "evidence": [
+        "stream data, reassembly, final-size and MAX_STREAMS cases through quic-check with malformed inputs paired with valid controls",
+        "pinned behavior contracts for stream data and limits through quic-check",
+        "kernel-checked stream-data invariants with omp-proof receipts and allowed-axiom reports",
+        "clean lake build and lake exe quic-check"
+      ],
+      "commit": "stream: add stream data, reassembly, and stream limits"
+    },
+    {
+      "id": "RC",
+      "title": "ACK processing and recovery",
+      "outcome": "The pure core maintains ACK ranges and ACK delay, computes RTT/EWMA, detects packet and time-threshold loss, computes PTO and persistent congestion, applies NewReno congestion decisions, and accounts bytes in flight with explicit time; deterministic clock scenarios, behavior contracts and kernel-checked recovery invariants pass with allowed axioms.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Quic/Ack.lean",
+        "Quic/Recovery.lean",
+        "Quic/Proof/Ack.lean",
+        "Quic/Proof/Recovery.lean",
+        "tests/QuicCheck/Vectors/Ack.lean",
+        "tests/QuicCheck/Vectors/Recovery.lean",
+        "tests/QuicCheck/Contracts/Ack.lean",
+        "tests/QuicCheck/Contracts/Recovery.lean",
+        "Quic.lean",
+        "Quic/Error.lean",
+        "tests/QuicCheck/Vectors.lean",
+        "tests/QuicCheck/Contracts.lean",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Quic.lean, Quic/Error.lean, tests/QuicCheck/Vectors.lean, tests/QuicCheck/Contracts.lean, README.md, AGENTS.md and ROADMAP.md are shared with P2, SD, CS and TB; imports, entries and prose are separate regions merged with three-way apply and re-gated.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/rc-ack-recovery",
+      "evidence": [
+        "ACK range, RTT, loss threshold, PTO, persistent congestion and NewReno scenarios through quic-check with explicit-clock controls",
+        "pinned behavior contracts for ACK processing and recovery through quic-check",
+        "kernel-checked recovery and bytes-in-flight invariants with omp-proof receipts and allowed-axiom reports",
+        "clean lake build and lake exe quic-check"
+      ],
+      "commit": "recovery: add ACK processing, loss detection, and congestion control"
+    },
+    {
+      "id": "CS",
+      "title": "Connection support",
+      "outcome": "The pure core manages connection IDs with unique sequence numbers, issue/retire and stateless-reset tokens, and validates transport parameters against role-dependent rules and forbidden values; connection-support behavior contracts and kernel-checked invariants pass with allowed axioms.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Quic/Connection/Ids.lean",
+        "Quic/Connection/Params.lean",
+        "Quic/Proof/ConnectionIds.lean",
+        "Quic/Proof/ConnectionParams.lean",
+        "tests/QuicCheck/Vectors/ConnectionIds.lean",
+        "tests/QuicCheck/Vectors/ConnectionParams.lean",
+        "tests/QuicCheck/Contracts/ConnectionIds.lean",
+        "tests/QuicCheck/Contracts/ConnectionParams.lean",
+        "Quic.lean",
+        "Quic/Error.lean",
+        "tests/QuicCheck/Vectors.lean",
+        "tests/QuicCheck/Contracts.lean",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Quic.lean, Quic/Error.lean, tests/QuicCheck/Vectors.lean, tests/QuicCheck/Contracts.lean, README.md, AGENTS.md and ROADMAP.md are shared with P2, SD, RC and TB; imports, entries and prose are separate regions merged with three-way apply and re-gated.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/cs-connection-support",
+      "evidence": [
+        "connection-ID issue/retire, sequence uniqueness, routing and stateless-reset cases through quic-check",
+        "role-dependent transport-parameter validation cases pairing each refusal with a valid control through quic-check",
+        "pinned behavior contracts for connection support through quic-check",
+        "kernel-checked connection-ID and transport-validation invariants with omp-proof receipts and allowed-axiom reports",
+        "clean lake build and lake exe quic-check"
+      ],
+      "commit": "connection: add connection-ID management and transport-parameter validation"
+    },
+    {
+      "id": "TB",
+      "title": "RFC 9001 TLS binding",
+      "outcome": "The pure core defines the fakeable Quic.Handshake seam and Quic.Tls mapping: TLS phase to QUIC encryption level and CRYPTO stream, transport-parameters extension handling, alert-to-CRYPTO_ERROR close mapping, cipher-suite allowlist enforcement, and key-update rules; scripted fake-handshake cases, behavior contracts and kernel-checked mapping invariants pass with allowed axioms.",
+      "dependsOn": ["P2"],
+      "consumes": ["P2PROT"],
+      "ownedPaths": [
+        "Quic/Handshake.lean",
+        "Quic/Tls.lean",
+        "Quic/Proof/Handshake.lean",
+        "Quic/Proof/Tls.lean",
+        "tests/QuicCheck/Vectors/Handshake.lean",
+        "tests/QuicCheck/Vectors/Tls.lean",
+        "tests/QuicCheck/Contracts/Handshake.lean",
+        "tests/QuicCheck/Contracts/Tls.lean",
+        "Quic.lean",
+        "Quic/Error.lean",
+        "tests/QuicCheck/Vectors.lean",
+        "tests/QuicCheck/Contracts.lean",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Quic.lean, Quic/Error.lean, tests/QuicCheck/Vectors.lean, tests/QuicCheck/Contracts.lean, README.md, AGENTS.md and ROADMAP.md are shared with P2, SD, RC and CS; TB depends on P2 for the protection interface, and its registry and prose additions merge with SD, RC and CS with three-way apply and re-gating.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/tb-tls-binding",
+      "evidence": [
+        "scripted fake-handshake scenarios for phase-to-level mapping, CRYPTO stream assignment, transport-parameters exchange, alerts, cipher suites and key-update rules through quic-check",
+        "pinned behavior contracts for the handshake seam and TLS binding through quic-check",
+        "kernel-checked mapping invariants with omp-proof receipts and allowed-axiom reports",
+        "clean lake build and lake exe quic-check"
+      ],
+      "commit": "tls: add pure RFC 9001 TLS binding"
+    }
+  ]
+}
+```
