@@ -1,5 +1,5 @@
 {
-  description = "leanin-quic — a verified QUIC protocol core and a LeanIn carrier for Lean 4";
+  description = "leanin-quic — a pure, FFI-free QUIC protocol core for Lean 4, with the LeanIn carrier planned separately";
 
   inputs = {
     # nixpkgs tracks `nixos-unstable`; no revision is written here. flake.lock records the

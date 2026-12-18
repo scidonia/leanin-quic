@@ -1,11 +1,27 @@
+import Quic.Error
+import Quic.Varint
+import Quic.PacketNumber
+import Quic.Stream.Id
+import Quic.Stream.Send
+import Quic.Stream.Receive
+import Quic.Stream.Flow
+import Quic.Packet
+import Quic.Frame
+import Quic.TransportParams
+import Quic.Proof.Varint
+import Quic.Proof.PacketNumber
+import Quic.Proof.StreamId
+import Quic.Proof.StreamSend
+import Quic.Proof.StreamReceive
+import Quic.Proof.StreamFlow
+import Quic.Proof.Packet
+import Quic.Proof.Frame
+import Quic.Proof.TransportParams
+
 /-!
 # `Quic`
 
-The root module of the QUIC package. It defines no values yet: the variable-length integer and
-frame codecs, packet protection, stream and connection state machines, recovery decisions and
-proofs arrive with the protocol work, in the order `ROADMAP.md` records.
-
-This module imports nothing, so a consumer that needs only the core types takes no adapter, no
-runtime, and no socket with them. The pure core imports no `LeanIn` and no `Std.Async`, and
-opens no socket; the LeanIn carrier is planned as a separate package under `packages/`.
+The root module of the pure QUIC package. It imports the core types, the wire codecs and their
+proofs. The pure core imports no `LeanIn` and no `Std.Async`, opens no socket, and reads no
+clock; the LeanIn carrier is planned as a separate package under `packages/`.
 -/

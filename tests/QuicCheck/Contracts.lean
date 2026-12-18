@@ -1,0 +1,27 @@
+import QuicCheck.Contracts.Varint
+import QuicCheck.Contracts.PacketNumber
+import QuicCheck.Contracts.StreamId
+import QuicCheck.Contracts.Packet
+import QuicCheck.Contracts.Frame
+import QuicCheck.Contracts.TransportParams
+import QuicCheck.Contracts.StreamSend
+import QuicCheck.Contracts.StreamReceive
+import QuicCheck.Contracts.StreamFlow
+
+/-!
+# Registered behavior contract groups
+
+`Contracts.groups` collects the public-API behavior contract groups under
+`tests/QuicCheck/Contracts/`.
+-/
+
+namespace QuicCheck
+namespace Contracts
+
+def groups : List CheckGroup :=
+  Varint.groups ++ PacketNumber.groups ++ StreamId.groups ++ Packet.groups
+    ++ Frame.groups ++ TransportParams.groups ++ StreamSend.groups ++ StreamReceive.groups
+    ++ StreamFlow.groups
+
+end Contracts
+end QuicCheck
