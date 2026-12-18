@@ -425,10 +425,20 @@ theorem RecoveryState.onAck_spec
         generalize hL : RecoveryState.lostNow RTT LA now SA = L
         generalize hR : RecoveryState.remainingNow RTT LA now SA = R
         generalize hC2 : CongestionState.onPacketsLost C1 now L = C2
-        generalize hPC : RecoveryState.persistentCongestion RTT s.maxAckDelay L R = PC
+        generalize hPC :
+            RecoveryState.persistentCongestion RTT s.maxAckDelay
+              (match (match NA.find? (fun p => p.packetNumber == ack.largestAcked) with
+                  | some _ => NA.any (fun p => p.ackEliciting)
+                  | none => false) with
+               | true =>
+                   (if s.firstRttSample = none then some now else s.firstRttSample)
+               | false => s.firstRttSample)
+              (s.ackedSendTimes ++ NA.map (fun p => p.sentAt))
+              L = PC
         generalize hC3 : (if PC then CongestionState.onPersistentCongestion C2 else C2) = C3
         generalize hLT : RecoveryState.nextLossTime RTT LA R = LT
-        generalize hPTO : (if NA.any (fun p => p.ackEliciting) then 0 else s.ptoCount) = PTO
+        generalize hPTO :
+            (if s.peerCompletedAddressValidation && !NA.isEmpty then 0 else s.ptoCount) = PTO
         -- partition and byte-accounting facts
         have hpart1 : RecoveryState.sentBytes s.sent =
             RecoveryState.sentBytes NA + RecoveryState.sentBytes SA := by
