@@ -25,8 +25,14 @@ Persistent congestion requires two lost ack-eliciting packets sent strictly afte
 duration (which always includes `maxAckDelay`). `peerCompletedAddressValidation` defaults to
 `true` (server, or a client whose server address validation is complete); a client before that
 sets it to `false` until `PeerCompletedAddressValidation()` holds. `firstRttSample` records the
-`now` of the first RTT-sampling ACK; `ackedSendTimes` retains the send times of every
-acknowledged packet across ACKs.
+`now` of the first RTT-sampling ACK. `ackedSendTimes` is the bounded newest-first history of
+recently acknowledged send times: each ACK prepends its newly acknowledged send times to the
+retained tail, persistent congestion is decided before pruning using the combined list, and the
+stored list is then pruned against the remaining in-flight packets (cleared when none remain).
+At every returned state, if `sent` is non-empty every retained time is strictly greater than
+`minSentAt sent`; if `sent` is empty then `ackedSendTimes` is `[]`. Under the monotonic explicit
+`Time` caller contract (a packet's `sentAt ≤ now` when its ACK or loss is processed), a pruned
+entry can never lie strictly between two future lost endpoints.
 
 `RecoveryState.sent` is the in-flight sent-packet list. Callers submit to `onPacketSent` only
 packets that enter flight per RFC 9002 §2/Appendix A.3: ack-eliciting packets and non-ack-eliciting
@@ -229,12 +235,16 @@ parameters, the retained acknowledged send-time history, the first RTT-sample ti
 peer address validation is complete. `sent` is the in-flight sent-packet list: callers submit
 ack-eliciting packets and non-ack-eliciting packets containing PADDING through `onPacketSent`,
 while ACK-only packets are not submitted and do not enter `sent`, `bytesInFlight`, or
-`largestSent`. `ackedSendTimes` records the send times of every packet acknowledged so far,
-appended on each ACK and never removed. `firstRttSample` is the `now` at which the first RTT
-sample was taken and is preserved thereafter. `peerCompletedAddressValidation` is whether
-`PeerCompletedAddressValidation()` holds for this space: it defaults to `true` (a server, or a
-client whose server address validation is complete) and a client before that holds `false` until
-the predicate becomes true. -/
+`largestSent`. `ackedSendTimes` is the bounded acknowledged send-time history, newest first. At
+every returned state, if `sent` is non-empty every `a ∈ ackedSendTimes` satisfies
+`minSentAt sent < a`; if `sent = []` then `ackedSendTimes = []`. `onPacketSent` leaves it
+unchanged, `onAck` prepends newly acknowledged send times, and `onAck` and loss-expiry
+`onTimeout` prune it after the persistent-congestion decision against the remaining in-flight
+packets. The invariant is documented rather than part of `WellFormed`. `firstRttSample` is the
+`now` at which the first RTT sample was taken and is preserved thereafter.
+`peerCompletedAddressValidation` is whether `PeerCompletedAddressValidation()` holds for this
+space: it defaults to `true` (a server, or a client whose server address validation is complete)
+and a client before that holds `false` until the predicate becomes true. -/
 structure RecoveryState where
   rtt : RttState
   sent : List SentPacket
@@ -245,6 +255,8 @@ structure RecoveryState where
   congestion : CongestionState
   maxAckDelay : Time
   ackDelayExponent : Nat
+  /-- Newest-first bounded acknowledged send-time history: retained entries are strictly
+  greater than `minSentAt sent`, and the list is `[]` when `sent = []`. -/
   ackedSendTimes : List Time
   firstRttSample : Option Time
   peerCompletedAddressValidation : Bool
@@ -291,7 +303,7 @@ in-flight packets (ack-eliciting packets or non-ack-eliciting packets containing
 ACK-only packet is not submitted and does not enter `sent`, `bytesInFlight`, or `largestSent`.
 A submitted non-ack-eliciting in-flight packet is counted in `sent` and `bytesInFlight` while
 being excluded from `ptoDeadline` and from the lost-ack-eliciting trigger of persistent
-congestion. -/
+congestion. `ackedSendTimes` is left unchanged. -/
 def RecoveryState.onPacketSent (s : RecoveryState) (pn : Nat) (now : Time)
     (size : Nat) (ackEliciting : Bool) : RecoveryState :=
   { s with
@@ -371,6 +383,20 @@ def RecoveryState.nextLossTime (rtt : RttState) (largestAcked : Option Nat)
       | some a => some (min a t))
     none
 
+/-- Minimum `sentAt` among the given sent packets, or `none` for an empty list. -/
+def RecoveryState.minSentAt (ps : List SentPacket) : Option Time :=
+  match ps with
+  | [] => none
+  | p :: rest => some (rest.foldl (fun acc q => min acc q.sentAt) p.sentAt)
+
+/-- Prune acknowledged send times against the remaining in-flight packets: clear to `[]` when
+`remaining` is empty, otherwise keep only entries strictly greater than
+`minSentAt remaining`, preserving order. -/
+def RecoveryState.pruneAckedSendTimes (times : List Time) (remaining : List SentPacket) : List Time :=
+  match RecoveryState.minSentAt remaining with
+  | none => []
+  | some floor => times.filter (fun a => decide (floor < a))
+
 /-- RTT state after an ACK, following RFC 9002 §5.1: update only when both conditions hold on
 `newlyAcked` — it contains a packet with `packetNumber = largestAcked` (the ACK newly
 acknowledges its largest acknowledged packet), and at least one newly acknowledged packet is
@@ -423,13 +449,20 @@ per RFC 9002 §5.1 only when the newly acknowledged packets contain `ack.largest
 least one of them is ack-eliciting, sampling only the largest acknowledged packet's `sentAt`
 with `ack.ackDelay` (microseconds, passed unchanged to the microsecond-to-nanosecond
 `RecoveryState.ackRtt` boundary while `now` and `maxAckDelay` are nanoseconds); otherwise the
-estimator state is unchanged. Each newly acknowledged packet's `sentAt` is appended to
-`ackedSendTimes`, and the first RTT-sampling ACK records its `now` in `firstRttSample` if that
-field is still `none`. The congestion state is advanced for each newly acknowledged packet in
-sent order, loss is detected among the remaining packets by packet and time threshold, the
-congestion state is advanced for lost packets, persistent congestion is detected over the lost
-packets using the updated RTT, `firstRttSample` and `ackedSendTimes` and collapses the window,
-the loss time is recomputed, and `ptoCount` resets to `0` iff
+estimator state is unchanged. The first RTT-sampling ACK records its `now` in `firstRttSample`
+if that field is still `none`. The newly acknowledged send times are prepended in `sent` order
+to `s.ackedSendTimes` (`ackedRaw := newlyAcked.map (fun p => p.sentAt) ++ s.ackedSendTimes`),
+copying only the new batch and sharing the retained tail. The congestion state is advanced for
+each newly acknowledged packet in sent order, loss is detected among the remaining packets by
+packet and time threshold, the congestion state is advanced for lost packets, and persistent
+congestion is detected before pruning over the lost packets using the updated RTT,
+`firstRttSample'` and the combined `ackedRaw` list; when true it collapses the window. The
+stored history is then pruned against the remaining in-flight packets: `[]` when none remain,
+otherwise entries strictly greater than `minSentAt remaining` (equivalent to
+`pruneAckedSendTimes ackedRaw remaining`; a fast path filters only the new batch and shares the
+retained tail when `minSentAt` does not advance). Thus at every returned state, if `sent` is
+non-empty every retained entry satisfies `minSentAt sent < a`, and an empty `sent` clears the
+list. The loss time is recomputed, and `ptoCount` resets to `0` iff
 `peerCompletedAddressValidation` holds and at least one packet is newly acknowledged (otherwise
 `ptoCount` is preserved). -/
 def RecoveryState.onAck (s : RecoveryState) (now : Time) (ack : ReceivedAck)
@@ -453,7 +486,7 @@ def RecoveryState.onAck (s : RecoveryState) (now : Time) (ack : ReceivedAck)
           | true =>
               (if s.firstRttSample = none then some now else s.firstRttSample)
           | false => s.firstRttSample
-        let ackedSendTimes' := s.ackedSendTimes ++ newlyAcked.map (fun p => p.sentAt)
+        let ackedRaw := newlyAcked.map (fun p => p.sentAt) ++ s.ackedSendTimes
         let largestAcked' :=
           some (match s.largestAcked with
             | none => ack.largestAcked
@@ -465,13 +498,23 @@ def RecoveryState.onAck (s : RecoveryState) (now : Time) (ack : ReceivedAck)
         let lost := RecoveryState.lostNow rtt' largestAcked' now sentAfterAck
         let remaining := RecoveryState.remainingNow rtt' largestAcked' now sentAfterAck
         let congestionLost := CongestionState.onPacketsLost congestionAcked now lost
-        let pc := RecoveryState.persistentCongestion rtt' s.maxAckDelay firstRttSample' ackedSendTimes' lost
+        let pc := RecoveryState.persistentCongestion rtt' s.maxAckDelay firstRttSample' ackedRaw lost
         let congestion' :=
           if pc then CongestionState.onPersistentCongestion congestionLost
           else congestionLost
         let lossTime' := RecoveryState.nextLossTime rtt' largestAcked' remaining
         let ptoCount' :=
           if s.peerCompletedAddressValidation && !newlyAcked.isEmpty then 0 else s.ptoCount
+        let ackedSendTimes' :=
+          match RecoveryState.minSentAt s.sent, RecoveryState.minSentAt remaining with
+          | _, none => []
+          | some old, some floor =>
+              if old < floor then
+                RecoveryState.pruneAckedSendTimes ackedRaw remaining
+              else
+                (newlyAcked.map (fun p => p.sentAt)).filter (fun a => decide (floor < a))
+                  ++ s.ackedSendTimes
+          | none, some _ => RecoveryState.pruneAckedSendTimes ackedRaw remaining
         .ok
           { state :=
               { s with
@@ -491,10 +534,12 @@ def RecoveryState.onAck (s : RecoveryState) (now : Time) (ack : ReceivedAck)
 
 When the loss time has expired (`lossTime = some t` with `t ≤ now`), recompute lost packets,
 remove them, apply loss and persistent-congestion transitions using the current RTT,
-`firstRttSample` and `ackedSendTimes`, recompute the loss time, preserve `ackedSendTimes` and
-`firstRttSample` and return `probe = false`. Otherwise this is a PTO expiry: increment
-`ptoCount`, keep packets, window and the retained RTT-sample/acknowledgement fields unchanged,
-and return `probe = true`. -/
+`firstRttSample` and `ackedSendTimes` (persistent congestion is decided before pruning), then
+prune the history against the remaining in-flight packets (`[]` when none remain, otherwise
+entries strictly greater than `minSentAt remaining`) and store the pruned list; recompute the
+loss time, preserve `firstRttSample` and return `probe = false`. Otherwise this is a PTO expiry:
+increment `ptoCount`, keep packets, window, `ackedSendTimes` and `firstRttSample` unchanged, and
+return `probe = true`. -/
 def RecoveryState.onTimeout (s : RecoveryState) (now : Time) : TimeoutOutcome :=
   match s.lossTime with
   | some t =>
@@ -507,11 +552,13 @@ def RecoveryState.onTimeout (s : RecoveryState) (now : Time) : TimeoutOutcome :=
           if pc then CongestionState.onPersistentCongestion congestionLost
           else congestionLost
         let lossTime' := RecoveryState.nextLossTime s.rtt s.largestAcked remaining
+        let ackedSendTimes' := RecoveryState.pruneAckedSendTimes s.ackedSendTimes remaining
         { state :=
             { s with
               sent := remaining
               lossTime := lossTime'
-              congestion := congestion' }
+              congestion := congestion'
+              ackedSendTimes := ackedSendTimes' }
           lost := lost
           probe := false }
       else

@@ -433,7 +433,7 @@ theorem RecoveryState.onAck_spec
                | true =>
                    (if s.firstRttSample = none then some now else s.firstRttSample)
                | false => s.firstRttSample)
-              (s.ackedSendTimes ++ NA.map (fun p => p.sentAt))
+              (NA.map (fun p => p.sentAt) ++ s.ackedSendTimes)
               L = PC
         generalize hC3 : (if PC then CongestionState.onPersistentCongestion C2 else C2) = C3
         generalize hLT : RecoveryState.nextLossTime RTT LA R = LT
