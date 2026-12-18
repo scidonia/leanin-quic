@@ -13,6 +13,8 @@ import QuicCheck.Vectors.Protection
 
 import QuicCheck.Vectors.Handshake
 
+import QuicCheck.Vectors.Tls
+
 /-!
 # Registered vector check groups
 
@@ -28,6 +30,7 @@ def groups : List CheckGroup :=
     ++ TransportParams.groups ++ StreamSend.groups ++ StreamReceive.groups
     ++ StreamFlow.groups ++ Crypto.groups ++ Keys.groups ++ Protection.groups
     ++ Handshake.groups
+    ++ Tls.groups
 
 end Vectors
 end QuicCheck

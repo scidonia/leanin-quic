@@ -4,9 +4,10 @@
 `Bytes` is the pure byte-list representation used by every codec in this milestone. `CodecError`
 classifies wire-level refusals, `StreamError` classifies stream and flow-control refusals,
 `CryptoError` classifies cryptographic primitive and key-schedule refusals, `ProtectionError`
-classifies packet-protection, header-protection, and usage-limit refusals, and `HandshakeError`
-classifies raw TLS handshake seam refusals. All are plain inductive types with decidable equality
-and `Repr` instances so check executables can compare and print them.
+classifies packet-protection, header-protection, and usage-limit refusals, `HandshakeError`
+classifies raw TLS handshake seam refusals, and `TlsError` classifies RFC 9001 TLS-binding
+refusals. All are plain inductive types with decidable equality and `Repr` instances so check
+executables can compare and print them.
 -/
 
 namespace Quic
@@ -75,6 +76,26 @@ inductive ProtectionError where
 inductive HandshakeError where
   | alert (description : UInt8)
   | keyUpdate
+  deriving Repr, DecidableEq, BEq
+
+-- RFC 9001 TLS-binding refusals.
+
+/-- Refusals produced by the RFC 9001 TLS binding mapping. -/
+inductive TlsError where
+  | handshake (cause : HandshakeError)
+  | cipherSuiteNotAllowed
+  | zeroRttUnsupported
+  | secretPhaseNotApplicable
+  | cryptoInZeroRtt
+  | missingTransportParametersExtension
+  | malformedTransportParameters (cause : CodecError)
+  | localTransportParametersInvalid (cause : CodecError)
+  | alpnNotNegotiated
+  | keyUpdateOnlyOneRtt
+  | keyUpdateBeforeConfirmed
+  | keyUpdateNotAcknowledged
+  | crypto (cause : CryptoError)
+  | protection (cause : ProtectionError)
   deriving Repr, DecidableEq, BEq
 
 end Quic

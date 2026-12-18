@@ -27,6 +27,9 @@ import Quic.Proof.TransportParams
 import Quic.Handshake
 import Quic.Proof.Handshake
 
+import Quic.Tls
+import Quic.Proof.Tls
+
 /-!
 # `Quic`
 
