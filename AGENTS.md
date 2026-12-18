@@ -20,7 +20,7 @@ which of the two ran.
 - `lake build` builds the `Quic` library: root module `Quic` plus every module under `Quic/`.
   Everything under `tests/` and `packages/` stays out of the default target.
 - The runnable check executable is not part of the default target: run
-  `nix develop "path:$PWD" -c lake exe quic-check` (91 groups, 1617 cases).
+  `nix develop "path:$PWD" -c lake exe quic-check` (115 groups, 1996 cases).
 - `lake build` and `quic-check` are coding and check evidence only: neither performs a packet
   exchange, handshake, operational connection, or peer behavior, and neither exercises a socket.
 - Status: the pure, FFI-free core delivers the Q1 wire core (variable-length integers,
@@ -29,13 +29,18 @@ which of the two ran.
   initial-secret and TLS-secret key schedule, nonce construction, AEAD seal/open, header
   protection, key update, and key-phase and usage limits for AES-128-GCM and
   ChaCha20-Poly1305; AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry
-  with its Appendix A.4 integrity vectors is deferred), and the Q3 stream/flow core (stream
-  IDs, sending and receiving state machines, flow-control accounting), with 12 proof modules
-  and 25 kernel-checked theorem declarations under `Quic/Proof/` and the runnable `quic-check`
-  executable under `tests/` (91 groups, 1617 cases, including RFC 9001 Appendix A.1/A.2/A.3/A.5
-  vectors and packet-protection behavior contracts). The connection engine (Q4), recovery
-  (Q5), the LeanIn carrier (Q6, `packages/quic-leanin`), and the TLS adapter are not yet built
-  and remain planned; HTTP/3 stays in `sc-http-lean`.
+  with its Appendix A.4 integrity vectors is deferred), the Q3 stream/flow core (stream IDs,
+  sending and receiving state machines, flow-control accounting), and the pure RFC 9001 TLS
+  binding: the fakeable `Quic.Handshake` seam over a raw TLS 1.3 session and the `Quic.Tls`
+  mapping of TLS phases to QUIC encryption levels and CRYPTO streams, the
+  `quic_transport_parameters` extension (0x39), alerts and binding errors to CRYPTO_ERROR close
+  codes, the cipher-suite allowlist and key mapping, and the QUIC key-update rules, with 14
+  proof modules and 35 kernel-checked theorem declarations under `Quic/Proof/` and the runnable
+  `quic-check` executable under `tests/` (115 groups, 1996 cases, including RFC 9001 Appendix A
+  vectors, scripted fake-handshake cases, and packet-protection and TLS-binding behavior
+  contracts). The concrete `sc-tls-lean` session adapter and driver, the connection engine (Q4),
+  recovery (Q5), the LeanIn carrier (Q6, `packages/quic-leanin`) and HTTP/3 remain unbuilt and
+  planned; HTTP/3 stays in `sc-http-lean`.
 
 ## Proofs
 
