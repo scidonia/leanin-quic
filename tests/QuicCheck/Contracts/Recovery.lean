@@ -8,13 +8,17 @@ Public-API contract scenarios for RFC 9002 RTT and EWMA estimation, packet- and 
 loss detection with bytes-in-flight accounting and ACK refusals, PTO and persistent-congestion
 timing, and NewReno congestion-window transitions. All `Time` and `maxAckDelay` inputs are
 explicit nanoseconds; `ReceivedAck.ackDelay` is microseconds and `onAck` converts it to
-nanoseconds through `ackRtt` before RTT arithmetic. `RecoveryState.sent` is the in-flight
-sent-packet list: callers submit ack-eliciting packets and non-ack-eliciting PADDING-bearing
-in-flight packets through `onPacketSent`, while ACK-only packets are never submitted and do not
-enter `sent`, `bytesInFlight`, or `largestSent`. A submitted non-ack-eliciting in-flight packet
-is counted in `sent` and `bytesInFlight`, ignored by `ptoDeadline`, and cannot be the lost
-ack-eliciting packet that triggers persistent congestion. Valid controls accompany the boundary
-and refusal cases in the same groups.
+nanoseconds through `ackRtt` before RTT arithmetic. RTT sampling follows RFC 9002 §5.1: `onAck`
+updates `rtt` only when the newly acknowledged packets contain the ACK's `largestAcked` packet
+and at least one newly acknowledged packet is ack-eliciting, sampling only the largest
+acknowledged packet's `sentAt`; otherwise `rtt` is unchanged. An ACK newly acknowledging only
+non-ack-eliciting packets neither updates the RTT nor resets `ptoCount`. `RecoveryState.sent` is
+the in-flight sent-packet list: callers submit ack-eliciting packets and non-ack-eliciting
+PADDING-bearing in-flight packets through `onPacketSent`, while ACK-only packets are never
+submitted and do not enter `sent`, `bytesInFlight`, or `largestSent`. A submitted
+non-ack-eliciting in-flight packet is counted in `sent` and `bytesInFlight`, ignored by
+`ptoDeadline`, and cannot be the lost ack-eliciting packet that triggers persistent congestion.
+Valid controls accompany the boundary and refusal cases in the same groups.
 -/
 
 namespace QuicCheck
@@ -75,7 +79,14 @@ to `maxAckDelay` when confirmed, and subtracted only when the raw sample is at l
 `minRtt + delay`. Direct `RttState.update` inputs are nanoseconds. Driven through
 `RecoveryState.onAck`, `ReceivedAck.ackDelay` is microseconds and is multiplied by 1000 before
 entering the nanosecond estimator, while `now` and `maxAckDelay` remain nanoseconds. `minRtt`
-tracks the raw sample, and repeated calls with identical inputs give identical states.
+tracks the raw sample, and repeated calls with identical inputs give identical states. RTT
+sampling follows RFC 9002 §5.1: `onAck` updates the estimator only when the newly acknowledged
+packets contain `ack.largestAcked` and at least one of them is ack-eliciting, and the sample
+uses only the largest acknowledged packet's `sentAt`; otherwise the estimator is unchanged. The
+`onAck` µs→ns cases newly acknowledge an ack-eliciting packet as `largestAcked`, and the
+sample-gating controls cover an already-acknowledged largest packet, non-ack-eliciting-only
+acknowledgement with its ack-eliciting control, and a newly acknowledged non-ack-eliciting
+largest packet paired with another newly acknowledged ack-eliciting packet.
 -/
 def rttCases : List CheckCase :=
   let s0 := RttState.initial
@@ -154,6 +165,118 @@ def rttCases : List CheckCase :=
       (onAckExpected
         { latestRtt := 12000, smoothedRtt := 5000, rttVar := 3500, minRtt := some 4000 })
       (onAckFor 30_000)
+  ++
+    let prior0 := RecoveryState.initial 1200 0 3
+    let g1p1 : SentPacket :=
+      { packetNumber := 1, sentAt := 2_000, size := 1200, ackEliciting := true }
+    let g1Sent :=
+      (prior0.onPacketSent 1 2_000 1200 true).onPacketSent 2 3_000 1200 true
+    let g1Ack1 : ReceivedAck :=
+      { ranges := [{ low := 2, high := 2 }], ackDelay := 0, largestAcked := 2 }
+    let g1State :=
+      match g1Sent.onAck 4_000 g1Ack1 false with
+      | .ok o => o.state
+      | .error _ => prior0
+    let g1Ack2 : ReceivedAck :=
+      { ranges := [{ low := 2, high := 2 }, { low := 1, high := 1 }]
+        ackDelay := 0
+        largestAcked := 2 }
+    let g1Expected : AckOutcome :=
+      { state :=
+          { rtt := { latestRtt := 1000, smoothedRtt := 1000, rttVar := 500,
+                     minRtt := some 1000 }
+            sent := []
+            largestSent := some 2
+            largestAcked := some 2
+            lossTime := none
+            ptoCount := 0
+            congestion :=
+              { maxDatagramSize := 1200, cwnd := 14400, ssthresh := none,
+                recoveryStartTime := none, bytesInFlight := 0 }
+            maxAckDelay := 0
+            ackDelayExponent := 3 }
+        acked := [g1p1]
+        lost := []
+        persistentCongestion := false }
+    let g2base := { RecoveryState.initial 1200 0 3 with rtt := s1 }
+    let g2NonAe : SentPacket :=
+      { packetNumber := 9, sentAt := 2_000, size := 100, ackEliciting := false }
+    let g2SentNonAe := g2base.onPacketSent 9 2_000 100 false
+    let g2Ack9 : ReceivedAck :=
+      { ranges := [{ low := 9, high := 9 }], ackDelay := 0, largestAcked := 9 }
+    let g2NonAeExpected : AckOutcome :=
+      { state :=
+          { rtt := s1
+            sent := []
+            largestSent := some 9
+            largestAcked := some 9
+            lossTime := none
+            ptoCount := 0
+            congestion :=
+              { maxDatagramSize := 1200, cwnd := 12100, ssthresh := none,
+                recoveryStartTime := none, bytesInFlight := 0 }
+            maxAckDelay := 0
+            ackDelayExponent := 3 }
+        acked := [g2NonAe]
+        lost := []
+        persistentCongestion := false }
+    let g2Ae : SentPacket :=
+      { packetNumber := 10, sentAt := 2_000, size := 100, ackEliciting := true }
+    let g2SentAe := g2base.onPacketSent 10 2_000 100 true
+    let g2Ack10 : ReceivedAck :=
+      { ranges := [{ low := 10, high := 10 }], ackDelay := 0, largestAcked := 10 }
+    let g2AeExpected : AckOutcome :=
+      { state :=
+          { rtt := { latestRtt := 12000, smoothedRtt := 5000, rttVar := 3500,
+                     minRtt := some 4000 }
+            sent := []
+            largestSent := some 10
+            largestAcked := some 10
+            lossTime := none
+            ptoCount := 0
+            congestion :=
+              { maxDatagramSize := 1200, cwnd := 12100, ssthresh := none,
+                recoveryStartTime := none, bytesInFlight := 0 }
+            maxAckDelay := 0
+            ackDelayExponent := 3 }
+        acked := [g2Ae]
+        lost := []
+        persistentCongestion := false }
+    let g3p1 : SentPacket :=
+      { packetNumber := 1, sentAt := 5_000, size := 1200, ackEliciting := true }
+    let g3p2 : SentPacket :=
+      { packetNumber := 2, sentAt := 2_000, size := 1200, ackEliciting := false }
+    let g3Sent :=
+      (g2base.onPacketSent 1 5_000 1200 true).onPacketSent 2 2_000 1200 false
+    let g3Ack : ReceivedAck :=
+      { ranges := [{ low := 2, high := 2 }, { low := 1, high := 1 }]
+        ackDelay := 0
+        largestAcked := 2 }
+    let g3Expected : AckOutcome :=
+      { state :=
+          { rtt := { latestRtt := 12000, smoothedRtt := 5000, rttVar := 3500,
+                     minRtt := some 4000 }
+            sent := []
+            largestSent := some 2
+            largestAcked := some 2
+            lossTime := none
+            ptoCount := 0
+            congestion :=
+              { maxDatagramSize := 1200, cwnd := 14400, ssthresh := none,
+                recoveryStartTime := none, bytesInFlight := 0 }
+            maxAckDelay := 0
+            ackDelayExponent := 3 }
+        acked := [g3p1, g3p2]
+        lost := []
+        persistentCongestion := false }
+    expectAck "sample-gating/largest-acked-already-acked" g1State g1Expected
+      (g1State.onAck 5_000 g1Ack2 false)
+    ++ expectAck "sample-gating/non-ack-eliciting-only" g2SentNonAe g2NonAeExpected
+        (g2SentNonAe.onAck 14_000 g2Ack9 false)
+    ++ expectAck "sample-gating/control-ack-eliciting-updates" g2SentAe g2AeExpected
+        (g2SentAe.onAck 14_000 g2Ack10 false)
+    ++ expectAck "sample-gating/largest-non-ack-eliciting-pair" g3Sent g3Expected
+        (g3Sent.onAck 14_000 g3Ack false)
 
 /-- Scenario 2: Loss thresholds, bytes in flight and ACK refusals.
 
@@ -167,7 +290,10 @@ matching the remaining sent-byte sum, and refuses an ACK above `largestSent` wit
 are not submitted to `onPacketSent`, while a submitted non-ack-eliciting in-flight packet
 (PADDING-bearing) is recorded in `sent` and counted in `bytesInFlight` and `WellFormed`, ignored
 by `ptoDeadline`, and has its bytes removed when acknowledged; an ack-eliciting control with the
-same size sets `ptoDeadline`. A valid ACK control and `canSend` boundary controls accompany them.
+same size sets `ptoDeadline`. An ACK newly acknowledging only non-ack-eliciting packets leaves
+the RTT estimator unchanged and preserves `ptoCount`; the ack-eliciting control with the same
+size and ACK timing updates the RTT from a first sample. A valid ACK control and `canSend`
+boundary controls accompany them.
 -/
 def lossCases : List CheckCase :=
   let rtt4 : RttState :=
@@ -275,8 +401,7 @@ def lossCases : List CheckCase :=
     { ranges := [{ low := 9, high := 9 }], ackDelay := 0, largestAcked := 9 }
   let nonAeExpected : AckOutcome :=
     { state :=
-        { rtt := { latestRtt := 500, smoothedRtt := 500, rttVar := 250,
-                   minRtt := some 500 }
+        { rtt := RttState.initial
           sent := []
           largestSent := some 9
           largestAcked := some 9
@@ -288,6 +413,25 @@ def lossCases : List CheckCase :=
           maxAckDelay := 0
           ackDelayExponent := 3 }
       acked := [pNonAe]
+      lost := []
+      persistentCongestion := false }
+  let ack10 : ReceivedAck :=
+    { ranges := [{ low := 10, high := 10 }], ackDelay := 0, largestAcked := 10 }
+  let aeExpected : AckOutcome :=
+    { state :=
+        { rtt := { latestRtt := 500, smoothedRtt := 500, rttVar := 250,
+                   minRtt := some 500 }
+          sent := []
+          largestSent := some 10
+          largestAcked := some 10
+          lossTime := none
+          ptoCount := 0
+          congestion :=
+            { maxDatagramSize := 1200, cwnd := 12100, ssthresh := none,
+              recoveryStartTime := none, bytesInFlight := 0 }
+          maxAckDelay := 0
+          ackDelayExponent := 3 }
+      acked := [pAe]
       lost := []
       persistentCongestion := false }
   let cwnd0 := CongestionState.initial 1200
@@ -341,6 +485,8 @@ def lossCases : List CheckCase :=
        ]
     ++ expectAck "non-ack-eliciting/ack-removes-bytes" sentNonAe nonAeExpected
         (sentNonAe.onAck 1000 ack9 false)
+    ++ expectAck "non-ack-eliciting/control-ack-eliciting-updates-rtt" sentAe aeExpected
+        (sentAe.onAck 1000 ack10 false)
     ++ expectAck "control/ack-largestSent" sent1 ctrlExpected (sent1.onAck 200 ack1 false)
 
 /-- Scenario 3: PTO, timeout expiry and persistent congestion.
@@ -350,7 +496,9 @@ maximum ACK delay formula; `ptoDeadline` uses the most recent ACK-eliciting in-f
 returns `none` when only a non-ack-eliciting in-flight packet is present. That non-ack-eliciting
 packet (PADDING-bearing, submitted through `onPacketSent`) is still recorded in `sent`, counted
 in `bytesInFlight` and `WellFormed`, and its bytes are removed on ACK; it cannot be the lost
-ack-eliciting trigger of persistent congestion. A PTO expiry increments `ptoCount` and returns
+ack-eliciting trigger of persistent congestion. An ACK newly acknowledging only that
+non-ack-eliciting packet neither updates the RTT nor resets `ptoCount`. A PTO expiry increments
+`ptoCount` and returns
 `probe = true` while retaining packets, including when a loss time is still in the future; a
 loss-time expiry removes exactly the timed-out lost packets with `probe = false`. A
 persistent-congestion span strictly greater than three PTO bases collapses the congestion window
@@ -368,8 +516,7 @@ def ptoPcCases : List CheckCase :=
     { ranges := [{ low := 2, high := 2 }], ackDelay := 0, largestAcked := 2 }
   let nonAeAckExpected : AckOutcome :=
     { state :=
-        { rtt := { latestRtt := 500, smoothedRtt := 500, rttVar := 250,
-                   minRtt := some 500 }
+        { rtt := st0.rtt
           sent := []
           largestSent := some 2
           largestAcked := some 2

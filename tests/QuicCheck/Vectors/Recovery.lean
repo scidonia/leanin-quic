@@ -66,6 +66,28 @@ def rttCases : List CheckCase :=
     { latestRtt := 9000, smoothedRtt := 4625, rttVar := 2750, minRtt := some 4000 }
   let clampedRtt : RttState :=
     { latestRtt := 12000, smoothedRtt := 5000, rttVar := 3500, minRtt := some 4000 }
+  -- RFC 9002 §5.1 sample-gating fixtures: both the largest-acked condition and the
+  -- ack-eliciting condition determine whether a sample is taken and whose sentAt is used.
+  let gatePriorBase := RecoveryState.initial 1200 0 3
+  let gatePrior1 := gatePriorBase.onPacketSent 1 2_000 1200 true
+  let gatePrior2 := gatePrior1.onPacketSent 2 3_000 1200 true
+  let gatePriorAck1 : ReceivedAck :=
+    { ranges := [{ low := 2, high := 2 }], ackDelay := 0, largestAcked := 2 }
+  let gatePriorAck2 : ReceivedAck :=
+    { ranges := [{ low := 2, high := 2 }, { low := 1, high := 1 }],
+      ackDelay := 0, largestAcked := 2 }
+  let gateBase : RecoveryState := { RecoveryState.initial 1200 0 3 with rtt := s1 }
+  let gateNonAeSent := gateBase.onPacketSent 9 2_000 100 false
+  let gateNonAeAck : ReceivedAck :=
+    { ranges := [{ low := 9, high := 9 }], ackDelay := 0, largestAcked := 9 }
+  let gateAeSent := gateBase.onPacketSent 10 2_000 100 true
+  let gateAeAck : ReceivedAck :=
+    { ranges := [{ low := 10, high := 10 }], ackDelay := 0, largestAcked := 10 }
+  let gateMixedSent :=
+    (gateBase.onPacketSent 1 5_000 1200 true).onPacketSent 2 2_000 1200 false
+  let gateMixedAck : ReceivedAck :=
+    { ranges := [{ low := 2, high := 2 }, { low := 1, high := 1 }],
+      ackDelay := 0, largestAcked := 2 }
   [ checkEq "first/unconfirmed" firstExpected firstUnconfirmed
   , checkEq "first/confirmed-ignores-delay" firstExpected firstConfirmed
   , checkEq "ewma/unconfirmed"
@@ -101,6 +123,37 @@ def rttCases : List CheckCase :=
       , checkEq "onAck-clamped/acked" [1] (o.acked.map SentPacket.packetNumber)
       , checkEq "onAck-clamped/lost" [] o.lost
       ]) (convertSent.onAck 14000 clampAck true)
+  ++ checkAckCases "onAck/rtt-largest-acked-not-newly-acked" (fun o1 =>
+      [ checkEq "ack1/rtt"
+          { latestRtt := 1000, smoothedRtt := 1000, rttVar := 500, minRtt := some 1000 }
+          o1.state.rtt ]
+      ++ checkAckCases "onAck/rtt-largest-acked-not-newly-acked/ack2" (fun o2 =>
+          [ checkEq "ack2/rtt-unchanged" o1.state.rtt o2.state.rtt
+          , checkEq "ack2/acked" [1] (o2.acked.map SentPacket.packetNumber)
+          , checkEq "ack2/remaining" [] (o2.state.sent.map SentPacket.packetNumber)
+          , checkEq "ack2/bytesInFlight" 0 o2.state.congestion.bytesInFlight
+          , checkEq "ack2/cwnd" 14400 o2.state.congestion.cwnd
+          ]) (o1.state.onAck 5_000 gatePriorAck2 false))
+      (gatePrior2.onAck 4_000 gatePriorAck1 false)
+  ++ checkAckCases "onAck/rtt-non-ack-eliciting-only-unchanged" (fun o =>
+      [ checkEq "nonAe/rtt-unchanged" s1 o.state.rtt
+      , checkEq "nonAe/acked" [9] (o.acked.map SentPacket.packetNumber)
+      , checkEq "nonAe/bytesInFlight" 0 o.state.congestion.bytesInFlight
+      , checkEq "nonAe/cwnd" 12100 o.state.congestion.cwnd
+      ]) (gateNonAeSent.onAck 14_000 gateNonAeAck false)
+  ++ checkAckCases "onAck/rtt-ack-eliciting-control" (fun o =>
+      [ checkEq "control/rtt"
+          { latestRtt := 12000, smoothedRtt := 5000, rttVar := 3500, minRtt := some 4000 }
+          o.state.rtt
+      ]) (gateAeSent.onAck 14_000 gateAeAck false)
+  ++ checkAckCases "onAck/rtt-largest-non-ack-eliciting-samples-largest" (fun o =>
+      [ checkEq "mixed/rtt"
+          { latestRtt := 12000, smoothedRtt := 5000, rttVar := 3500, minRtt := some 4000 }
+          o.state.rtt
+      , checkEq "mixed/acked" [1, 2] (o.acked.map SentPacket.packetNumber)
+      , checkEq "mixed/bytesInFlight" 0 o.state.congestion.bytesInFlight
+      , checkEq "mixed/cwnd" 14400 o.state.congestion.cwnd
+      ]) (gateMixedSent.onAck 14_000 gateMixedAck false)
 
 /-- Loss packet- and time-threshold boundaries, ACK/lost partition, bytes in flight and refusals. -/
 def lossCases : List CheckCase :=
@@ -112,6 +165,9 @@ def lossCases : List CheckCase :=
     { packetNumber := 5, sentAt := 1_000_001, size := 1100, ackEliciting := true }
   let p2 : SentPacket :=
     { packetNumber := 2, sentAt := 1_000_000, size := 1200, ackEliciting := true }
+  -- p7 is the largest acknowledged packet and is non-ack-eliciting; p2 is a newly acknowledged
+  -- ack-eliciting packet. RFC 9002 §5.1 takes the sample from p7's sentAt (raw 4000), never from
+  -- p2's sentAt (which would yield raw 1_000_000).
   let p7 : SentPacket :=
     { packetNumber := 7, sentAt := 1_996_000, size := 900, ackEliciting := false }
   let p6 : SentPacket :=
@@ -216,7 +272,8 @@ def lossCases : List CheckCase :=
      , checkEq "nonAe/ptoDeadline" none nonAe.ptoDeadline
      ]
   ++ checkAckCases "ptoCount/non-ack-eliciting" (fun o =>
-      [ checkEq "ptoCount-preserved" 2 o.state.ptoCount
+      [ checkEq "nonAe/ack-rtt-unchanged" RttState.initial o.state.rtt
+      , checkEq "ptoCount-preserved" 2 o.state.ptoCount
       , checkEq "acked-packetNumbers" [3] (o.acked.map SentPacket.packetNumber)
       , checkEq "nonAe/ack-remaining-sent" [] o.state.sent
       , checkEq "nonAe/ack-bytesInFlight" 0 o.state.congestion.bytesInFlight

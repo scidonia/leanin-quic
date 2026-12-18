@@ -415,7 +415,7 @@ theorem RecoveryState.onAck_spec
         generalize hNA : RecoveryState.newlyAcked s.sent ack = NA
         generalize hSA : RecoveryState.sentAfterAck s.sent ack = SA
         generalize hRTT :
-            RecoveryState.ackRtt s NA now ack.ackDelay handshakeConfirmed = RTT
+            RecoveryState.ackRtt s NA ack.largestAcked now ack.ackDelay handshakeConfirmed = RTT
         generalize hLA : (some (match s.largestAcked with
             | none => ack.largestAcked
             | some a => max a ack.largestAcked)) = LA

@@ -9,6 +9,11 @@ congestion detection, NewReno congestion-control transitions and bytes-in-flight
 Every `Time` value is an explicit nanosecond value supplied by the caller; no function reads a
 clock, opens a socket or uses FFI. The decoded `ReceivedAck.ackDelay` is in microseconds and
 `RecoveryState.ackRtt` converts it to nanoseconds before calling the nanosecond RTT estimator.
+RTT sampling follows RFC 9002 §5.1: `RecoveryState.onAck` updates the estimator only when the
+newly acknowledged packets include the ACK's `largestAcked` packet and at least one newly
+acknowledged packet is ack-eliciting; the sample uses only the largest acknowledged packet's
+`sentAt`, and otherwise the estimator state is unchanged. An ACK newly acknowledging only
+non-ack-eliciting packets neither updates the RTT nor resets the PTO backoff count.
 
 `RecoveryState.sent` is the in-flight sent-packet list. Callers submit to `onPacketSent` only
 packets that enter flight per RFC 9002 §2/Appendix A.3: ack-eliciting packets and non-ack-eliciting
@@ -310,14 +315,6 @@ def RecoveryState.remainingNow (rtt : RttState) (largestAcked : Option Nat) (now
     (sent : List SentPacket) : List SentPacket :=
   sent.filter (fun p => !RecoveryState.isLostNow rtt largestAcked now p)
 
-/-- The packet with the maximum packet number in `ps`, if any. -/
-def RecoveryState.maxPacketNumber? : List SentPacket → Option SentPacket
-  | [] => none
-  | p :: ps =>
-      match RecoveryState.maxPacketNumber? ps with
-      | none => some p
-      | some q => if p.packetNumber ≥ q.packetNumber then some p else some q
-
 /-- Earliest loss time over the packets in `sent` whose packet numbers do not exceed
 `largestAcked`, or `none` when no packet is eligible. -/
 def RecoveryState.nextLossTime (rtt : RttState) (largestAcked : Option Nat)
@@ -334,17 +331,22 @@ def RecoveryState.nextLossTime (rtt : RttState) (largestAcked : Option Nat)
       | some a => some (min a t))
     none
 
-/-- RTT state after an ACK: update from the largest newly acknowledged packet, if any, using its
-send time and the decoded ACK delay; unchanged when no packet was newly acknowledged. `ackDelay`
-is microseconds (the decoded `ReceivedAck.ackDelay` value), converted to nanoseconds by
-multiplication by 1000 before calling `RttState.update`; `now` and `s.maxAckDelay` are
-nanoseconds. -/
-def RecoveryState.ackRtt (s : RecoveryState) (newlyAcked : List SentPacket) (now : Time)
-    (ackDelay : Time) (handshakeConfirmed : Bool) : RttState :=
-  match RecoveryState.maxPacketNumber? newlyAcked with
+/-- RTT state after an ACK, following RFC 9002 §5.1: update only when both conditions hold on
+`newlyAcked` — it contains a packet with `packetNumber = largestAcked` (the ACK newly
+acknowledges its largest acknowledged packet), and at least one newly acknowledged packet is
+ack-eliciting. When both hold, the sample uses only the largest acknowledged packet's `sentAt`
+and the decoded ACK delay; otherwise `s.rtt` is returned unchanged. `ackDelay` is microseconds
+(the decoded `ReceivedAck.ackDelay` value), converted to nanoseconds by multiplication by 1000
+before calling `RttState.update`; `now` and `s.maxAckDelay` are nanoseconds. -/
+def RecoveryState.ackRtt (s : RecoveryState) (newlyAcked : List SentPacket)
+    (largestAcked : Nat) (now : Time) (ackDelay : Time)
+    (handshakeConfirmed : Bool) : RttState :=
+  match newlyAcked.find? (fun p => p.packetNumber == largestAcked) with
   | none => s.rtt
   | some p =>
-      RttState.update s.rtt p.sentAt now (ackDelay * 1000) handshakeConfirmed s.maxAckDelay
+      if newlyAcked.any (fun q => q.ackEliciting) then
+        RttState.update s.rtt p.sentAt now (ackDelay * 1000) handshakeConfirmed s.maxAckDelay
+      else s.rtt
 
 /-- PTO deadline: the send time of the most recent ACK-eliciting in-flight packet plus the
 current PTO duration, or `none` when no ACK-eliciting packet is in flight. -/
@@ -377,13 +379,16 @@ structure TimeoutOutcome where
 
 Refuses `.ackForUnsentPacket` when nothing has been sent or `ack.largestAcked` exceeds
 `largestSent`. Otherwise the packets covered by the ACK ranges are removed, the RTT is updated
-from the largest newly acknowledged packet using `ack.ackDelay` (microseconds, passed unchanged
-to the microsecond-to-nanosecond `RecoveryState.ackRtt` boundary while `now` and `maxAckDelay`
-are nanoseconds), the congestion state is advanced for each newly acknowledged packet in sent
-order, loss is detected among the remaining packets by packet and
+per RFC 9002 §5.1 only when the newly acknowledged packets contain `ack.largestAcked` and at
+least one of them is ack-eliciting, sampling only the largest acknowledged packet's `sentAt`
+with `ack.ackDelay` (microseconds, passed unchanged to the microsecond-to-nanosecond
+`RecoveryState.ackRtt` boundary while `now` and `maxAckDelay` are nanoseconds); otherwise the
+estimator state is unchanged. The congestion state is advanced for each newly acknowledged
+packet in sent order, loss is detected among the remaining packets by packet and
 time threshold, the congestion state is advanced for lost packets, persistent congestion is
 detected over lost and remaining packets and collapses the window, the loss time is recomputed,
-and the PTO count resets when an ACK-eliciting packet was acknowledged. -/
+and the PTO count resets iff at least one newly acknowledged packet is ack-eliciting (an ACK
+newly acknowledging only non-ack-eliciting packets preserves `ptoCount`). -/
 def RecoveryState.onAck (s : RecoveryState) (now : Time) (ack : ReceivedAck)
     (handshakeConfirmed : Bool) : Except AckError AckOutcome :=
   match s.largestSent with
@@ -394,7 +399,8 @@ def RecoveryState.onAck (s : RecoveryState) (now : Time) (ack : ReceivedAck)
       else
         let newlyAcked := RecoveryState.newlyAcked s.sent ack
         let sentAfterAck := RecoveryState.sentAfterAck s.sent ack
-        let rtt' := RecoveryState.ackRtt s newlyAcked now ack.ackDelay handshakeConfirmed
+        let rtt' :=
+          RecoveryState.ackRtt s newlyAcked ack.largestAcked now ack.ackDelay handshakeConfirmed
         let largestAcked' :=
           some (match s.largestAcked with
             | none => ack.largestAcked
