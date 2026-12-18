@@ -20,7 +20,7 @@ which of the two ran.
 - `lake build` builds the `Quic` library: root module `Quic` plus every module under `Quic/`.
   Everything under `tests/` and `packages/` stays out of the default target.
 - The runnable check executable is not part of the default target: run
-  `nix develop "path:$PWD" -c lake exe quic-check` (140 groups, 2305 cases).
+  `nix develop "path:$PWD" -c lake exe quic-check` (169 groups, 2930 cases).
 - `lake build` and `quic-check` are coding and check evidence only: neither performs a packet
   exchange, handshake, operational connection, or peer behavior, and neither exercises a socket.
 - Status: the pure, FFI-free core delivers the Q1 wire core (variable-length integers,
@@ -32,16 +32,26 @@ which of the two ran.
   with its Appendix A.4 integrity vectors is deferred), the Q3 stream/flow core (stream IDs,
   sending and receiving state machines, flow-control accounting, receive-side stream-data
   reassembly with final-size consistency across FIN and RESET_STREAM, STREAM frame consumption
-  and production, and `MAX_STREAMS` credit), and the pure RFC 9001 TLS binding: the fakeable
+  and production, and `MAX_STREAMS` credit), the pure RFC 9001 TLS binding: the fakeable
   `Quic.Handshake` seam over a raw TLS 1.3 session and the `Quic.Tls` mapping of TLS phases to
   QUIC encryption levels and CRYPTO streams, the `quic_transport_parameters` extension (0x39),
   alerts and binding errors to CRYPTO_ERROR close codes, the cipher-suite allowlist and key
-  mapping, and the QUIC key-update rules, with 15 proof modules and 43 kernel-checked theorem
-  declarations under `Quic/Proof/` and the runnable `quic-check` executable under `tests/`
-  (140 groups, 2305 cases, including RFC 9001 Appendix A vectors, scripted fake-handshake cases,
-  and packet-protection and TLS-binding behavior contracts). The concrete `sc-tls-lean` session
-  adapter and driver, the connection engine (Q4), recovery (Q5), and the LeanIn carrier (Q6,
-  `packages/quic-leanin`) remain unbuilt and planned; HTTP/3 stays in `sc-http-lean`.
+  mapping, and the QUIC key-update rules, and connection support from Q4: connection-ID issue
+  and retirement with unique strictly increasing sequence numbers, active routing, active-only
+  stateless-reset token lookup, refusal to reuse a stateless-reset token across active and
+  retired entries (RFC 9000 §10.3) with retired entries retaining their issued token value as
+  history, and role-dependent transport-parameter validation over `Quic.TransportParams`
+  (client-forbidden server-only parameters, connection-ID correlations, and forbidden value
+  bounds), with 17 proof modules and 57 kernel-checked theorem declarations under `Quic/Proof/`
+  and the runnable `quic-check` executable under `tests/` (169 groups, 2930 cases, including
+  RFC 9001 Appendix A vectors, scripted fake-handshake cases, and packet-protection,
+  TLS-binding, and connection-support behavior contracts). The rest of the connection engine
+  (Q4: encryption levels, ACK ranges, close, idle timeout, and scripted exchange), the concrete
+  `sc-tls-lean` session adapter and driver, recovery (Q5), and the LeanIn carrier (Q6,
+  `packages/quic-leanin`) remain unbuilt and planned; HTTP/3 stays in `sc-http-lean`. The
+  `preferred_address` transport-parameter model omits the RFC 9000 §18.2 16-byte stateless reset
+  token field; full wire-level `preferred_address` support is deferred to a separate codec
+  repair.
 
 ## Proofs
 

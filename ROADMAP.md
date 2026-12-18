@@ -9,18 +9,26 @@ AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry with it
 integrity vectors is deferred), the Q3 stream/flow core (stream IDs, sending and receiving
 state machines, flow-control accounting, receive-side stream-data reassembly with final-size
 consistency across FIN and RESET_STREAM, STREAM frame consumption and production, and
-`MAX_STREAMS` credit), and the pure RFC 9001 TLS binding: the fakeable `Quic.Handshake` seam
-over a raw TLS 1.3 session and the `Quic.Tls` mapping of TLS phases to QUIC encryption levels
-and CRYPTO streams, the `quic_transport_parameters` extension (0x39), TLS alerts and binding
-errors to CRYPTO_ERROR close codes, the cipher-suite allowlist and key mapping, and the QUIC
-key-update rules, with 15 proof modules and 43 kernel-checked theorem declarations under
-`Quic/Proof/` plus the runnable `quic-check` executable (140 groups, 2305 cases, including
-RFC 9001 Appendix A vectors, scripted fake-handshake cases, and packet-protection and
-TLS-binding behavior contracts) under `tests/`. The concrete `sc-tls-lean` session adapter and
-driver, the connection engine (Q4), recovery (Q5), the LeanIn carrier (Q6,
-`packages/quic-leanin`) and HTTP/3 remain unbuilt and planned; HTTP/3 stays in
-`sc-http-lean`. This note records what building leanin-quic takes: what QUIC requires, what
-"verified" should mean here, how the pure core and the LeanIn carrier split, the support needed
+`MAX_STREAMS` credit), the pure RFC 9001 TLS binding: the fakeable `Quic.Handshake` seam over a
+raw TLS 1.3 session and the `Quic.Tls` mapping of TLS phases to QUIC encryption levels and
+CRYPTO streams, the `quic_transport_parameters` extension (0x39), TLS alerts and binding errors
+to CRYPTO_ERROR close codes, the cipher-suite allowlist and key mapping, and the QUIC key-update
+rules, and connection support from Q4: connection-ID issue and retirement with unique strictly
+increasing sequence numbers, active routing, active-only stateless-reset token lookup, refusal
+to reuse a stateless-reset token across active and retired entries (RFC 9000 §10.3) with retired
+entries retaining their issued token value as history, and role-dependent transport-parameter
+validation over `Quic.TransportParams` (client-forbidden server-only parameters, connection-ID
+correlations, and forbidden value bounds), with 17 proof modules and 57 kernel-checked theorem
+declarations under `Quic/Proof/` plus the runnable `quic-check` executable (169 groups, 2930
+cases, including RFC 9001 Appendix A vectors, scripted fake-handshake cases, and
+packet-protection, TLS-binding, and connection-support behavior contracts) under `tests/`. The
+rest of the connection engine (Q4: encryption levels, ACK ranges, close, idle timeout, and
+scripted exchange), the concrete `sc-tls-lean` session adapter and driver, recovery (Q5), the
+LeanIn carrier (Q6, `packages/quic-leanin`) and HTTP/3 remain unbuilt and planned; HTTP/3 stays
+in `sc-http-lean`. The `preferred_address` transport-parameter model omits the RFC 9000 §18.2
+16-byte stateless reset token field; full wire-level `preferred_address` support is deferred to
+a separate codec repair. This note records what building leanin-quic takes: what QUIC requires,
+what "verified" should mean here, how the pure core and the LeanIn carrier split, the support needed
 from sibling repositories, and a proposed order of work.
 
 Revisions this note was measured against:
@@ -193,7 +201,9 @@ each arriving with its own vectors and theorems:
 - `Quic.Error`: typed connection, stream, transport, crypto and codec refusals, each naming the
   layer that produced it.
 - `Quic.Varint`, `Quic.Packet`, `Quic.Frame`, `Quic.TransportParams`: wire syntax and typed
-  codecs; no I/O.
+  codecs; no I/O. The `preferred_address` transport-parameter model omits the RFC 9000 §18.2
+  16-byte stateless reset token field; full wire-level `preferred_address` support is deferred
+  to a separate codec repair.
 - `Quic.Crypto`, `Quic.Keys`, `Quic.Protection`: the caller-supplied primitive interface
   (`CryptoPrimitives`: `hkdfExtract`, `hkdfExpandLabel`, `aeadSeal`, `aeadOpen`, `headerMask`)
   and `AeadAlgorithm` sizes and usage limits for AES-128-GCM and ChaCha20-Poly1305; the
@@ -207,15 +217,21 @@ each arriving with its own vectors and theorems:
 - `Quic.Stream`: stream ID allocation, sending/receiving state machines, receive-side
   reassembly and final-size consistency, STREAM frame consumption and production, per-stream and
   connection flow control, `MAX_STREAMS` credit, reset and stop-sending decisions.
-- `Quic.Connection` (planned): the pure engine. Its boundary is an event/action step function —
-  events are received datagrams, timer expiries, a TLS handshake result, and caller requests;
-  actions are datagrams to send, timers to arm, stream events to deliver, and a connection
-  close. Time is an explicit input value, never read. TLS is behind the delivered
-  `Quic.Handshake` interface over a raw TLS 1.3 handshake session: feed handshake message
-  bytes, take outgoing messages in TLS phase order, receive exported traffic secrets, exchange
-  one opaque application-extension payload, and read ALPN and alerts. The interface names TLS
-  phases, not QUIC encryption levels; the concrete session comes from `sc-tls-lean`, driven by
-  the adapter, and tests use a fake.
+- `Quic.Connection` (in progress): the pure engine. Its connection-support modules are
+  delivered: `Quic.Connection.Ids` manages connection-ID issue and retirement with unique
+  strictly increasing sequence numbers, active routing, active-only stateless-reset token
+  lookup, refusal to reuse a stateless-reset token across active and retired entries (RFC 9000
+  §10.3), and retired-entry token history; `Quic.Connection.Params` validates transport
+  parameters against role-dependent rules, connection-ID correlations, and forbidden values
+  over `Quic.TransportParams`. The engine's boundary is an event/action step function — events
+  are received datagrams, timer expiries, a TLS handshake result, and caller requests; actions
+  are datagrams to send, timers to arm, stream events to deliver, and a connection close. Time
+  is an explicit input value, never read. TLS is behind the delivered `Quic.Handshake`
+  interface over a raw TLS 1.3 handshake session: feed handshake message bytes, take outgoing
+  messages in TLS phase order, receive exported traffic secrets, exchange one opaque
+  application-extension payload, and read ALPN and alerts. The interface names TLS phases, not
+  QUIC encryption levels; the concrete session comes from `sc-tls-lean`, driven by the adapter,
+  and tests use a fake.
 - `Quic.Handshake` (delivered): the fakeable pure seam over a raw TLS 1.3 handshake session,
   naming TLS phases (`plaintext`, `early`, `handshake`, `application`) rather than QUIC
   encryption levels, with phase-tagged outputs, exported traffic secrets, completion data
@@ -476,13 +492,21 @@ Items can overlap once their interfaces are fixed; the first three are the risk-
 | Q1 | Pure wire layer: varint, packet headers, packet-number encoding/reconstruction, frame and transport-parameter codecs; canonical-form and totality theorems; RFC vectors | S0 | Assurance |
 | Q2 | Packet protection: initial secrets, key schedule, nonce, AEAD/header protection over the crypto seam, key update; RFC 9001 Appendix A vectors; nonce and key-phase theorems | Q1, E1 | Assurance |
 | Q3 | Stream and flow-control machine: IDs, send/receive states, FIN/reset/stop-sending, `MAX_*` credit; transition-safety and no-overrun theorems | Q1 | Assurance |
-| Q4 | Connection engine: connection state over encryption levels and the delivered `Quic.Handshake`/`Quic.Tls` binding, ACK ranges, connection IDs, close, idle timeout, transport-parameter validation; deterministic scripted-exchange simulation against an independent scripted peer | E0, Q2, Q3 | Assurance |
+| Q4 | Connection engine: connection state over encryption levels and the delivered `Quic.Handshake`/`Quic.Tls` binding, ACK ranges, connection IDs (`Quic.Connection.Ids` delivered), close, idle timeout, transport-parameter validation (`Quic.Connection.Params` delivered); deterministic scripted-exchange simulation against an independent scripted peer. The connection engine itself remains unbuilt | E0, Q2, Q3 | Assurance |
 | Q5 | Recovery: RTT, loss detection, PTO, NewReno, anti-amplification; invariants plus a deterministic loss/reorder/time simulation | Q4 | Assurance |
 | Q6 | LeanIn carrier `packages/quic-leanin`: UDP loop, demux, timers, stream handles, connect and close; loopback exchange against an independent QUIC peer; owner-lane and deadline checks | Q4, Q5, LeanIn v0.24.0 | Assurance |
 | H1 | HTTP/3 core in `sc-http-lean`: `Http.H3` framing, control stream, QPACK over an in-memory stream seam; vectors and malformed-input checks | stream seam agreed | Assurance |
 | H2 | H3 client adapter over `leanin-quic`; loopback interop with `nghttp3`/curl; H3 over LeanIn carrier | Q6, H1 | Assurance |
 | L1 | Server-side connection accept in the carrier (demux on one bound endpoint), server TLS role | Q6, E0 | Assurance |
 | X1+ | Optional extensions, each its own item: 0-RTT, connection migration and path validation, ECN, Retry/token and stateless reset, QUIC v2, datagrams, H3 server and extended CONNECT | core | as scoped |
+
+Codec-repair follow-up (separate): the `preferred_address` transport-parameter model in
+`Quic.TransportParams` omits the RFC 9000 §18.2 16-byte stateless reset token field. A separate
+repair adds the 16-byte `statelessResetToken` field to `PreferredAddress`, encodes it after the
+connection ID, decodes a required trailing 16-byte token with exact end-of-value parsing,
+extends `validPreferredAddress`/`preferredAddressError`, and updates the codec vectors,
+contracts and proofs together with the downstream `Quic.Connection.Params` structural
+description, vectors, contracts and proof.
 
 Gate shape follows the sibling repositories: pure checks and kernel-checked theorem modules run
 through `nix develop "path:$PWD" -c ...`; behavior is shown with loopback peers the check starts

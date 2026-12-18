@@ -11,6 +11,8 @@ import Quic.TransportParams
 import Quic.Crypto
 import Quic.Keys
 import Quic.Protection
+import Quic.Connection.Ids
+import Quic.Connection.Params
 import Quic.Proof.Varint
 import Quic.Proof.PacketNumber
 import Quic.Proof.Crypto
@@ -31,6 +33,9 @@ import Quic.Proof.Handshake
 
 import Quic.Tls
 import Quic.Proof.Tls
+
+import Quic.Proof.ConnectionIds
+import Quic.Proof.ConnectionParams
 
 /-!
 # `Quic`
