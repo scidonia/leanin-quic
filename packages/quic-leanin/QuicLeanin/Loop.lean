@@ -479,16 +479,22 @@ private def Control.failAll (control : Control)
 private def Control.registerStreamLocal (control : Control) (sid : Quic.StreamId) :
     IO StreamLocal := do
   let streamLocal ← StreamLocal.new
-  let codes ← control.state.atomically do
+  let (codes, stopped, connectionClosed) ← control.state.atomically do
     let state ← get
     let streams := state.streams
     set { state with
       streams := { streams with locals := streams.locals ++ [(sid, streamLocal)] } }
-    pure (streams.terminal? sid)
-  match codes with
-  | some (.reset code) => streamLocal.markReset code
-  | some (.stopped code) => streamLocal.markStopped code
-  | _ => pure ()
+    pure (streams.terminal? sid, state.stopped,
+      state.observation.status == .closing || state.observation.status == .closed)
+  if stopped then
+    streamLocal.markClosed
+  else if connectionClosed then
+    streamLocal.markConnectionClosed
+  else
+    match codes with
+    | some (.reset code) => streamLocal.markReset code
+    | some (.stopped code) => streamLocal.markStopped code
+    | _ => pure ()
   pure streamLocal
 
 private def Control.streamTerminal (control : Control) (sid : Quic.StreamId) :
@@ -850,6 +856,7 @@ private def ServerControl.deactivateConnection (control : ServerControl) (connId
               (fun e => { e with
                             active := false
                             establishedWaiters := []
+                            closedWaiters := []
                             streams := ({} : StreamSideState) })
               state.connections }
           pure
@@ -942,21 +949,27 @@ private def ServerControl.registerStreamLocal (control : ServerControl) (connId 
   let result ← control.state.atomically do
     let state ← get
     match state.connections.find? (fun (id, _) => id == connId) with
-    | none => pure (none : Option (Option ReadResult))
+    | none => pure (none : Option (Option ReadResult × Bool × Bool))
     | some (_, entry) =>
         let streams := entry.streams
         set { state with
           connections := updateServerStreams connId
             (fun s => { s with locals := s.locals ++ [(sid, streamLocal)] })
             state.connections }
-        pure (some (streams.terminal? sid))
+        pure (some (streams.terminal? sid, !entry.active || state.stopped,
+          entry.observation.status == .closing || entry.observation.status == .closed))
   match result with
   | none => pure none
-  | some codes =>
-      match codes with
-      | some (.reset code) => streamLocal.markReset code
-      | some (.stopped code) => streamLocal.markStopped code
-      | _ => pure ()
+  | some (codes, stopped, connectionClosed) =>
+      if stopped then
+        streamLocal.markClosed
+      else if connectionClosed then
+        streamLocal.markConnectionClosed
+      else
+        match codes with
+        | some (.reset code) => streamLocal.markReset code
+        | some (.stopped code) => streamLocal.markStopped code
+        | _ => pure ()
       pure (some streamLocal)
 
 private def ServerControl.streamTerminal (control : ServerControl) (connId : Nat)
@@ -1906,7 +1919,8 @@ private partial def processServerCommands {S : Type} (rt : ServerLoopRuntime S)
           let push ← sharedPushE
           match connections.find? (fun conn => conn.id == connId) with
           | none =>
-              liftIO (LeanIn.Task.Join.resolveFirst reply push (.error .handleClosed))
+              let error ← liftIO (rt.control.missingConnectionError connId)
+              liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
               processServerCommands rt connections nextId rest
           | some _ =>
               let deactivated ← liftIO (rt.control.deactivateConnection connId)
@@ -2457,7 +2471,12 @@ def startClientCarrier {S : Type} (config : ClientConfig S)
         match ← captureNet (LeanIn.Net.Udp.PinnedClient.«open» config.bindAddr) with
         | .ok client => pure (Endpoint.pinnedClient client)
         | .error error => throw (.transport error)
-  let address ← liftIOEndpoint endpoint.localAddr
+  let address ←
+    try
+      liftIOEndpoint endpoint.localAddr
+    catch error =>
+      let _ ← captureNet endpoint.close
+      throw (error : CarrierError)
   let (driver, effects) ←
     match Driver.create config.engineConfig config.crypto config.handshake
         (some config.remoteAddr) with
@@ -2811,7 +2830,12 @@ def startServerCarrier {S : Type} (config : ServerConfig S)
         match ← captureNet (LeanIn.Net.Udp.PinnedClient.«open» config.bindAddr) with
         | .ok client => pure (Endpoint.pinnedClient client)
         | .error error => throw (.transport error)
-  let address ← liftIOEndpoint endpoint.localAddr
+  let address ←
+    try
+      liftIOEndpoint endpoint.localAddr
+    catch error =>
+      let _ ← captureNet endpoint.close
+      throw (error : CarrierError)
   let control ← liftIO ServerControl.new
   let rt : ServerLoopRuntime S :=
     { crypto := config.crypto
