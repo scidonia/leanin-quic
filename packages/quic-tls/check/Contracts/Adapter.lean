@@ -300,81 +300,6 @@ private def serverConfig (caFile : String) : QuicTls.Config :=
     host := ""
     caFile := some caFile }
 
-private def credentialRefusalCase : IO (Except String Unit) := guardAction do
-  let ca ← requireEnv "QUIC_TLS_CA"
-  let clientCert ← requireEnv "QUIC_TLS_CLIENT_CERT"
-  let clientKey ← requireEnv "QUIC_TLS_CLIENT_KEY"
-  let clientBadCert ← requireEnv "QUIC_TLS_CLIENT_BAD_CERT"
-  let clientBadKey ← requireEnv "QUIC_TLS_CLIENT_BAD_KEY"
-  let serverCert ← requireEnv "QUIC_TLS_SERVER_CERT"
-  let serverKey ← requireEnv "QUIC_TLS_SERVER_KEY"
-  let serverBadCert ← requireEnv "QUIC_TLS_SERVER_BAD_CERT"
-  let serverBadKey ← requireEnv "QUIC_TLS_SERVER_BAD_KEY"
-  let clientBase := clientConfig ca
-  let serverBase := serverConfig ca
-  let checks : List (String × QuicTls.Config × QuicTls.Error) :=
-    [ ("client one-sided identity (certificate without key)",
-        { clientBase with clientCertFile := some clientCert },
-        .native (.refused .setup none)),
-      ("client malformed certificate",
-        { clientBase with
-            clientCertFile := some clientBadCert
-            clientKeyFile := some clientKey },
-        .native (.refused .clientCertificate none)),
-      ("client malformed private key",
-        { clientBase with
-            clientCertFile := some clientCert
-            clientKeyFile := some clientBadKey },
-        .native (.refused .clientKey none)),
-      ("client certificate with mismatched valid private key",
-        { clientBase with
-            clientCertFile := some clientCert
-            clientKeyFile := some serverKey },
-        .native (.refused .clientKeyCheck none)),
-      ("client role carrying server credentials",
-        { clientBase with
-            serverCertFile := some serverCert
-            serverKeyFile := some serverKey },
-        .native (.refused .setup none)),
-      ("server one-sided identity (certificate without key)",
-        { serverBase with serverCertFile := some serverCert },
-        .native (.refused .setup none)),
-      ("server malformed certificate",
-        { serverBase with
-            serverCertFile := some serverBadCert
-            serverKeyFile := some serverKey },
-        .native .serverCertificate),
-      ("server malformed private key",
-        { serverBase with
-            serverCertFile := some serverCert
-            serverKeyFile := some serverBadKey },
-        .native .serverKey),
-      ("server certificate with mismatched valid private key",
-        { serverBase with
-            serverCertFile := some serverCert
-            serverKeyFile := some clientKey },
-        .native .serverKeyCheck),
-      ("server role carrying client credentials",
-        { serverBase with
-            clientCertFile := some clientCert
-            clientKeyFile := some clientKey },
-        .native (.refused .setup none)) ]
-  for (label, config, expected) in checks do
-    match ← adapter.start config with
-    | .ok (session, _) =>
-        adapter.free session
-        throw (IO.userError s!"{label}: expected {describeError expected}, observed ok")
-    | .error observed =>
-        if observed != expected then
-          throw (IO.userError s!"{label}: expected {describeError expected}, observed {describeError observed}")
-        if Error.toTlsError observed != (none : Option Quic.TlsError) then
-          throw (IO.userError s!"{label}: toTlsError was {reprStr (Error.toTlsError observed)}, expected none")
-        if Error.toHandshakeError observed != (none : Option Quic.HandshakeError) then
-          throw (IO.userError s!"{label}: toHandshakeError was {reprStr (Error.toHandshakeError observed)}, expected none")
-        if Error.closeCode observed != (none : Option Nat) then
-          throw (IO.userError s!"{label}: closeCode was {reprStr (Error.closeCode observed)}, expected none")
-  pure (.ok ())
-
 private def setupPeerDeadline : Std.Time.Millisecond.Offset := 10000
 private def setupSocketChunk : UInt64 := 65536
 
@@ -549,27 +474,6 @@ private partial def collectSetupReports (wire : SetupWire) (reports : List (Stri
       else
         throw (IO.userError s!"the setup peer sent an unexpected frame kind '{frame.kind}'")
 
-private def setupControlCase : IO (Except String Unit) := guardAction do
-  withinSetupWirePort "QUIC_TLS_PEER_PORT_SETUP_CONTROL" fun wire => do
-    setupWireSend wire 'F' 0 ByteArray.empty
-    let reports ← collectSetupReports wire [] 4096
-    match setupReportFirst reports "role" with
-    | some "server" => pure ()
-    | other =>
-        throw (IO.userError s!"setup-control peer: unexpected role report {reprStr other}")
-    let rxMessages := setupReportAll reports "rx_msg"
-    if !rxMessages.isEmpty then
-      throw (IO.userError s!"setup-control peer received subject messages: {reprStr rxMessages}")
-    for phase in [0, 1, 2, 3] do
-      let key := s!"rx_bytes_{phase}"
-      match setupReportFirst reports key with
-      | none => throw (IO.userError s!"setup-control peer report has no {key}")
-      | some value =>
-          if !value.isEmpty then
-            throw (IO.userError s!"setup-control peer received nonempty {key}: {value}")
-    pure ()
-  pure (.ok ())
-
 private def setupPhaseTag : Quic.TlsPhase → UInt8
   | .plaintext => 0
   | .early => 1
@@ -593,6 +497,109 @@ private def sendSetupOutputs (wire : SetupWire) (events : List Quic.HandshakeEve
         if !bytes.isEmpty then
           setupWireSend wire 'M' (setupPhaseTag phase) (setupBytesOf bytes)
     | _ => pure ()
+
+private def credentialRefusalAndControlCase : IO (Except String Unit) := guardAction do
+  let ca ← requireEnv "QUIC_TLS_CA"
+  let clientCert ← requireEnv "QUIC_TLS_CLIENT_CERT"
+  let clientKey ← requireEnv "QUIC_TLS_CLIENT_KEY"
+  let clientBadCert ← requireEnv "QUIC_TLS_CLIENT_BAD_CERT"
+  let clientBadKey ← requireEnv "QUIC_TLS_CLIENT_BAD_KEY"
+  let serverCert ← requireEnv "QUIC_TLS_SERVER_CERT"
+  let serverKey ← requireEnv "QUIC_TLS_SERVER_KEY"
+  let serverBadCert ← requireEnv "QUIC_TLS_SERVER_BAD_CERT"
+  let serverBadKey ← requireEnv "QUIC_TLS_SERVER_BAD_KEY"
+  let clientBase := clientConfig ca
+  let serverBase := serverConfig ca
+  let checks : List (String × QuicTls.Config × QuicTls.Error) :=
+    [ ("client one-sided identity (certificate without key)",
+        { clientBase with clientCertFile := some clientCert },
+        .native (.refused .setup none)),
+      ("client malformed certificate",
+        { clientBase with
+            clientCertFile := some clientBadCert
+            clientKeyFile := some clientKey },
+        .native (.refused .clientCertificate none)),
+      ("client malformed private key",
+        { clientBase with
+            clientCertFile := some clientCert
+            clientKeyFile := some clientBadKey },
+        .native (.refused .clientKey none)),
+      ("client certificate with mismatched valid private key",
+        { clientBase with
+            clientCertFile := some clientCert
+            clientKeyFile := some serverKey },
+        .native (.refused .clientKeyCheck none)),
+      ("client role carrying server credentials",
+        { clientBase with
+            serverCertFile := some serverCert
+            serverKeyFile := some serverKey },
+        .native (.refused .setup none)),
+      ("server one-sided identity (certificate without key)",
+        { serverBase with serverCertFile := some serverCert },
+        .native (.refused .setup none)),
+      ("server malformed certificate",
+        { serverBase with
+            serverCertFile := some serverBadCert
+            serverKeyFile := some serverKey },
+        .native .serverCertificate),
+      ("server malformed private key",
+        { serverBase with
+            serverCertFile := some serverCert
+            serverKeyFile := some serverBadKey },
+        .native .serverKey),
+      ("server certificate with mismatched valid private key",
+        { serverBase with
+            serverCertFile := some serverCert
+            serverKeyFile := some clientKey },
+        .native .serverKeyCheck),
+      ("server role carrying client credentials",
+        { serverBase with
+            clientCertFile := some clientCert
+            clientKeyFile := some clientKey },
+        .native (.refused .setup none)) ]
+  withinSetupWirePort "QUIC_TLS_PEER_PORT_SETUP_CONTROL" fun wire => do
+    let failures ← IO.mkRef ([] : List String)
+    let recordFailure (message : String) : IO Unit := do
+      let current ← failures.get
+      failures.set (current ++ [message])
+    for (label, config, expected) in checks do
+      match ← adapter.start config with
+      | .ok (session, events) =>
+          try
+            sendSetupOutputs wire events
+          finally
+            adapter.free session
+          recordFailure s!"{label}: expected {describeError expected}, observed ok"
+      | .error observed =>
+          if observed != expected then
+            recordFailure s!"{label}: expected {describeError expected}, observed {describeError observed}"
+          if Error.toTlsError observed != (none : Option Quic.TlsError) then
+            recordFailure s!"{label}: toTlsError was {reprStr (Error.toTlsError observed)}, expected none"
+          if Error.toHandshakeError observed != (none : Option Quic.HandshakeError) then
+            recordFailure s!"{label}: toHandshakeError was {reprStr (Error.toHandshakeError observed)}, expected none"
+          if Error.closeCode observed != (none : Option Nat) then
+            recordFailure s!"{label}: closeCode was {reprStr (Error.closeCode observed)}, expected none"
+    setupWireSend wire 'F' 0 ByteArray.empty
+    let reports ← collectSetupReports wire [] 4096
+    match setupReportFirst reports "role" with
+    | some "server" => pure ()
+    | other =>
+        recordFailure s!"setup-control peer: unexpected role report {reprStr other}"
+    let rxMessages := setupReportAll reports "rx_msg"
+    if !rxMessages.isEmpty then
+      recordFailure s!"setup-control peer received subject messages: {reprStr rxMessages}"
+    for phase in [0, 1, 2, 3] do
+      let key := s!"rx_bytes_{phase}"
+      match setupReportFirst reports key with
+      | none => recordFailure s!"setup-control peer report has no {key}"
+      | some value =>
+          if !value.isEmpty then
+            recordFailure s!"setup-control peer received nonempty {key}: {value}"
+    let recorded ← failures.get
+    match recorded with
+    | [] => pure ()
+    | first :: _ => throw (IO.userError first)
+  pure (.ok ())
 
 private def setupCompleteEvents (events : List Quic.HandshakeEvent) :
     List Quic.HandshakeComplete :=
@@ -771,10 +778,8 @@ def groups : List CheckGroup :=
     { name := "contract/tls-adp3"
       cases := []
       ioCases :=
-        [ checkIO "client and server credential refusals are typed native errors with no close code"
-            credentialRefusalCase,
-          checkIO "setup-control peer receives zero subject messages and bytes at every phase"
-            setupControlCase,
+        [ checkIO "client and server credential refusals are typed native errors with no close code and send no bytes over the setup-control connection"
+            credentialRefusalAndControlCase,
           checkIO "valid client identity pair completes against the setup-affirmative peer"
             setupAffirmativeCase,
           checkIO "valid server identity pair starts, aborts, and frees cleanly"

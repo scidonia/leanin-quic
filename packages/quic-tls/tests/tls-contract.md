@@ -296,7 +296,7 @@ package with the adapter package present.
 - **Boundary**: public `QuicTls.Adapter`/`QuicTls.adapter` `start` with client/server credential
   configurations (`clientCertFile`/`clientKeyFile`, `serverCertFile`/`serverKeyFile`, `caFile`,
   role) and `QuicTls.Error` projections (`toTlsError`, `toHandshakeError`, `closeCode`); observed
-  against the setup-control peer's zero-byte reports and the same-run setup-affirmative peer
+  over one connection to the setup-control peer and against the same-run setup-affirmative peer
   control through `QUIC_TLS_PEER_PORT_SETUP_CONTROL` and
   `QUIC_TLS_PEER_PORT_SETUP_AFFIRMATIVE`.
 - **Observable outcome**: every credential refusal returns `.error` from `adapter.start` with no
@@ -314,13 +314,19 @@ package with the adapter package present.
   server malformed key (valid server certificate with `QUIC_TLS_SERVER_BAD_KEY`) returns
   `.native .serverKey`; server valid certificate with mismatched valid key
   (`QUIC_TLS_CLIENT_KEY`) returns `.native .serverKeyCheck`; and server role carrying client
-  identity fields returns `.native (.refused .setup none)`. The setup-control peer receives zero
-  subject messages and zero bytes at every phase after the refused cases (`rx_msg` empty and
-  `rx_bytes_0..3` empty). A same-run affirmative control connects a valid client identity-pair
-  session to the setup-affirmative peer and asserts the peer reports nonempty received messages
-  including ClientHello type 1 and verified client certificate, proving the zero-byte detector
-  detects messages when present, while the valid client identity pair starts and completes; a
-  valid server identity pair starts, aborts returning `.ok []`, and frees cleanly.
+  identity fields returns `.native (.refused .setup none)`. Every refused `adapter.start` call is
+  exercised on one connection to the setup-control peer: if a refused configuration unexpectedly
+  returns `.ok (session, events)`, that session's output events are sent to the same peer as
+  framed `M` messages with their phase tags before the session is freed and the case fails, so
+  the peer's raw-byte detector observes the accidental output; after all refused starts the
+  turn-end frame is sent over that same connection and the reports must show `role = server`, no
+  `rx_msg` entries, and present-empty `rx_bytes_0`, `rx_bytes_1`, `rx_bytes_2`, and
+  `rx_bytes_3`. A same-run affirmative control connects a valid client identity-pair session to
+  the setup-affirmative peer and asserts the peer reports nonempty received messages including
+  ClientHello type 1, nonempty `rx_bytes_0` and `rx_bytes_2`, and present and verified client
+  certificate, proving the zero-byte detector detects messages when present, while the valid
+  client identity pair starts and completes; a valid server identity pair starts, aborts
+  returning `.ok []`, and frees cleanly.
 - **Focused command**:
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && bash tests/peer-exchange.sh --group contract/tls-adp3'
