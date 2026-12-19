@@ -3,9 +3,9 @@
 ## Toolchain
 
 `lean-toolchain` pins `leanprover/lean4:v4.35.0`; `flake.nix` provides that exact release in the
-dev shell, with a C compiler, OpenSSL, libuv and pkg-config for the bridge and carrier work that
-will need them. Run every command that needs the toolchain through the flake, never an activated
-shell or `direnv`:
+dev shell, with a C compiler, OpenSSL, libuv and pkg-config for the crypto FFI adapter and the
+TLS bridge and carrier work; the pure library build needs none of them. Run every command that
+needs the toolchain through the flake, never an activated shell or `direnv`:
 
 ```bash
 nix develop "path:$PWD" -c lake build
@@ -21,24 +21,35 @@ which of the two ran.
   Everything under `tests/` and `packages/` stays out of the default target.
 - The runnable check executable is not part of the default target: run
   `nix develop "path:$PWD" -c lake exe quic-check` (241 groups, 8011 cases).
+- `packages/quic-crypto` is a separate Lake package that requires the root `quic` package and
+  pins `sc-crypto-ffi` v0.2.0 (git rev `8541e02454cc9202f4bc681607d2ef726efc6662`, subdir
+  `packages/sc-crypto-ffi`): build and check it with
+  `nix develop "path:$PWD" -c bash -c 'cd packages/quic-crypto && lake build && lake exe quic-crypto-check'`
+  (457 cases in 26 groups; the executable links OpenSSL with `-lcrypto`). The root `Quic`
+  library and root `lakefile.lean` remain FFI-free and never require the package or `ScCrypto`.
+  The package's contract checks are `bash packages/quic-crypto/tests/contract-package.sh` (PKG1:
+  pinned manifest, offline fixture bundle, fresh package build and check) and
+  `bash packages/quic-crypto/tests/contract-root-ffi-free.sh` (FFI1: root paths unchanged and
+  free of FFI imports or `@[extern]`).
 - `lake build` and `quic-check` are coding and check evidence only: neither performs an
   operational connection or exercises a socket; the pure engine's scripted peer exchanges are
-  in-memory value checks, not a live peer or network.
+  in-memory value checks, not a live peer or network. The package build and `quic-crypto-check`
+  are likewise vector and contract evidence, not live TLS or network behavior.
 - Status: the pure, FFI-free core delivers the Q1 wire core (variable-length integers,
   packet-number encoding and reconstruction, long and short packet headers, frames, transport
   parameters), the Q2 packet-protection layer (caller-supplied crypto primitive interface,
   initial-secret and TLS-secret key schedule, nonce construction, AEAD seal/open, header
   protection, key update, and key-phase and usage limits for AES-128-GCM and
-  ChaCha20-Poly1305; AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry
-  with its Appendix A.4 integrity vectors is deferred), the Q3 stream/flow core (stream IDs,
-  sending and receiving state machines, flow-control accounting, receive-side stream-data
-  reassembly with final-size consistency across FIN and RESET_STREAM, STREAM frame consumption
-  and production, and `MAX_STREAMS` credit), the pure RFC 9001 TLS binding: the fakeable
-  `Quic.Handshake` seam over a raw TLS 1.3 session and the `Quic.Tls` mapping of TLS phases to
-  QUIC encryption levels and CRYPTO streams, the `quic_transport_parameters` extension (0x39),
-  alerts and binding errors to CRYPTO_ERROR close codes, the cipher-suite allowlist and key
-  mapping, and the QUIC key-update rules, connection support from Q4: connection-ID issue and
-  retirement with unique strictly increasing sequence numbers, active routing, active-only
+  ChaCha20-Poly1305; the core's AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384,
+  and Retry with its Appendix A.4 integrity vectors is deferred), the Q3 stream/flow core
+  (stream IDs, sending and receiving state machines, flow-control accounting, receive-side
+  stream-data reassembly with final-size consistency across FIN and RESET_STREAM, STREAM frame
+  consumption and production, and `MAX_STREAMS` credit), the pure RFC 9001 TLS binding: the
+  fakeable `Quic.Handshake` seam over a raw TLS 1.3 session and the `Quic.Tls` mapping of TLS
+  phases to QUIC encryption levels and CRYPTO streams, the `quic_transport_parameters` extension
+  (0x39), alerts and binding errors to CRYPTO_ERROR close codes, the cipher-suite allowlist and
+  key mapping, and the QUIC key-update rules, connection support from Q4: connection-ID issue
+  and retirement with unique strictly increasing sequence numbers, active routing, active-only
   stateless-reset token lookup, refusal to reuse a stateless-reset token across active and
   retired entries (RFC 9000 §10.3) with retired entries retaining their issued token value as
   history, and role-dependent transport-parameter validation over `Quic.TransportParams`
@@ -59,11 +70,15 @@ which of the two ran.
   Appendix A vectors, scripted fake-handshake cases, and packet-protection, TLS-binding,
   connection-support, recovery, and connection-engine behavior contracts). The engine decides
   and returns actions (datagrams to send, timers to arm, stream events, and connection close);
-  it never performs IO, reads a clock, or opens a socket. The concrete `sc-tls-lean` session
-  adapter and driver, the crypto FFI adapter, the LeanIn carrier (Q6, `packages/quic-leanin`),
-  and HTTP/3 (in `sc-http-lean`) remain unbuilt and planned; Retry, AES-256-GCM and
-  `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and socket
-  behavior remain deferred. The
+  it never performs IO, reads a clock, or opens a socket. The delivered crypto FFI adapter
+  (`packages/quic-crypto`, over pinned `sc-crypto-ffi` v0.2.0) supplies a concrete
+  `Quic.CryptoPrimitives` plus raw HKDF, AEAD (AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305),
+  AES-ECB/ChaCha20 header-protection blocks and OS random bytes; AES-256-GCM is on the package
+  raw surface only, while the core's `CryptoPrimitives` interface maps AES-128-GCM and
+  ChaCha20-Poly1305. The concrete `sc-tls-lean` session adapter and driver, the LeanIn carrier
+  (Q6, `packages/quic-leanin`), and HTTP/3 (in `sc-http-lean`) remain unbuilt and planned;
+  Retry, pure-core AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and
+  path validation, and socket behavior remain deferred. The
   `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
   reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 
@@ -76,14 +91,15 @@ which of the two ran.
 - Every delivered theorem carries a non-triviality witness and an axiom report
   (`#print axioms`). Proofs about crypto primitives rest on the stated primitive interface; the
   primitive's byte-level behavior is pinned by known-answer vectors, not by a proof of OpenSSL.
-- The pure core imports no `LeanIn` and no `Std.Async`, reads no clock, and opens no socket.
-  Time, datagrams, and timers reach the core as explicit inputs; the carrier performs the effects.
+- The pure core imports no `ScCrypto`, `LeanIn`, or `Std.Async`, uses no `@[extern]`, reads no
+  clock, and opens no socket. Time, datagrams, and timers reach the core as explicit inputs; the
+  carrier performs the effects, and the FFI primitives live in `packages/quic-crypto`.
 
 ## Structure
 
 - `Quic` is the root module; `Quic/` holds the pure protocol core.
-- `packages/` is planned to hold runtime adapters; the LeanIn carrier is planned as
-  `packages/quic-leanin`.
+- `packages/` holds separate runtime packages: `packages/quic-crypto` is the delivered crypto FFI
+  adapter exposing `QuicCrypto`, and the LeanIn carrier is planned as `packages/quic-leanin`.
 - `tests/` holds the `quic-check` executable, vector checks, and contract checks, including
   scripted peer exchanges over the pure engine; loopback peer fixtures are planned.
 - `ROADMAP.md` records the exploration, decisions, upstream requirements, and sequencing.
