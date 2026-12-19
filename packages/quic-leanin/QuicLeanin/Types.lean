@@ -84,6 +84,19 @@ structure ClientConfig (S : Type) where
   remoteAddr : Std.Net.SocketAddress
   bindAddr : Std.Net.SocketAddress := LeanIn.Runtime.loopback 0
 
+/-- Configuration for a server carrier endpoint: the pure engine template for server connections
+(its role must be `.server`), the injected cryptographic primitives and handshake session, the
+runtime clock used for engine deadlines, the local bind address used when the server opens its own
+pinned endpoint, and the connection-ID minting function. `mintConnectionId` receives the
+zero-based server connection index and returns the local connection ID for that connection. -/
+structure ServerConfig (S : Type) where
+  engineConfig : Quic.Connection.Engine.Config
+  crypto : Quic.CryptoPrimitives
+  handshake : Quic.Handshake S
+  clock : LeanIn.Runtime.Clock
+  mintConnectionId : Nat → Quic.Bytes
+  bindAddr : Std.Net.SocketAddress := LeanIn.Runtime.loopback 0
+
 /-- Read-only observation of one carrier connection's protocol and carrier counters. -/
 structure ConnectionObservation where
   status : Quic.Connection.Engine.Status := .handshaking
