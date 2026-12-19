@@ -1,7 +1,7 @@
 # leanin-quic
 
 A Lean 4 QUIC stack: a runtime-free QUIC protocol core intended to be machine-checked, with a
-carrier package planned to run it on LeanIn's UDP datagram socket.
+LeanIn carrier package at `packages/quic-leanin` that runs it on LeanIn's UDP datagram socket.
 
 Status: The pure, FFI-free core delivers the Q1 wire layer (varints, packet numbers, long and
 short packet headers, frames, transport parameters), the Q2 packet-protection layer (crypto
@@ -37,10 +37,14 @@ and 8011 cases, including RFC 9001 Appendix A vectors, scripted fake-handshake c
 packet-protection, TLS-binding, connection-support, recovery, and connection-engine behavior
 contracts. The engine decides and returns actions (datagrams to send, timers to arm, stream
 events to deliver, and a connection close); it never performs IO, reads a clock, or opens a
-socket. The concrete `sc-tls-lean` session adapter and driver, the crypto FFI adapter, the
-LeanIn carrier (Q6, `packages/quic-leanin`), and HTTP/3 (in `sc-http-lean`) remain unbuilt and
-planned; Retry, AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path
-validation, and socket behavior remain deferred. The
+socket. The concrete `sc-tls-lean` session adapter and driver, the crypto FFI adapter, and
+HTTP/3 (in `sc-http-lean`) remain unbuilt and planned; Retry, AES-256-GCM and
+`TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and socket behavior
+remain deferred. The LeanIn carrier (Q6, `packages/quic-leanin`) is delivered over LeanIn
+v0.26.0: a client and server carrier on owner-pinned UDP endpoints with destination-CID demux,
+opaque connection and stream handles (`read`/`write`/`flush`/`close` plus
+`finish`/`reset`/`stopSending`), explicit clock timers, close, and typed errors, with injectable
+deterministic fake handshake and crypto seams and a loopback UDP check. The
 `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
 reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 `ROADMAP.md` records the exploration: what QUIC requires, what "verified" should mean
@@ -65,10 +69,14 @@ performs no I/O; an adapter owns the socket, timers, and executor. HTTP/3 stays 
 ```sh
 nix develop "path:$PWD" -c lake build
 nix develop "path:$PWD" -c lake exe quic-check
+nix develop "path:$PWD" -c bash -c 'cd packages/quic-leanin && lake build && lake exe quic-leanin-check'
 ```
 
 `lake build` builds the pure `Quic` library, the only default target. `quic-check` is the
 runnable check executable under `tests/` (241 groups, 8011 cases); it is not part of the default
-target, and test and carrier sources stay out of it. Carrier packages remain planned. See
-`ROADMAP.md` for the planned layout and `AGENTS.md` for the repository's build and proof
-decisions.
+target, and test and carrier sources stay out of it. The LeanIn carrier is the separate
+`packages/quic-leanin` package (LeanIn v0.26.0 pinned); the package command builds `QuicLeanin`
+and runs `quic-leanin-check`, which covers deterministic fake handshake and crypto seams plus a
+loopback UDP exchange. The concrete `sc-tls-lean` session adapter and driver, the crypto FFI
+adapter, and HTTP/3 remain unbuilt and have no package command. See `ROADMAP.md` for the
+planned layout and `AGENTS.md` for the repository's build and proof decisions.

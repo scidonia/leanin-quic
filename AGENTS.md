@@ -21,6 +21,11 @@ which of the two ran.
   Everything under `tests/` and `packages/` stays out of the default target.
 - The runnable check executable is not part of the default target: run
   `nix develop "path:$PWD" -c lake exe quic-check` (241 groups, 8011 cases).
+- The LeanIn carrier is a separate package, `packages/quic-leanin` (LeanIn v0.26.0 pinned).
+  Build and check it with
+  `nix develop "path:$PWD" -c bash -c 'cd packages/quic-leanin && lake build && lake exe quic-leanin-check'`;
+  the executable covers deterministic fake handshake and crypto seams plus a loopback UDP
+  exchange.
 - `lake build` and `quic-check` are coding and check evidence only: neither performs an
   operational connection or exercises a socket; the pure engine's scripted peer exchanges are
   in-memory value checks, not a live peer or network.
@@ -60,10 +65,14 @@ which of the two ran.
   connection-support, recovery, and connection-engine behavior contracts). The engine decides
   and returns actions (datagrams to send, timers to arm, stream events, and connection close);
   it never performs IO, reads a clock, or opens a socket. The concrete `sc-tls-lean` session
-  adapter and driver, the crypto FFI adapter, the LeanIn carrier (Q6, `packages/quic-leanin`),
-  and HTTP/3 (in `sc-http-lean`) remain unbuilt and planned; Retry, AES-256-GCM and
-  `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and socket
-  behavior remain deferred. The
+  adapter and driver, the crypto FFI adapter, and HTTP/3 (in `sc-http-lean`) remain unbuilt and
+  planned; Retry, AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path
+  validation, and socket behavior remain deferred. The LeanIn carrier (Q6,
+  `packages/quic-leanin`) is delivered over LeanIn v0.26.0: a client and server carrier on
+  owner-pinned UDP endpoints with destination-CID demux, opaque connection and stream handles
+  (`read`/`write`/`flush`/`close` plus `finish`/`reset`/`stopSending`), explicit clock timers,
+  close, and typed errors, with injectable deterministic fake handshake and crypto seams and a
+  loopback UDP check. The
   `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
   reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 
@@ -82,10 +91,14 @@ which of the two ran.
 ## Structure
 
 - `Quic` is the root module; `Quic/` holds the pure protocol core.
-- `packages/` is planned to hold runtime adapters; the LeanIn carrier is planned as
-  `packages/quic-leanin`.
+- `packages/` holds runtime adapter packages; `packages/quic-leanin/` is the delivered LeanIn
+  carrier package (LeanIn v0.26.0 pinned): a client and server carrier over `Udp.PinnedClient`
+  on one owner lane, destination-CID demux, opaque connection and stream handles, explicit clock
+  timers, close, and typed errors, with deterministic fake handshake and crypto seams and a
+  loopback check under its `tests/`.
 - `tests/` holds the `quic-check` executable, vector checks, and contract checks, including
-  scripted peer exchanges over the pure engine; loopback peer fixtures are planned.
+  scripted peer exchanges over the pure engine; loopback peer fixtures live in the carrier
+  package's own `tests/`.
 - `ROADMAP.md` records the exploration, decisions, upstream requirements, and sequencing.
 
 ## Commits

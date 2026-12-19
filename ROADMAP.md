@@ -36,9 +36,12 @@ fake-handshake cases, and packet-protection, TLS-binding, connection-support, re
 connection-engine behavior contracts) under `tests/`. The engine decides and returns actions
 (datagrams to send, timers to arm, stream events, and connection close); it never performs IO,
 reads a clock, or opens a socket. The concrete `sc-tls-lean` session adapter and driver, the
-crypto FFI adapter, the LeanIn carrier (Q6, `packages/quic-leanin`) and HTTP/3 (in
-`sc-http-lean`) remain unbuilt and planned; Retry, AES-256-GCM and `TLS_AES_256_GCM_SHA384`,
-0-RTT, connection migration and path validation, and socket behavior remain deferred.
+crypto FFI adapter, and HTTP/3 (in `sc-http-lean`) remain unbuilt and planned; Retry,
+AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and
+socket behavior remain deferred. The LeanIn carrier (Q6, `packages/quic-leanin`) is delivered
+over LeanIn v0.26.0: client and server carrier on owner-pinned UDP endpoints, destination-CID
+demux, opaque connection and stream handles, explicit clock timers, close, typed errors,
+deterministic fake handshake and crypto seams, and a loopback UDP check.
 The `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
 reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 This note records what building leanin-quic takes: what QUIC requires, what "verified"
@@ -609,7 +612,8 @@ independent and may land concurrently. TB depends on P2. The shared registry fil
 `tests/QuicCheck/Contracts.lean`) and status documentation (`README.md`, `AGENTS.md`,
 `ROADMAP.md`) are advisory shared surfaces: items add separate imports, entries, and prose,
 which are merged and re-gated. The concrete `sc-tls-lean` adapter/driver, the crypto FFI
-adapters, the LeanIn carrier (Q6), and HTTP/3 remain later work.
+adapters, and HTTP/3 remain later work; the LeanIn carrier (Q6) is delivered in
+`packages/quic-leanin`.
 
 ## 11. Milestone 3 connection engine
 
@@ -642,9 +646,10 @@ CE consumes the transport-parameter interface (`TP`) owned by PA, so the two ite
 PA's codec repair is delivered, and the connection engine is the only pure item that could
 follow without the still-unreleased runtime adapters; it is now delivered.
 
-The concrete `sc-tls-lean` session adapter/driver, crypto FFI adapter, LeanIn carrier
-(`packages/quic-leanin`) and HTTP/3 follow once their runtime prerequisites are in place; the
-carrier needs `sc-tls-lean#19` merged and tagged.
+The concrete `sc-tls-lean` session adapter/driver, crypto FFI adapter, and HTTP/3 follow once
+their runtime prerequisites are in place; the LeanIn carrier (`packages/quic-leanin`) is
+delivered with injectable fake handshake and crypto seams, and the concrete TLS adapter and
+real loopback connection driver need `sc-tls-lean#19` merged and tagged.
 
 ## 12. Milestone 4 runtime adapters and carrier
 
