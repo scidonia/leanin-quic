@@ -5,8 +5,9 @@ import QuicCheck.Check
 # Behavior contracts for `Quic.TransportParams`
 
 Public-API contract scenarios for the QUIC v1 transport parameter codec: exact RFC 9000 §18
-wire encodings and round-trips for every v1 parameter (including `preferred_address`, empty
-and maximum-length connection IDs, and unknown-parameter skipping), typed refusals for malformed
+wire encodings and round-trips for every v1 parameter (including `preferred_address` with its
+trailing 16-byte stateless reset token and 45-byte value / `0x2d` length, empty and
+maximum-length connection IDs, and unknown-parameter skipping), typed refusals for malformed
 parameter blocks and structurally invalid parameter sets, and valid controls in the same runs.
 -/
 
@@ -50,12 +51,49 @@ private def prefAddr : PreferredAddress :=
     ipv4Port := 443
     ipv6 := ipv6
     ipv6Port := 4433
-    connectionId := prefCid }
+    connectionId := prefCid
+    statelessResetToken := resetToken }
 
 /-- IPv4 (4) || IPv4 port 443 (2) || IPv6 (16) || IPv6 port 4433 (2) ||
-CID length 4 (1) || CID (4): 29 bytes. -/
-private def prefAddrValue : Bytes :=
+CID length 4 (1) || CID (4): 29 bytes before the trailing 16-byte token. -/
+private def prefPrefixValue : Bytes :=
   ipv4 ++ [0x01, 0xbb] ++ ipv6 ++ [0x11, 0x51, 0x04] ++ prefCid
+
+private def prefTokenizedValue : Bytes := prefPrefixValue ++ resetToken
+
+/-- The RFC 9000 §18.2 preferred_address value: 29-byte prefix plus the 16-byte token, 45
+bytes (`0x2d`). -/
+private def prefAddrValue : Bytes := prefTokenizedValue
+
+private def rfcWire : Bytes := [0x0d, 0x2d] ++ prefTokenizedValue
+private def tokenlessBlock : Bytes := [0x0d, 0x1d] ++ prefPrefixValue
+private def truncatedTokenWire : Bytes :=
+  [0x0d, 0x25] ++ prefPrefixValue ++ resetToken.take 8
+private def fifteenTokenWire : Bytes :=
+  [0x0d, 0x2c] ++ prefPrefixValue ++ resetToken.take 15
+private def seventeenTokenWire : Bytes :=
+  [0x0d, 0x2e] ++ prefPrefixValue ++ resetToken ++ [0x11]
+private def trailingTokenWire : Bytes :=
+  [0x0d, 0x2e] ++ prefTokenizedValue ++ [0x00]
+
+private def expectedPrefix : Bytes × Nat × Bytes × Nat × Bytes :=
+  (ipv4, 443, ipv6, 4433, prefCid)
+
+private def decodePreferredPrefix (wire : Bytes) :
+    Except CodecError (Option (Bytes × Nat × Bytes × Nat × Bytes)) :=
+  match decodeTransportParameters wire with
+  | .error e => .error e
+  | .ok tp =>
+      .ok (tp.preferredAddress.map
+        (fun pa => (pa.ipv4, pa.ipv4Port, pa.ipv6, pa.ipv6Port, pa.connectionId)))
+
+private def reencodeDecoded (wire : Bytes) : Except CodecError Bytes :=
+  match decodeTransportParameters wire with
+  | .error e => .error e
+  | .ok tp => encodeTransportParameters tp
+
+private def prefInvalid : Except CodecError (Option (Bytes × Nat × Bytes × Nat × Bytes)) :=
+  .error .invalidLength
 
 private def origCidBytes : Bytes := [0xaa, 0xbb]
 private def initSrcCidBytes : Bytes := [0xca, 0xfe]
@@ -109,7 +147,7 @@ private def streamsUniWire : Bytes := [0x09, 0x01, 0x03]
 private def ackDelayExpWire : Bytes := [0x0a, 0x01, 0x0a]
 private def maxAckDelayWire : Bytes := [0x0b, 0x01, 0x19]
 private def disableMigrationWire : Bytes := [0x0c, 0x00]
-private def preferredAddrWire : Bytes := [0x0d, 0x1d] ++ prefAddrValue
+private def preferredAddrWire : Bytes := [0x0d, 0x2d] ++ prefAddrValue
 private def activeCidLimitWire : Bytes := [0x0e, 0x01, 0x08]
 private def initSrcWire : Bytes := [0x0f, 0x02, 0xca, 0xfe]
 private def retrySrcWire : Bytes := [0x10, 0x02, 0xba, 0xbe]
@@ -138,6 +176,12 @@ private def allWire : Bytes :=
     ++ bidiLocalWire ++ bidiRemoteWire ++ streamUniWire ++ streamsBidiWire
     ++ streamsUniWire ++ ackDelayExpWire ++ maxAckDelayWire ++ disableMigrationWire
     ++ preferredAddrWire ++ activeCidLimitWire ++ initSrcWire ++ retrySrcWire
+
+private def allWireWithToken : Bytes :=
+  origCidWire ++ maxIdleWire ++ resetTokenWire ++ maxUdpWire ++ maxDataWire
+    ++ bidiLocalWire ++ bidiRemoteWire ++ streamUniWire ++ streamsBidiWire
+    ++ streamsUniWire ++ ackDelayExpWire ++ maxAckDelayWire ++ disableMigrationWire
+    ++ rfcWire ++ activeCidLimitWire ++ initSrcWire ++ retrySrcWire
 
 private def paramCases (label : String) (tp : TransportParameters) (bytes : Bytes) :
     List CheckCase :=
@@ -179,6 +223,13 @@ def vectorCases : List CheckCase :=
     ++ paramCases "param-10-retry-source-cid" retrySrcTp retrySrcWire
     ++ [ checkEq "all/encode-ascending" (encOk allWire) (encodeTransportParameters allTp)
        , checkEq "all/decode" (decOk allTp) (decodeTransportParameters allWire)
+       , -- RFC 9000 §18.2 preferred_address wire carrying the trailing 16-byte token.
+         checkEq "preferred-address/rfc-wire-decode-prefix" (.ok (some expectedPrefix))
+           (decodePreferredPrefix rfcWire)
+       , checkEq "preferred-address/rfc-wire-roundtrip" (.ok rfcWire)
+           (reencodeDecoded rfcWire)
+       , checkEq "preferred-address/all-wire-roundtrip" (.ok allWireWithToken)
+           (reencodeDecoded allWireWithToken)
        , -- Unknown parameters alone and beside known ones are skipped.
          checkEq "unknown/alone" (decOk emptyTp)
            (decodeTransportParameters [0x1f, 0x02, 0xaa, 0xbb])
@@ -220,12 +271,31 @@ def malformedCases : List CheckCase :=
   , checkEq "truncated/unknown-value" (decErr .truncated)
       (decodeTransportParameters [0x1f, 0x05, 0xaa, 0xbb])
   , checkEq "truncated/preferred-address-value" (decErr .truncated)
-      (decodeTransportParameters ([0x0d, 0x1d] ++ prefAddrValue.take 28))
+      (decodeTransportParameters ([0x0d, 0x2d] ++ prefAddrValue.take 28))
   , -- Malformed preferred-address values with valid outer parameter lengths.
     checkEq "malformed/preferred-address-short" (decErr .invalidLength)
       (decodeTransportParameters ([0x0d, 0x04] ++ ipv4))
   , checkEq "malformed/preferred-address-trailing" (decErr .invalidLength)
-      (decodeTransportParameters ([0x0d, 0x1e] ++ prefAddrValue ++ [0x00]))
+      (decodeTransportParameters ([0x0d, 0x2e] ++ prefAddrValue ++ [0x00]))
+  , -- A tokenless preferred_address and malformed or trailing token lengths are refused, paired
+    -- with the valid token-bearing control in each assertion.
+    checkEq "preferred-address/tokenless-rejected" (decErr .invalidLength)
+      (decodeTransportParameters tokenlessBlock)
+  , checkEq "preferred-address/token-missing-with-control"
+      (.ok (some expectedPrefix), prefInvalid)
+      (decodePreferredPrefix rfcWire, decodePreferredPrefix tokenlessBlock)
+  , checkEq "preferred-address/token-truncated-8-with-control"
+      (.ok (some expectedPrefix), prefInvalid)
+      (decodePreferredPrefix rfcWire, decodePreferredPrefix truncatedTokenWire)
+  , checkEq "preferred-address/token-15-with-control"
+      (.ok (some expectedPrefix), prefInvalid)
+      (decodePreferredPrefix rfcWire, decodePreferredPrefix fifteenTokenWire)
+  , checkEq "preferred-address/token-17-with-control"
+      (.ok (some expectedPrefix), prefInvalid)
+      (decodePreferredPrefix rfcWire, decodePreferredPrefix seventeenTokenWire)
+  , checkEq "preferred-address/token-trailing-byte-with-control"
+      (.ok (some expectedPrefix), prefInvalid)
+      (decodePreferredPrefix rfcWire, decodePreferredPrefix trailingTokenWire)
   , checkEq "malformed/preferred-address-cid-zero" (decErr .invalidCidLength)
       (decodeTransportParameters
         ([0x0d, 0x19] ++ ipv4 ++ [0x01, 0xbb] ++ ipv6 ++ [0x11, 0x51, 0x00]))
@@ -311,6 +381,24 @@ def encodeRefusalCases : List CheckCase :=
   , checkEq "encode/preferred-address-cid-21" (encErr .invalidCidLength)
       (encodeTransportParameters
         { preferredAddress := some { prefAddr with connectionId := zeros 21 } })
+  , checkEq "encode/preferred-address-token-15" (encErr .invalidLength)
+      (encodeTransportParameters
+        { preferredAddress := some { prefAddr with statelessResetToken := zeros 15 } })
+  , checkEq "encode/preferred-address-token-17" (encErr .invalidLength)
+      (encodeTransportParameters
+        { preferredAddress := some { prefAddr with statelessResetToken := zeros 17 } })
+  , checkEq "encode/preferred-address-port-before-token" (encErr .invalidValue)
+      (encodeTransportParameters
+        { preferredAddress := some
+            { prefAddr with
+                ipv4Port := 65536
+                statelessResetToken := zeros 15 } })
+  , checkEq "encode/preferred-address-cid-before-token" (encErr .invalidCidLength)
+      (encodeTransportParameters
+        { preferredAddress := some
+            { prefAddr with
+                connectionId := []
+                statelessResetToken := zeros 15 } })
   , -- Valid encode controls in the same run.
     checkEq "control/encode-empty" (encOk []) (encodeTransportParameters emptyTp)
   , checkEq "control/encode-all" (encOk allWire) (encodeTransportParameters allTp)

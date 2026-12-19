@@ -20,9 +20,10 @@ which of the two ran.
 - `lake build` builds the `Quic` library: root module `Quic` plus every module under `Quic/`.
   Everything under `tests/` and `packages/` stays out of the default target.
 - The runnable check executable is not part of the default target: run
-  `nix develop "path:$PWD" -c lake exe quic-check` (185 groups, 3898 cases).
-- `lake build` and `quic-check` are coding and check evidence only: neither performs a packet
-  exchange, handshake, operational connection, or peer behavior, and neither exercises a socket.
+  `nix develop "path:$PWD" -c lake exe quic-check` (241 groups, 8011 cases).
+- `lake build` and `quic-check` are coding and check evidence only: neither performs an
+  operational connection or exercises a socket; the pure engine's scripted peer exchanges are
+  in-memory value checks, not a live peer or network.
 - Status: the pure, FFI-free core delivers the Q1 wire core (variable-length integers,
   packet-number encoding and reconstruction, long and short packet headers, frames, transport
   parameters), the Q2 packet-protection layer (caller-supplied crypto primitive interface,
@@ -45,19 +46,26 @@ which of the two ran.
   bounds), and the pure Q5 recovery core (`Quic/Ack.lean`, `Quic/Recovery.lean`): ACK range and
   ACK delay maintenance and decoding, RTT/EWMA estimation, packet- and time-threshold loss
   detection, PTO with backoff, persistent congestion, NewReno congestion decisions, and
-  bytes-in-flight accounting over explicit caller `Time` values, with 19 proof modules and 63
-  kernel-checked theorem declarations under `Quic/Proof/` and the runnable `quic-check`
-  executable under `tests/` (185 groups, 3898 cases, including RFC 9001 Appendix A vectors,
-  scripted fake-handshake cases, and packet-protection, TLS-binding, connection-support, and
-  recovery behavior contracts). The recovery core is a single packet-number-space state machine
-  with no anti-amplification, packet exchange, handshake, connection engine, or socket behavior.
-  The rest of the connection engine (Q4: encryption levels, ACK ranges, close, idle timeout, and
-  scripted exchange), the concrete `sc-tls-lean` session adapter and driver, anti-amplification
-  and connection-integrated recovery simulation, and the LeanIn carrier (Q6,
-  `packages/quic-leanin`) remain unbuilt and planned; HTTP/3 stays in `sc-http-lean`. The
-  `preferred_address` transport-parameter model omits the RFC 9000 §18.2 16-byte stateless reset
-  token field; full wire-level `preferred_address` support is deferred to a separate codec
-  repair.
+  bytes-in-flight accounting over explicit caller `Time` values, and the pure Q4 connection
+  engine (`Quic/Connection/Engine.lean` and `Quic/Connection/Engine/`): a deterministic QUIC
+  v1 event/action engine over explicit `Quic.Time` and the `Quic.Handshake`/`Quic.Tls` seam,
+  with per-level packet-number spaces and keys, packet assembly and parsing, CRYPTO handshake
+  exchange, transport-parameter and connection-ID handling, ACK/recovery/PTO/NewReno
+  integration, stream multiplexing and flow control over the stream core, anti-amplification,
+  close and idle timeout, scripted client/server exchanges against an independent scripted
+  peer (including loss, reorder, duplication, and delay), and kernel-checked engine invariants,
+  with 23 proof modules and 75 kernel-checked theorem declarations under `Quic/Proof/` and the
+  runnable `quic-check` executable under `tests/` (241 groups, 8011 cases, including RFC 9001
+  Appendix A vectors, scripted fake-handshake cases, and packet-protection, TLS-binding,
+  connection-support, recovery, and connection-engine behavior contracts). The engine decides
+  and returns actions (datagrams to send, timers to arm, stream events, and connection close);
+  it never performs IO, reads a clock, or opens a socket. The concrete `sc-tls-lean` session
+  adapter and driver, the crypto FFI adapter, the LeanIn carrier (Q6, `packages/quic-leanin`),
+  and HTTP/3 (in `sc-http-lean`) remain unbuilt and planned; Retry, AES-256-GCM and
+  `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and socket
+  behavior remain deferred. The
+  `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
+  reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 
 ## Proofs
 
@@ -76,8 +84,8 @@ which of the two ran.
 - `Quic` is the root module; `Quic/` holds the pure protocol core.
 - `packages/` is planned to hold runtime adapters; the LeanIn carrier is planned as
   `packages/quic-leanin`.
-- `tests/` holds the `quic-check` executable, vector checks, and contract checks; loopback peer
-  fixtures and behavior scenarios are planned.
+- `tests/` holds the `quic-check` executable, vector checks, and contract checks, including
+  scripted peer exchanges over the pure engine; loopback peer fixtures are planned.
 - `ROADMAP.md` records the exploration, decisions, upstream requirements, and sequencing.
 
 ## Commits
