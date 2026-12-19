@@ -22,7 +22,12 @@ open QuicDriverCheck
 abbrev IOAsync := LeanIn.Task.EAsync IO.Error
 
 def liftIO {α : Type} (action : IO α) : IOAsync α :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)
+  ⟨fun k ctx => do
+    try
+      let value ← action
+      k (.ok value) ctx
+    catch error =>
+      k (.error error) ctx⟩
 
 def captureDriver {α : Type} (action : LeanIn.Task.EAsync DriverError α) :
     IOAsync (Except DriverError α) :=

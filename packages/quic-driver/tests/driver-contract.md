@@ -181,6 +181,98 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-flow1'
   ```
 
+### DRV6
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-reset1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ServerHandle.close`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.observation`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.closeApplication`,
+  `ConnectionHandle.waitClosed`, `ConnectionHandle.shutdown`, `StreamHandle.streamId`,
+  `StreamHandle.kind`, `StreamHandle.closed`, `StreamHandle.write`, `StreamHandle.flush`,
+  `StreamHandle.finish`, `StreamHandle.read`, `StreamHandle.reset`,
+  `StreamHandle.stopSending`, `StreamHandle.close`, `ReadResult`, and `DriverError`
+  (`streamReset`, `streamStopped`, `handleClosed`, `engine (.stream .invalidTransition)`,
+  `engine (.codec .overflow)`, `engine .connectionClosed`), over real loopback UDP endpoints
+  and real TLS 1.3 through `QuicTls.adapter` and `QuicCrypto.primitives`.
+- **Observable outcome**: `contract/drv-reset1` contains nine cases, each on its own real
+  loopback connection with named error codes bound into both the calls and the observed
+  results and errors.
+
+  *Accepted reset lifecycle*: a client bidi stream flushes `head` without FIN and the server
+  reads the exact payload bytes without FIN (before-control); no FIN is delivered before the
+  parked read. An unflushed client `tail` is buffered; with a server `read 8`
+  parked, `reset` with the configured `resetCode` resolves
+  `.ok ()`; the parked read and a subsequent read return exactly `.ok (.reset resetCode)`.
+  Server `write`/`flush`/`finish`/`reset`/`stopSending` return exactly
+  `.error (.streamReset resetCode)`, the handle's `closed` is false, and the connection stays
+  `.established`. A client `flush` after the accepted reset resolves `.ok ()` as an
+  empty-buffer no-op with `datagramsSent`/`bytesSent` unchanged across a command turn.
+  Subsequent client sends refuse `.engine (.stream .invalidTransition)` for `flush`,
+  `finish`, repeated `reset`, and a following `flush` (proving the buffer was retained across
+  the refused repeated reset rather than emptied). A sibling bidi stream opened afterward
+  exchanges exact data with FIN in both directions and the connection stays `.established`.
+
+  *Symmetric server reset*: a server bidi stream flushes `srvhead`, the client accepts and
+  reads it exactly (before-control), server `reset serverCode` resolves `.ok ()`, and the
+  client's two reads return `.ok (.reset serverCode)` while its
+  `write`/`flush`/`finish`/`reset`/`stopSending` return exactly
+  `.error (.streamReset serverCode)`; `closed` is false and the connection stays
+  `.established`.
+
+  *Accepted stopSending lifecycle*: a client bidi stream flushes `hello`, the server accepts
+  and reads it exactly (before-control); with a server `read 8` parked, an unflushed client
+  `tail` is buffered, and client `stopSending` with the configured `stopCode` resolves
+  `.ok ()`. The parked read resolves exactly `.ok (.stopped stopCode)` (not `.data tail ...`),
+  a further read returns the same, and server
+  `write`/`flush`/`finish`/`reset`/`stopSending` return exactly
+  `.error (.streamStopped stopCode)` with `closed` false. The server's peer reset reaches the
+  client carrying the same code: client reads return `.ok (.reset stopCode)` and client
+  `write`/`flush`/`finish`/`reset`/`stopSending` return exactly `.error (.streamReset
+  stopCode)`.
+
+  *Symmetric server stopSending*: on a server bidi stream the client reads the flushed
+  payload exactly (before-control); with a client `read 8` parked, server `stopSending
+  serverStopCode` resolves `.ok ()`, the parked read resolves `.ok (.stopped
+  serverStopCode)`, client `write`/`flush`/`finish`/`reset`/`stopSending` return exactly
+  `.error (.streamStopped serverStopCode)`, and the server then observes `.reset
+  serverStopCode` on its read and `.streamReset serverStopCode` refusals.
+
+  *Unidirectional stopSending buffer control*: on a client-initiated unidirectional stream
+  with `keep` buffered, `stopSending` returns exactly
+  `.error (.engine (.stream .invalidTransition))`; `flush` then `finish` resolve `.ok ()`,
+  and the server's accepted unidirectional stream reads the exact `keep` payload with a
+  single FIN and `.data [] false` afterward.
+
+  *Unrepresentable codes and buffer retention*: on bidi streams with buffered unflushed
+  payloads, `reset (2^62)` and `stopSending (2^62)` each return exactly
+  `.error (.engine (.codec .overflow))`; the following `flush` succeeds, the peer accepts
+  and reads the exact retained payload, and on the reset stream a subsequent valid `reset
+  resetCode` resolves `.ok ()`.
+
+  *Handle registered after peer notification*: the client flushes a payload and resets with
+  the configured `afterRegisterCode`; deterministic observation barriers wait until the
+  server's `datagramsReceived` advances and stabilizes after the payload and again after the
+  reset. The server then accepts the existing stream: its `closed` is false, its first and
+  second reads return `.ok (.reset afterRegisterCode)`, and its
+  `write`/`flush`/`finish`/`reset`/`stopSending` return exactly
+  `.error (.streamReset afterRegisterCode)`.
+
+  *Close precedence*: on a peer-reset stream, server `StreamHandle.close` resolves `.ok ()`,
+  `closed` becomes true, `write`/`flush`/`finish`/`reset`/`stopSending` return exactly
+  `.error .handleClosed`, and a second `close` resolves `.ok ()`. On a fresh peer-stopped
+  stream, client `closeApplication` sends the exact close info to the server and the client
+  drain deadline fires on the harness clock; the server `waitClosed` resolves `.ok ()` with
+  `status == .closed` and exact peer close info, the server handle's `closed` becomes true,
+  `write`/`flush`/`finish`/`reset`/`stopSending` and `read` return exactly
+  `.error (.engine .connectionClosed)`, and teardown resolves `.ok ()` with no harness
+  timers remaining.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-reset1'
+  ```
+
 ### PKG1
 
 - **Actor**: repository verifier invoking `bash packages/quic-driver/tests/contract-package.sh`

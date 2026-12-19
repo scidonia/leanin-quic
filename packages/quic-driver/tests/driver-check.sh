@@ -106,7 +106,7 @@ run_group() {
   ( cd "$pkg_root" && lake exe quic-driver-check --group "$group" )
 }
 
-all_groups=(contract/drv-hs1 contract/drv-idle1 contract/drv-close1 contract/drv-streams1 contract/drv-flow1)
+all_groups=(contract/drv-hs1 contract/drv-idle1 contract/drv-close1 contract/drv-streams1 contract/drv-flow1 contract/drv-reset1)
 
 if [[ "$#" -eq 0 ]]; then
   status=0
@@ -118,7 +118,7 @@ if [[ "$#" -eq 0 ]]; then
   exit "$status"
 elif [[ "$#" -eq 2 && "$1" == "--group" ]]; then
   case "$2" in
-    contract/drv-hs1|contract/drv-idle1|contract/drv-close1|contract/drv-streams1|contract/drv-flow1)
+    contract/drv-hs1|contract/drv-idle1|contract/drv-close1|contract/drv-streams1|contract/drv-flow1|contract/drv-reset1)
       run_group "$2"
       ;;
     *)
