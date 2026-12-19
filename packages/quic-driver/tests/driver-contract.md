@@ -1,0 +1,169 @@
+# quic-driver behavior register
+
+Public behavior of the `quic-driver` loopback connection driver over real LeanIn UDP
+endpoints, real TLS 1.3, and `QuicCrypto.primitives`, the package build and offline
+provisioning boundary, and the FFI-free root `Quic` package with the driver present.
+
+### DRV1
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-hs1` under
+  `tests/driver-check.sh` with the runtime-generated credential file paths exported in
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.localAddr`, `ServerHandle.acceptConnection`, `ServerHandle.close`,
+  `ConnectionHandle.localAddr`, `ConnectionHandle.observation`,
+  `ConnectionHandle.waitEstablished`, and `ConnectionHandle.shutdown`, over real loopback
+  UDP endpoints and real TLS 1.3 through `QuicTls.adapter` and `QuicCrypto.primitives`.
+- **Observable outcome**: `Client.start` and `Server.start` succeed on loopback with a server
+  `localAddr` and client `localAddr` that are IPv4 loopback (`127.0.0.1`) with nonzero ports,
+  and the client's configured `remoteAddr` equals the server's bound address.
+  `ServerHandle.acceptConnection` yields a server connection handle, and
+  `ConnectionHandle.waitEstablished` resolves `.ok ()` on both client and server. Both
+  observation snapshots report `status == .established`, `handshakeComplete == true`,
+  `closeInfo == none`, `datagramsSent > 0`, `datagramsReceived > 0`, `bytesSent > 0`, and
+  `bytesReceived > 0`, with both directional counters positive on each side.
+  `ConnectionHandle.shutdown`, the server connection handle's `shutdown`, and
+  `ServerHandle.close` resolve `.ok ()`, and no harness timers remain. A missing or empty
+  credential environment path or a missing credential file fails the check.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-hs1'
+  ```
+
+### DRV2
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-idle1` under
+  `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.waitClosed`, `ConnectionHandle.observation`,
+  `ConnectionHandle.shutdown`, and `ServerHandle.close`, with local transport parameters
+  carrying a nonzero `max_idle_timeout` (`Quic.TransportParameters.maxIdleTimeout`) and an
+  explicit `LeanIn.Runtime.HarnessClock`.
+- **Observable outcome**: a real client/server connection over loopback UDP and TLS 1.3 is
+  established with a nonzero negotiated idle timeout (2000 ms). Handshake and probe traffic
+  drain to a settled confirmed established state on both endpoints, and a harness timer is
+  armed (`HarnessClock.pending > 0`). Advancing the harness clock to the negotiated idle
+  deadline fires the idle timeout: both `waitClosed` waiters resolve `.ok ()`, both
+  observations report `status == .closed` and `closeInfo == some { errorCode := 0,
+  frameType := none, reason := [], source := .idleTimeout }`, and the pending harness timers
+  are retired after close and shutdown; client shutdown, server connection shutdown, and
+  `ServerHandle.close` resolve `.ok ()`. No wall-clock sleep or elapsed-time assertion
+  appears.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-idle1'
+  ```
+
+### DRV3
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-close1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.close`, `ConnectionHandle.closeApplication`,
+  `ConnectionHandle.waitClosed`, `ConnectionHandle.observation`,
+  `ConnectionHandle.shutdown`, and `ServerHandle.close`.
+- **Observable outcome**: a real client/server connection over loopback UDP and TLS 1.3 is
+  established. An application close with code `0x42` and reason bytes `appbye`
+  (`closeApplication`) resolves `.ok ()`; the closing endpoint records local close info
+  `{ errorCode := 0x42, frameType := none, reason := appbye, source := .local }` and enters
+  `.closing`; `waitClosed` resolves `.ok ()` after the closing drain deadline fires on the
+  harness clock and the endpoint reaches `.closed` while keeping the local close info. The
+  peer's `waitClosed` resolves `.ok ()` on the close frame, its observation reaches
+  `status == .closed` with close info `{ errorCode := 0x42, frameType := none,
+  reason := appbye, source := .peer }`. A separate connection exercises the transport close
+  path (`ConnectionHandle.close`) with code `7` and reason `bye`: local close info
+  `{ errorCode := 7, frameType := none, reason := bye, source := .local }`, peer close info
+  `{ errorCode := 7, frameType := some 0, reason := bye, source := .peer }`, drain
+  completion, and `waitClosed` resolution on both sides. All shutdown and server close
+  handles resolve `.ok ()`, and no harness timers remain after teardown.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-close1'
+  ```
+
+### PKG1
+
+- **Actor**: repository verifier invoking `bash packages/quic-driver/tests/contract-package.sh`
+  from the repository root.
+- **Boundary**: `packages/quic-driver/{lakefile.lean,lean-toolchain,lake-manifest.json,QuicDriver.lean,QuicDriver/…,check/…,tests/…}`,
+  the three tracked fixture bundles under `packages/quic-driver/tests/fixtures/`, and the
+  fresh temporary tree boundary `cd packages/quic-driver && lake build && lake exe
+  quic-driver-check` under `nix develop --offline` with all three git URLs rewritten to
+  local `file://` bare repositories.
+- **Observable outcome**: the script resolves the repository root from its own path, changes
+  to that root, exits nonzero on any mismatch, and prints `ok   PKG1:` only when every check
+  passes: required files exist (`packages/quic-driver/lakefile.lean`, `lean-toolchain`,
+  `lake-manifest.json`, `QuicDriver.lean`, `QuicDriver/Types.lean`, `QuicDriver/Bridge.lean`,
+  `QuicDriver/Loop.lean`, `QuicDriver/Carrier.lean`, `check/QuicDriverCheck.lean`,
+  `check/QuicDriverCheckSupport.lean`, `check/Main.lean`,
+  `check/QuicDriverCheck/Contracts.lean`, `check/QuicDriverCheck/Contracts/*.lean`,
+  `tests/driver-check.sh`, `tests/driver-contract.md`, `tests/contract-package.sh`,
+  `tests/contract-root-ffi-free.sh`, and the three fixture bundles); package
+  `lean-toolchain` is byte-identical to root `lean-toolchain` and equals
+  `leanprover/lean4:v4.35.0`; package `lakefile.lean` sets `fixedToolchain := true` and
+  `precompileImports := true`, has exact require lines `require quic from "../.."`,
+  `require «quic-crypto» from "../quic-crypto"`, `require quicLeanin from "../quic-leanin"`,
+  and `require «quic-tls» from "../quic-tls"`, declares `lean_lib QuicDriver` and
+  `lean_exe «quic-driver-check»`, sets `moreLinkArgs := #["-lssl", "-lcrypto", "-luv"]` in
+  the executable block, and does not name `openssl` in `moreLinkObjs`;
+  `lake-manifest.json` parses with four direct path entries (`quic` `../..`,
+  `«quic-crypto»` `../quic-crypto`, `quicLeanin` `../quic-leanin`, `«quic-tls»`
+  `../quic-tls`, each `inherited: false` and `copy: false`) and exactly three transitive git
+  entries `inherited: true` with exact URLs, subdirectories, input revs, and revisions:
+  `«sc-crypto-ffi»` (`https://github.com/scidonia/sc-crypto-lean.git`,
+  `packages/sc-crypto-ffi`, `v0.2.0`, `8541e02454cc9202f4bc681607d2ef726efc6662`), `tls`
+  (`https://github.com/scidonia/sc-tls-lean.git`, `v0.8.0`,
+  `766d720d0cc55416b634772b192f807265c2e6c2`), and `leanin`
+  (`https://github.com/scidonia/leanin.git`, `v0.26.1`,
+  `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`); each fixture bundle exists and is non-empty,
+  `git bundle verify` passes, and the bundle tags peel to those exact pinned commits; a
+  fresh temporary copy of the worktree excludes `.git` and `.lake` at every depth and is
+  byte-identical to the worktree files (excluding `.git`/`.lake`); three bare repositories
+  are created from the bundles; under `GIT_CONFIG_COUNT=3` with each git URL rewritten via
+  `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` to `file://<bare>`, plus
+  `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_ALLOW_PROTOCOL=file`, and
+  `GIT_TERMINAL_PROMPT=0`, positive controls resolve `git ls-remote <url> refs/heads/main`
+  to each pinned revision and the negative control `git ls-remote
+  https://example.invalid/...` fails; `nix develop --offline "path:$TREE" -c bash -c 'cd
+  packages/quic-driver && lake build && lake exe quic-driver-check'` exits 0 with output
+  containing a line starting `ok   ` and a line starting `all checks passed (`; the fresh
+  copy's materialized dependency checkouts at
+  `packages/quic-driver/.lake/packages/{sc-crypto-ffi,leanin,tls}` have HEADs equal to the
+  pinned revisions; temporary directories and files are removed on exit. The fixture
+  bundles are offline source fixtures for the exact pinned dependencies.
+- **Focused command**:
+  ```bash
+  bash packages/quic-driver/tests/contract-package.sh
+  ```
+
+### FFI1
+
+- **Actor**: repository verifier invoking
+  `bash packages/quic-driver/tests/contract-root-ffi-free.sh` from the repository root.
+- **Boundary**: combined root pure `Quic` package (`Quic/`, root `lakefile.lean`, root
+  `tests/`) and coexisting `packages/quic-driver` package; observed through file search,
+  comparison of root paths against base revision
+  `f008299c0f551cf6ef21d23bfc34255e683d3a21`, and the root `lake build` and `lake exe
+  quic-check` exit status.
+- **Observable outcome**: the script resolves the repository root from its own path, changes
+  to that root, exits nonzero on any mismatch, and prints `ok   FFI1:` only when every check
+  passes: `packages/quic-driver/lakefile.lean` exists and references the runtime driver
+  package (`quic-tls`), and `packages/quic-driver/QuicDriver/Types.lean` contains the
+  runtime import marker `import QuicTls`/`import LeanIn`; `grep -rnE '^import
+  (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic lakefile.lean` produces no matches
+  (exit 1); `grep -nE '^[[:space:]]*require|sc-crypto|sc-tls|quic-tls|quic-crypto|quic-driver'
+  lakefile.lean` produces no matches (exit 1); affirmative controls in the same run find
+  `import Tls.Handshake` in `packages/quic-tls/QuicTls/Adapter.lean`, find `structure
+  Handshake (S : Type) where` at `Quic/Handshake.lean:64`, and match `@[extern` in a
+  temporary probe file containing `@[extern "probe"]` created under `mktemp -d` and removed
+  on exit; `git diff --exit-code f008299c0f551cf6ef21d23bfc34255e683d3a21 -- Quic
+  lakefile.lean tests` exits 0 and `git status --porcelain -- Quic lakefile.lean tests` is
+  empty; `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe quic-check'` exits 0
+  and the temporary probe directory is removed on exit.
+- **Focused command**:
+  ```bash
+  bash packages/quic-driver/tests/contract-root-ffi-free.sh
+  ```
