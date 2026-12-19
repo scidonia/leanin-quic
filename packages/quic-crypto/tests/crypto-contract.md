@@ -148,3 +148,107 @@ boundary, and the FFI-free root `Quic` package with the adapter package present.
   ```bash
   bash packages/quic-crypto/tests/contract-root-ffi-free.sh
   ```
+
+### ADAPT1
+
+- **Actor**: package consumer importing `QuicCrypto` and root `Quic` through the
+  `quic-crypto-check` executable group `contract/adapt1`.
+- **Boundary**: public `QuicCrypto.primitives : Quic.CryptoPrimitives`, consumed by
+  `Quic.Keys` (`initialSecret`, `initialDirectionSecret`, `deriveInitialKeys`,
+  `derivePacketKeys`, `updateKeys`) and `Quic.Protection` (`headerProtectionSample`,
+  `computeHeaderMask`, `applyHeaderMask`, `removeHeaderMask`, `applyHeaderProtection`,
+  `removeHeaderProtection`, `makeNonce`, `sealPayload`, `openPayload`) over `Quic.Bytes`;
+  observed through the executable exit status and the `ok   contract/adapt1 (` output line.
+- **Observable outcome**: exact full parsed equality with exact bytes and all five
+  `PacketKeys` fields (`algorithm`, `secret`, `key`, `iv`, `hpKey`). RFC 9001 Appendix A.1
+  with DCID `8394c8f03e515708` and `Quic.Keys.initialSalt`: `primitives.hkdfExtract` returns
+  `.ok 7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44`;
+  `initialDirectionSecret` returns `.ok c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea`
+  for `.client` and
+  `.ok 3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b` for `.server`;
+  `deriveInitialKeys` returns
+  `.ok ⟨.aes128Gcm, c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea, 1f369613dd76d5467730efcbe3b1a22d, fa044b2f42a3fd3b46fb255c, 9f50449e04a0e810283a1e9933adedd2⟩`
+  for `.client` and
+  `.ok ⟨.aes128Gcm, 3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b, cf3a5331653c364c88f0f379b6067e37, 0ac1493ca1905853b0bba03e, c206b8d9b9f0f37644430b490eeaa314⟩`
+  for `.server`. RFC 9001 Appendix A.2 with unprotected header
+  `c300000001088394c8f03e5157080000449e00000002`, sample
+  `d1b1c98dd7689fb8ec11d242b123dc9b`, and protected header
+  `c000000001088394c8f03e5157080000449e7b9aec34`: `headerProtectionSample 18` of the
+  protected packet returns `.ok d1b1c98dd7689fb8ec11d242b123dc9b`;
+  `computeHeaderMask` returns `.ok 437b9aec36`; `applyHeaderMask 18` returns
+  `.ok c000000001088394c8f03e5157080000449e7b9aec34`; `removeHeaderMask 18` returns
+  `.ok c300000001088394c8f03e5157080000449e00000002`; `applyHeaderProtection` returns the
+  protected packet and `removeHeaderProtection` returns the unprotected packet; and the
+  round-trip `applyHeaderProtection` then `removeHeaderProtection` returns `.ok` of the
+  original unprotected packet. RFC 9001 Appendix A.5 with secret
+  `9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b`, associated data
+  `4200bff4`, plaintext `01`, ciphertext `655e5cd55c41f69080575d7999c25a5bfb`, sample
+  `5e5cd55c41f69080575d7999c25a5bfb`, unprotected packet
+  `4200bff4655e5cd55c41f69080575d7999c25a5bfb`, and protected packet
+  `4cfe4189655e5cd55c41f69080575d7999c25a5bfb`: `derivePacketKeys` returns
+  `.ok ⟨.chacha20Poly1305, 9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b, c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8, e0459b3474bdd0e44a41c144, 25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4⟩`;
+  `makeNonce a5Iv 654360564` returns `.ok e0459b3474bdd0e46d417eb0`; `sealPayload` returns
+  `.ok 655e5cd55c41f69080575d7999c25a5bfb` and `openPayload` returns `.ok 01`;
+  `updateKeys` returns
+  `.ok ⟨.chacha20Poly1305, 1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9, 777ec1a510f50ec05d08d554ea5ef34a42c12200bb0f5a59c95908c9cd9189d2, 4159d18afd0156a1e564d16c, 25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4⟩`
+  with the header-protection key and algorithm unchanged; `computeHeaderMask` returns
+  `.ok aefefe7d03`; `applyHeaderMask 1` returns `.ok` of the protected packet and
+  `removeHeaderMask 1` returns `.ok` of the unprotected packet; `applyHeaderProtection`
+  returns `.ok` of the protected packet and `removeHeaderProtection` returns `.ok` of the
+  unprotected packet.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-crypto && lake build && out=$(lake exe quic-crypto-check) && printf "%s\n" "$out" && printf "%s\n" "$out" | grep -q "^ok   contract/adapt1 "'
+  ```
+
+### ADAPT2
+
+- **Actor**: package consumer importing `QuicCrypto` and root `Quic` through the
+  `quic-crypto-check` executable group `contract/adapt2`.
+- **Boundary**: `QuicCrypto.primitives` fields (`headerMask`, `aeadSeal`, `aeadOpen`,
+  `hkdfExpandLabel`) directly and through `Quic.Keys` and `Quic.Protection`; observed through
+  the executable exit status and the `ok   contract/adapt2 (` output line.
+- **Observable outcome**: exact full `Except` equality with exact bytes, lengths, and error
+  constructors, each refusal paired with valid controls before and after in the same group.
+  Header mask: `prim.headerMask .aes128Gcm a1ClientHp a2Sample = .ok 437b9aec36` and
+  `prim.headerMask .chacha20Poly1305 a5Hp a5Sample = .ok aefefe7d03`, each of length 5;
+  `.aes128Gcm` hp key lengths 15 and 17 and `.chacha20Poly1305` hp key lengths 31 and 33
+  return `.error .invalidHpKeyLength`; sample lengths 15 and 17 for both algorithms with a
+  valid hp key return `.error .invalidSampleLength`; `.aes128Gcm` with both hp key length 15
+  and sample length 15 returns `.error .invalidHpKeyLength` because key validation precedes
+  sample validation; through `Quic.Protection`, `computeHeaderMask` and
+  `applyHeaderProtection` on `{a5Keys with hpKey := a5Hp.take 31}` return
+  `.error (.crypto .invalidHpKeyLength)` beside valid controls returning `.ok aefefe7d03`
+  and `.ok` of the protected packet. Direct AEAD: `prim.aeadSeal` and `prim.aeadOpen`
+  return `.ok 655e5cd55c41f69080575d7999c25a5bfb` and `.ok 01` for the Appendix A.5
+  ChaCha20-Poly1305 vector; `prim.aeadSeal .aes128Gcm` with a 16-byte zero key, 12-byte zero
+  nonce, empty associated data, and 16-byte zero plaintext returns `.ok 0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf`,
+  and `prim.aeadOpen` returns `.ok` of the 16 zero plaintext bytes; key lengths 31 and 33
+  for ChaCha20-Poly1305 and 15 and 17 for AES-128-GCM on seal and open return
+  `.error .invalidKeyLength`; nonce lengths 11 and 13 for both algorithms on seal and open
+  return `.error .invalidIvLength`; and `.chacha20Poly1305` open with empty ciphertext,
+  15-byte truncated ciphertext, flipped last tag byte, flipped first ciphertext byte, or
+  altered associated data returns `.error .authenticationFailed`, as does `.aes128Gcm` open
+  with 15-byte truncated ciphertext. Through `Quic.Protection`: `sealPayload` and
+  `openPayload` return the Appendix A.5 `.ok` ciphertext and plaintext and complete an
+  AES-128-GCM seal/open round-trip over 2-byte associated data and 3-byte plaintext whose
+  open returns `.ok` of the sealed plaintext; AES key lengths 15 and 17 on seal and open and
+  ChaCha20 key length 31 on seal return `.error .invalidKeyLength`; 11-byte AES and ChaCha20
+  IVs on seal and open return `.error .invalidIvLength`; and open with 15-byte ciphertext,
+  flipped tag byte, flipped ciphertext byte, or altered associated data returns
+  `.error .authenticationFailed`. Adapter `hkdfExpandLabel` limits with
+  `prk1 = 077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5`:
+  `prim.hkdfExpandLabel prk1 "quic key" 0 = .ok []`;
+  `prim.hkdfExpandLabel prk1 "quic key" 8160` is `.ok` with length 8160;
+  `prim.hkdfExpandLabel prk1 "quic key" 8161` returns `.error .invalidOutputLength`;
+  `prim.hkdfExpandLabel prk1 label249 16` (249 ASCII `a` bytes) is `.ok` with length 16;
+  `prim.hkdfExpandLabel prk1 label250 16` (250 ASCII `a` bytes) returns
+  `.error .invalidOutputLength`; and a valid `prim.hkdfExpandLabel prk1 "quic key" 16`
+  control with length 16 follows the refusals. The adapter accepts only `aes128Gcm` and
+  `chacha20Poly1305`; AES-256-GCM remains on the raw `AEAD1` surface, the upstream
+  `> INT_MAX` length branch is not driven because allocating over 2 GiB is infeasible, and
+  `RandomError.entropyUnavailable` is outside the adapter boundary.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-crypto && lake build && out=$(lake exe quic-crypto-check) && printf "%s\n" "$out" && printf "%s\n" "$out" | grep -q "^ok   contract/adapt2 "'
+  ```

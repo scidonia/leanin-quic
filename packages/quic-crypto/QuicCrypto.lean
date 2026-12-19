@@ -130,6 +130,43 @@ header-protection primitive: QUIC sample offsets and header-mask logic stay in t
 def chacha20Block (key nonce : Bytes) (counter : UInt32) : Except CryptoError Bytes :=
   mapResult (ScCrypto.chacha20Block (toByteArray key) (toByteArray nonce) counter)
 
+/-- Map a root `Quic.AeadAlgorithm` to the package AEAD algorithm. -/
+private def fromQuicAead : Quic.AeadAlgorithm → AeadAlgorithm
+  | .aes128Gcm => .aes128Gcm
+  | .chacha20Poly1305 => .chacha20Poly1305
+
+/-- The little-endian `UInt32` from the first four bytes of `bytes`, or 0 if shorter. -/
+private def littleEndianUInt32 (bytes : Bytes) : UInt32 :=
+  match bytes with
+  | b0 :: b1 :: b2 :: b3 :: _ =>
+      b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) |||
+        (b3.toUInt32 <<< 24)
+  | _ => 0
+
+/-- The 5-byte RFC 9001 §5.4 header-protection mask for `alg`, `hpKey`, and `sample`.
+
+The header-protection key length and sample length are validated against the algorithm's
+sizes, refusing with `invalidHpKeyLength` and `invalidSampleLength` respectively. AES-128-GCM
+returns the first 5 bytes of one AES-ECB block of the sample under `hpKey`. ChaCha20-Poly1305
+reads the sample's first 4 bytes as a little-endian block counter, uses sample bytes 4..15 as
+the 12-byte nonce, and returns the first 5 bytes of the ChaCha20 block. -/
+private def headerMask (alg : Quic.AeadAlgorithm) (hpKey sample : Bytes) :
+    Except CryptoError Bytes :=
+  if hpKey.length ≠ alg.hpKeyLength then .error .invalidHpKeyLength
+  else if sample.length ≠ alg.sampleLength then .error .invalidSampleLength
+  else
+    match alg with
+    | .aes128Gcm =>
+        match aesEcbEncryptBlock hpKey sample with
+        | .ok block => .ok (block.take 5)
+        | .error err => .error err
+    | .chacha20Poly1305 =>
+        let counter := littleEndianUInt32 sample
+        let nonce := (sample.drop 4).take 12
+        match chacha20Block hpKey nonce counter with
+        | .ok block => .ok (block.take 5)
+        | .error err => .error err
+
 /-! ## OS random bytes -/
 
 /-- Refusals for OS random-byte generation. -/
@@ -156,5 +193,23 @@ def randomBytes (length : Nat) : IO (Except RandomError Bytes) := do
     | .error .entropyUnavailable => return .error .entropyUnavailable
     | .error .invalidOutputLength => return .error .invalidOutputLength
     | .error _ => return .error .entropyUnavailable
+
+/-! ## Concrete `Quic.CryptoPrimitives` adapter -/
+
+/-- The concrete `Quic.CryptoPrimitives` backed by `sc-crypto-ffi` v0.2.0.
+
+`hkdfExtract` and `hkdfExpandLabel` (empty context) delegate to the package HKDF functions;
+`aeadSeal` and `aeadOpen` map `Quic.AeadAlgorithm.aes128Gcm` and
+`Quic.AeadAlgorithm.chacha20Poly1305` to the package algorithms with the ciphertext carrying
+the 16-byte tag appended; and `headerMask` validates the header-protection key and sample
+lengths and returns the 5-byte RFC 9001 §5.4 mask. -/
+def primitives : Quic.CryptoPrimitives where
+  hkdfExtract := hkdfExtract
+  hkdfExpandLabel := hkdfExpandLabel
+  aeadSeal := fun alg key nonce aad plaintext =>
+    aeadSeal (fromQuicAead alg) key nonce aad plaintext
+  aeadOpen := fun alg key nonce aad ciphertext =>
+    aeadOpen (fromQuicAead alg) key nonce aad ciphertext
+  headerMask := headerMask
 
 end QuicCrypto
