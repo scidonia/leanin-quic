@@ -42,6 +42,7 @@ import Quic.Proof.ConnectionParams
 
 import Quic.Proof.Ack
 import Quic.Proof.Recovery
+import Quic.Proof.ConnectionEngine
 
 /-!
 # `Quic`
@@ -50,3 +51,4 @@ The root module of the pure QUIC package. It imports the core types, the wire co
 proofs. The pure core imports no `LeanIn` and no `Std.Async`, opens no socket, and reads no
 clock; the LeanIn carrier is planned as a separate package under `packages/`.
 -/
+
