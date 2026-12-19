@@ -276,9 +276,9 @@ private inductive Command where
   | openStream (kind : Quic.StreamType)
       (reply : LeanIn.Task.Join (Except CarrierError Quic.StreamId))
   | acceptStream (reply : LeanIn.Task.Join (Except CarrierError Quic.StreamId))
-  | flushStream (sid : Quic.StreamId) (data : Quic.Bytes)
+  | flushStream (sid : Quic.StreamId)
       (reply : LeanIn.Task.Join (Except CarrierError Unit))
-  | finishStream (sid : Quic.StreamId) (data? : Option Quic.Bytes)
+  | finishStream (sid : Quic.StreamId)
       (reply : LeanIn.Task.Join (Except CarrierError Unit))
   | resetStream (sid : Quic.StreamId) (code : Nat)
       (reply : LeanIn.Task.Join (Except CarrierError Unit))
@@ -317,8 +317,8 @@ private def resolveCommandError (push : LeanIn.Task.Item → BaseIO Unit)
   | .shutdown reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
   | .openStream _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
   | .acceptStream reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-  | .flushStream _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-  | .finishStream _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
+  | .flushStream _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
+  | .finishStream _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
   | .resetStream _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
   | .stopSending _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
   | .readStream _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
@@ -457,8 +457,8 @@ private def Control.failAll (control : Control)
       | .shutdown reply => groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
       | .openStream _ reply => groups := { groups with streamJoins := groups.streamJoins ++ [reply] }
       | .acceptStream reply => groups := { groups with streamJoins := groups.streamJoins ++ [reply] }
-      | .flushStream _ _ reply => groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
-      | .finishStream _ _ reply => groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
+      | .flushStream _ reply => groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
+      | .finishStream _ reply => groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
       | .resetStream _ _ reply => groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
       | .stopSending _ _ reply => groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
       | .readStream _ _ reply => groups := { groups with readJoins := groups.readJoins ++ [reply] }
@@ -502,6 +502,12 @@ private def Control.streamTerminal (control : Control) (sid : Quic.StreamId) :
   control.state.atomically do
     let state ← get
     pure (state.streams.terminal? sid)
+
+private def Control.streamLocal? (control : Control) (sid : Quic.StreamId) :
+    IO (Option StreamLocal) :=
+  control.state.atomically do
+    let state ← get
+    pure (state.streams.findLocal? sid)
 
 private def Control.recordReset (control : Control) (sid : Quic.StreamId) (code : Nat) :
     IO (Option StreamLocal × List (LeanIn.Task.Join (Except CarrierError ReadResult))) :=
@@ -596,9 +602,9 @@ private inductive ServerCommand where
       (reply : LeanIn.Task.Join (Except CarrierError Quic.StreamId))
   | acceptStream (connId : Nat)
       (reply : LeanIn.Task.Join (Except CarrierError Quic.StreamId))
-  | flushStream (connId : Nat) (sid : Quic.StreamId) (data : Quic.Bytes)
+  | flushStream (connId : Nat) (sid : Quic.StreamId)
       (reply : LeanIn.Task.Join (Except CarrierError Unit))
-  | finishStream (connId : Nat) (sid : Quic.StreamId) (data? : Option Quic.Bytes)
+  | finishStream (connId : Nat) (sid : Quic.StreamId)
       (reply : LeanIn.Task.Join (Except CarrierError Unit))
   | resetStream (connId : Nat) (sid : Quic.StreamId) (code : Nat)
       (reply : LeanIn.Task.Join (Except CarrierError Unit))
@@ -618,8 +624,8 @@ private def resolveServerCommandError (push : LeanIn.Task.Item → BaseIO Unit)
   | .stopConnection _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
   | .openStream _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
   | .acceptStream _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-  | .flushStream _ _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-  | .finishStream _ _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
+  | .flushStream _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
+  | .finishStream _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
   | .resetStream _ _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
   | .stopSending _ _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
   | .readStream _ _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
@@ -918,8 +924,8 @@ private def ServerControl.failAll (control : ServerControl) (error : CarrierErro
       | .stopConnection _ reply => groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
       | .openStream _ _ reply => groups := { groups with streamJoins := groups.streamJoins ++ [reply] }
       | .acceptStream _ reply => groups := { groups with streamJoins := groups.streamJoins ++ [reply] }
-      | .flushStream _ _ _ reply => groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
-      | .finishStream _ _ _ reply => groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
+      | .flushStream _ _ reply => groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
+      | .finishStream _ _ reply => groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
       | .resetStream _ _ _ reply => groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
       | .stopSending _ _ _ reply => groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
       | .readStream _ _ _ reply => groups := { groups with readJoins := groups.readJoins ++ [reply] }
@@ -979,6 +985,14 @@ private def ServerControl.streamTerminal (control : ServerControl) (connId : Nat
     match state.connections.find? (fun (id, _) => id == connId) with
     | none => pure none
     | some (_, entry) => pure (entry.streams.terminal? sid)
+
+private def ServerControl.streamLocal? (control : ServerControl) (connId : Nat)
+    (sid : Quic.StreamId) : IO (Option StreamLocal) :=
+  control.state.atomically do
+    let state ← get
+    match state.connections.find? (fun (id, _) => id == connId) with
+    | none => pure none
+    | some (_, entry) => pure (entry.streams.findLocal? sid)
 
 private def ServerControl.recordReset (control : ServerControl) (connId : Nat)
     (sid : Quic.StreamId) (code : Nat) :
@@ -1412,7 +1426,7 @@ private partial def processCommands {S : Type} (rt : LoopRuntime S)
       | .acceptStream reply =>
           liftIO (rt.control.addPendingAccept reply)
           processCommands rt driver counters rest
-      | .flushStream sid data reply =>
+      | .flushStream sid reply =>
           let push ← sharedPushE
           match ← liftIO (rt.control.streamTerminal sid) with
           | some (.reset code) =>
@@ -1422,27 +1436,43 @@ private partial def processCommands {S : Type} (rt : LoopRuntime S)
               liftIO (LeanIn.Task.Join.resolveFirst reply push (.error (.streamStopped code)))
               processCommands rt driver counters rest
           | _ =>
-              let now ← liftIO rt.clock.now
-              match Driver.step rt.crypto rt.handshake now driver (.writeStream sid data false) with
-              | .error error =>
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error (mapEngineError error)))
+              match ← liftIO (rt.control.streamLocal? sid) with
+              | none =>
+                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error .handleClosed))
                   processCommands rt driver counters rest
-              | .ok (driver', effects) =>
-                  let effectsResult ←
-                    try
-                      let result ← applyClientEffects rt driver' counters effects
-                      pure (.ok result : Except CarrierError (Counters × StreamSignals))
-                    catch error =>
-                      pure (.error (error : CarrierError))
-                  match effectsResult with
+              | some streamLocal =>
+                  match ← liftIO streamLocal.flushSnapshot with
                   | .error error =>
                       liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                      liftIO (resolveCommandsError push rest error)
-                      throw error
-                  | .ok (counters', _) =>
+                      processCommands rt driver counters rest
+                  | .ok none =>
                       liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
-                      processCommands rt driver' counters' rest
-      | .finishStream sid data? reply =>
+                      processCommands rt driver counters rest
+                  | .ok (some data) =>
+                      let now ← liftIO rt.clock.now
+                      match Driver.step rt.crypto rt.handshake now driver
+                          (.writeStream sid data false) with
+                      | .error error =>
+                          liftIO (LeanIn.Task.Join.resolveFirst reply push
+                            (.error (mapEngineError error)))
+                          processCommands rt driver counters rest
+                      | .ok (driver', effects) =>
+                          let effectsResult ←
+                            try
+                              let result ← applyClientEffects rt driver' counters effects
+                              pure (.ok result : Except CarrierError (Counters × StreamSignals))
+                            catch error =>
+                              pure (.error (error : CarrierError))
+                          match effectsResult with
+                          | .error error =>
+                              liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
+                              liftIO (resolveCommandsError push rest error)
+                              throw error
+                          | .ok (counters', _) =>
+                              liftIO (streamLocal.clearFlush data)
+                              liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
+                              processCommands rt driver' counters' rest
+      | .finishStream sid reply =>
           let push ← sharedPushE
           match ← liftIO (rt.control.streamTerminal sid) with
           | some (.reset code) =>
@@ -1452,30 +1482,44 @@ private partial def processCommands {S : Type} (rt : LoopRuntime S)
               liftIO (LeanIn.Task.Join.resolveFirst reply push (.error (.streamStopped code)))
               processCommands rt driver counters rest
           | _ =>
-              let now ← liftIO rt.clock.now
-              let event : Quic.Connection.Engine.Event :=
-                match data? with
-                | some data => .writeStream sid data true
-                | none => .finishStream sid
-              match Driver.step rt.crypto rt.handshake now driver event with
-              | .error error =>
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error (mapEngineError error)))
+              match ← liftIO (rt.control.streamLocal? sid) with
+              | none =>
+                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error .handleClosed))
                   processCommands rt driver counters rest
-              | .ok (driver', effects) =>
-                  let effectsResult ←
-                    try
-                      let result ← applyClientEffects rt driver' counters effects
-                      pure (.ok result : Except CarrierError (Counters × StreamSignals))
-                    catch error =>
-                      pure (.error (error : CarrierError))
-                  match effectsResult with
+              | some streamLocal =>
+                  match ← liftIO streamLocal.flushSnapshot with
                   | .error error =>
                       liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                      liftIO (resolveCommandsError push rest error)
-                      throw error
-                  | .ok (counters', _) =>
-                      liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
-                      processCommands rt driver' counters' rest
+                      processCommands rt driver counters rest
+                  | .ok snapshot =>
+                      let now ← liftIO rt.clock.now
+                      let event : Quic.Connection.Engine.Event :=
+                        match snapshot with
+                        | some data => .writeStream sid data true
+                        | none => .finishStream sid
+                      match Driver.step rt.crypto rt.handshake now driver event with
+                      | .error error =>
+                          liftIO (LeanIn.Task.Join.resolveFirst reply push
+                            (.error (mapEngineError error)))
+                          processCommands rt driver counters rest
+                      | .ok (driver', effects) =>
+                          let effectsResult ←
+                            try
+                              let result ← applyClientEffects rt driver' counters effects
+                              pure (.ok result : Except CarrierError (Counters × StreamSignals))
+                            catch error =>
+                              pure (.error (error : CarrierError))
+                          match effectsResult with
+                          | .error error =>
+                              liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
+                              liftIO (resolveCommandsError push rest error)
+                              throw error
+                          | .ok (counters', _) =>
+                              match snapshot with
+                              | some data => liftIO (streamLocal.clearFlush data)
+                              | none => pure ()
+                              liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
+                              processCommands rt driver' counters' rest
       | .resetStream sid code reply =>
           let push ← sharedPushE
           match ← liftIO (rt.control.streamTerminal sid) with
@@ -1511,6 +1555,9 @@ private partial def processCommands {S : Type} (rt : LoopRuntime S)
                           liftIO (resolveCommandsError push rest error)
                           throw error
                       | .ok (counters', _) =>
+                          match ← liftIO (rt.control.streamLocal? sid) with
+                          | some streamLocal => liftIO streamLocal.clearBuffer
+                          | none => pure ()
                           liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
                           processCommands rt driver' counters' rest
       | .stopSending sid code reply =>
@@ -1983,7 +2030,7 @@ private partial def processServerCommands {S : Type} (rt : ServerLoopRuntime S)
           | some _ =>
               liftIO (rt.control.addPendingAccept connId reply)
               processServerCommands rt connections nextId rest
-      | .flushStream connId sid data reply =>
+      | .flushStream connId sid reply =>
           let push ← sharedPushE
           match connections.find? (fun conn => conn.id == connId) with
           | none =>
@@ -1999,32 +2046,48 @@ private partial def processServerCommands {S : Type} (rt : ServerLoopRuntime S)
                   liftIO (LeanIn.Task.Join.resolveFirst reply push (.error (.streamStopped code)))
                   processServerCommands rt connections nextId rest
               | _ =>
-                  let now ← liftIO rt.clock.now
-                  match Driver.step rt.crypto rt.handshake now conn.driver
-                      (.writeStream sid data false) with
-                  | .error error =>
-                      liftIO (LeanIn.Task.Join.resolveFirst reply push
-                        (.error (mapEngineError error)))
+                  match ← liftIO (rt.control.streamLocal? connId sid) with
+                  | none =>
+                      liftIO (LeanIn.Task.Join.resolveFirst reply push (.error .handleClosed))
                       processServerCommands rt connections nextId rest
-                  | .ok (driver', effects) =>
-                      let effectsResult ←
-                        try
-                          let result ← applyServerEffects rt connId driver' conn.counters effects
-                          pure (.ok result : Except CarrierError (Counters × StreamSignals))
-                        catch error =>
-                          pure (.error (error : CarrierError))
-                      match effectsResult with
+                  | some streamLocal =>
+                      match ← liftIO streamLocal.flushSnapshot with
                       | .error error =>
                           liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                          liftIO (resolveServerCommandsError push rest error)
-                          throw error
-                      | .ok (counters', _) =>
+                          processServerCommands rt connections nextId rest
+                      | .ok none =>
                           liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
-                          let connections' :=
-                            replaceServerConn { conn with driver := driver', counters := counters' }
-                              connections
-                          processServerCommands rt connections' nextId rest
-      | .finishStream connId sid data? reply =>
+                          processServerCommands rt connections nextId rest
+                      | .ok (some data) =>
+                          let now ← liftIO rt.clock.now
+                          match Driver.step rt.crypto rt.handshake now conn.driver
+                              (.writeStream sid data false) with
+                          | .error error =>
+                              liftIO (LeanIn.Task.Join.resolveFirst reply push
+                                (.error (mapEngineError error)))
+                              processServerCommands rt connections nextId rest
+                          | .ok (driver', effects) =>
+                              let effectsResult ←
+                                try
+                                  let result ←
+                                    applyServerEffects rt connId driver' conn.counters effects
+                                  pure (.ok result : Except CarrierError (Counters × StreamSignals))
+                                catch error =>
+                                  pure (.error (error : CarrierError))
+                              match effectsResult with
+                              | .error error =>
+                                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
+                                  liftIO (resolveServerCommandsError push rest error)
+                                  throw error
+                              | .ok (counters', _) =>
+                                  liftIO (streamLocal.clearFlush data)
+                                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
+                                  let connections' :=
+                                    replaceServerConn
+                                      { conn with driver := driver', counters := counters' }
+                                      connections
+                                  processServerCommands rt connections' nextId rest
+      | .finishStream connId sid reply =>
           let push ← sharedPushE
           match connections.find? (fun conn => conn.id == connId) with
           | none =>
@@ -2040,34 +2103,49 @@ private partial def processServerCommands {S : Type} (rt : ServerLoopRuntime S)
                   liftIO (LeanIn.Task.Join.resolveFirst reply push (.error (.streamStopped code)))
                   processServerCommands rt connections nextId rest
               | _ =>
-                  let now ← liftIO rt.clock.now
-                  let event : Quic.Connection.Engine.Event :=
-                    match data? with
-                    | some data => .writeStream sid data true
-                    | none => .finishStream sid
-                  match Driver.step rt.crypto rt.handshake now conn.driver event with
-                  | .error error =>
-                      liftIO (LeanIn.Task.Join.resolveFirst reply push
-                        (.error (mapEngineError error)))
+                  match ← liftIO (rt.control.streamLocal? connId sid) with
+                  | none =>
+                      liftIO (LeanIn.Task.Join.resolveFirst reply push (.error .handleClosed))
                       processServerCommands rt connections nextId rest
-                  | .ok (driver', effects) =>
-                      let effectsResult ←
-                        try
-                          let result ← applyServerEffects rt connId driver' conn.counters effects
-                          pure (.ok result : Except CarrierError (Counters × StreamSignals))
-                        catch error =>
-                          pure (.error (error : CarrierError))
-                      match effectsResult with
+                  | some streamLocal =>
+                      match ← liftIO streamLocal.flushSnapshot with
                       | .error error =>
                           liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                          liftIO (resolveServerCommandsError push rest error)
-                          throw error
-                      | .ok (counters', _) =>
-                          liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
-                          let connections' :=
-                            replaceServerConn { conn with driver := driver', counters := counters' }
-                              connections
-                          processServerCommands rt connections' nextId rest
+                          processServerCommands rt connections nextId rest
+                      | .ok snapshot =>
+                          let now ← liftIO rt.clock.now
+                          let event : Quic.Connection.Engine.Event :=
+                            match snapshot with
+                            | some data => .writeStream sid data true
+                            | none => .finishStream sid
+                          match Driver.step rt.crypto rt.handshake now conn.driver event with
+                          | .error error =>
+                              liftIO (LeanIn.Task.Join.resolveFirst reply push
+                                (.error (mapEngineError error)))
+                              processServerCommands rt connections nextId rest
+                          | .ok (driver', effects) =>
+                              let effectsResult ←
+                                try
+                                  let result ←
+                                    applyServerEffects rt connId driver' conn.counters effects
+                                  pure (.ok result : Except CarrierError (Counters × StreamSignals))
+                                catch error =>
+                                  pure (.error (error : CarrierError))
+                              match effectsResult with
+                              | .error error =>
+                                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
+                                  liftIO (resolveServerCommandsError push rest error)
+                                  throw error
+                              | .ok (counters', _) =>
+                                  match snapshot with
+                                  | some data => liftIO (streamLocal.clearFlush data)
+                                  | none => pure ()
+                                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
+                                  let connections' :=
+                                    replaceServerConn
+                                      { conn with driver := driver', counters := counters' }
+                                      connections
+                                  processServerCommands rt connections' nextId rest
       | .resetStream connId sid code reply =>
           let push ← sharedPushE
           match connections.find? (fun conn => conn.id == connId) with
@@ -2112,6 +2190,9 @@ private partial def processServerCommands {S : Type} (rt : ServerLoopRuntime S)
                               liftIO (resolveServerCommandsError push rest error)
                               throw error
                           | .ok (counters', _) =>
+                              match ← liftIO (rt.control.streamLocal? connId sid) with
+                              | some streamLocal => liftIO streamLocal.clearBuffer
+                              | none => pure ()
                               liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
                               let connections' :=
                                 replaceServerConn
@@ -2673,47 +2754,45 @@ def write (handle : StreamHandle) (bytes : Quic.Bytes) :
   | .error error => throw error
 
 /-- Submit the buffered bytes with an engine `writeStream` (`fin = false`) event and clear the
-submitted prefix only when the engine accepts it. An empty buffer is a successful no-op; a
-refused submission leaves the buffer intact so the caller may retry. -/
+submitted prefix only when the engine accepts it. The owner-lane loop takes the buffer snapshot
+when it processes the queued command, so overlapping flushes serialize and the bytes are
+submitted once; an empty buffer is a successful no-op, and a refused submission leaves the
+buffer intact so the caller may retry. -/
 def flush (handle : StreamHandle) : LeanIn.Task.EAsync CarrierError Unit := do
   let impl := toImpl handle
-  match ← liftIO (impl.streamLocal.flushSnapshot) with
+  match ← liftIO impl.streamLocal.precheck with
   | .error error => throw error
-  | .ok none => pure ()
-  | .ok (some data) =>
+  | .ok () =>
       let reply ← liftIO
         (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except CarrierError Unit)))
       let push ← sharedPushE
       match impl.backend with
       | .client control =>
-          liftIO (control.enqueue (.flushStream impl.id data reply) push)
+          liftIO (control.enqueue (.flushStream impl.id reply) push)
       | .server control connId =>
-          liftIO (control.enqueue (.flushStream connId impl.id data reply) push)
-      let _ ← awaitResult reply
-      liftIO (impl.streamLocal.clearFlush data)
+          liftIO (control.enqueue (.flushStream connId impl.id reply) push)
+      awaitResult reply
 
-/-- Finish this stream's sending half. A non-empty local buffer is submitted with FIN in one
-engine `writeStream` event and its prefix cleared only when the engine accepts it; an empty
+/-- Finish this stream's sending half. The owner-lane loop snapshots the current local buffer
+when it processes the queued command: a non-empty buffer is submitted with FIN in one engine
+`writeStream` event and its prefix cleared only when the engine accepts it, while an empty
 buffer submits the engine `finishStream` event. Refuses a locally closed handle or a peer
 reset/stop notification with its typed error code. A refused submission leaves the buffer
 intact so the caller may retry. -/
 def finish (handle : StreamHandle) : LeanIn.Task.EAsync CarrierError Unit := do
   let impl := toImpl handle
-  match ← liftIO impl.streamLocal.flushSnapshot with
+  match ← liftIO impl.streamLocal.precheck with
   | .error error => throw error
-  | .ok data? =>
+  | .ok () =>
       let reply ← liftIO
         (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except CarrierError Unit)))
       let push ← sharedPushE
       match impl.backend with
       | .client control =>
-          liftIO (control.enqueue (.finishStream impl.id data? reply) push)
+          liftIO (control.enqueue (.finishStream impl.id reply) push)
       | .server control connId =>
-          liftIO (control.enqueue (.finishStream connId impl.id data? reply) push)
-      let _ ← awaitResult reply
-      match data? with
-      | some data => liftIO (impl.streamLocal.clearFlush data)
-      | none => pure ()
+          liftIO (control.enqueue (.finishStream connId impl.id reply) push)
+      awaitResult reply
 
 /-- Reset this stream's sending half with application error code `code`, mapping to the engine
 `resetStream` event. A locally closed handle or peer reset/stop notification refuses before the
@@ -2733,8 +2812,7 @@ def reset (handle : StreamHandle) (code : Nat) : LeanIn.Task.EAsync CarrierError
           liftIO (control.enqueue (.resetStream impl.id code reply) push)
       | .server control connId =>
           liftIO (control.enqueue (.resetStream connId impl.id code reply) push)
-      let _ ← awaitResult reply
-      liftIO impl.streamLocal.clearBuffer
+      awaitResult reply
 
 /-- Ask the peer to stop sending on this stream by sending `stopSending` with application
 error code `code`, mapping to the engine `stopSending` event. Refuses a locally closed handle,

@@ -13,6 +13,7 @@ import QuicLeaninCheck.Close
 import QuicLeaninCheck.Contracts.Slice5
 import QuicLeaninCheck.Errors
 import QuicLeaninCheck.Contracts.Slice6
+import QuicLeaninCheck.Contracts.Slice3Flush
 
 /-!
 # `quic-leanin-check`
@@ -37,7 +38,9 @@ def main (_args : List String) : IO UInt32 := do
   let slice5 ← slice5ContractGroups
   let errors ← errorGroups
   let slice6 ← slice6ContractGroups
+  let slice3Flush ← slice3FlushContractGroups
   let ok ← runGroups
     (cryptoGroups ++ handshakeGroups ++ [loopback] ++ slice1 ++ serverDemux ++ slice2 ++
-      streams ++ slice3 ++ lifecycle ++ slice4 ++ close ++ slice5 ++ errors ++ slice6)
+      streams ++ slice3 ++ lifecycle ++ slice4 ++ close ++ slice5 ++ errors ++ slice6 ++
+      slice3Flush)
   pure (if ok then 0 else 1)
