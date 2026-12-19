@@ -36,10 +36,31 @@ which of the two ran.
   `nix develop "path:$PWD" -c bash -c 'cd packages/quic-leanin && lake build && lake exe quic-leanin-check'`;
   the executable covers deterministic fake handshake and crypto seams plus a loopback UDP
   exchange.
+- `packages/quic-tls` is a separate Lake package that requires the root `quic` package and
+  pins `sc-tls-lean` v0.8.0 (git `https://github.com/scidonia/sc-tls-lean.git`, manifest rev
+  `766d720d0cc55416b634772b192f807265c2e6c2`): build and check it with
+  `nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && lake exe quic-tls-check'`
+  (310 pure cases in 17 groups, followed by 12 independent-peer groups run through
+  `tests/peer-exchange.sh` against an OpenSSL QUIC-TLS C peer over loopback with credentials
+  generated at run time under a temporary directory; the executable links OpenSSL with
+  `-lssl -lcrypto`). The `QuicTls` library exposes `QuicTls.Config`, `Mapping`, and the
+  concrete IO `QuicTls.Adapter`/`adapter` over `Tls.Handshake.Session` (`start`, `feed`,
+  `drain`, `abort`, `free`), with pure event/error mapping and `processNativeEvents`
+  projection into `Quic.Tls`; it exposes no pure `Quic.Handshake` value and imports no
+  `Std.Async` or `LeanIn`. The root `Quic` library and root `lakefile.lean` remain FFI-free
+  and never require the package or `Tls`. The package's contract checks are
+  `bash packages/quic-tls/tests/contract-package.sh` (PKG1: pinned manifest, offline fixture
+  bundle, fresh package build and check) and
+  `bash packages/quic-tls/tests/contract-root-ffi-free.sh` (FFI1: root paths unchanged from
+  the base revision and free of FFI imports or `@[extern]`, with root `lake build` and
+  `quic-check` green).
 - `lake build` and `quic-check` are coding and check evidence only: neither performs an
   operational connection or exercises a socket; the pure engine's scripted peer exchanges are
   in-memory value checks, not a live peer or network. The package build and `quic-crypto-check`
-  are likewise vector and contract evidence, not live TLS or network behavior.
+  are likewise vector and contract evidence. `quic-tls-check` and its loopback peer exchanges
+  exercise a real TLS 1.3 handshake session against an independent OpenSSL C peer on
+  `127.0.0.1` with temporary runtime-generated credentials, never a public network; the
+  `QuicTls` library itself performs no socket or network IO.
 - Status: the pure, FFI-free core delivers the Q1 wire core (variable-length integers,
   packet-number encoding and reconstruction, long and short packet headers, frames, transport
   parameters), the Q2 packet-protection layer (caller-supplied crypto primitive interface,
@@ -85,9 +106,14 @@ which of the two ran.
   opaque connection and stream handles (`read`/`write`/`flush`/`close` plus
   `finish`/`reset`/`stopSending`), explicit clock timers, close, and typed errors, with
   injectable deterministic fake handshake and crypto seams and a loopback UDP check. The
-  concrete `sc-tls-lean` session adapter and driver and HTTP/3 (in `sc-http-lean`) remain
-  unbuilt and planned; Retry, pure-core AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT,
-  connection migration and path validation, and pure-core socket behavior remain deferred. The
+  delivered TLS handshake adapter (`packages/quic-tls`, over pinned `sc-tls-lean` v0.8.0)
+  exposes a concrete IO `QuicTls.Adapter`/`adapter` over `Tls.Handshake.Session` with pure
+  `Config` and event/error mapping and `processNativeEvents` projection into `Quic.Tls`, no
+  pure `Quic.Handshake` value, and independent OpenSSL peer exchanges with runtime-generated
+  temporary credentials; the pure `Quic` library remains FFI-free. The real loopback
+  connection driver and HTTP/3 (in `sc-http-lean`) remain unbuilt and planned; Retry,
+  pure-core AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path
+  validation, and pure-core socket behavior remain deferred. The
   `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
   reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 
@@ -102,20 +128,22 @@ which of the two ran.
   primitive's byte-level behavior is pinned by known-answer vectors, not by a proof of OpenSSL.
 - The pure core imports no `ScCrypto`, `LeanIn`, or `Std.Async`, uses no `@[extern]`, reads no
   clock, and opens no socket. Time, datagrams, and timers reach the core as explicit inputs; the
-  carrier performs the effects, and the FFI primitives live in `packages/quic-crypto`.
+  carrier performs the effects, the FFI primitives live in `packages/quic-crypto`, and the TLS
+  handshake adapter lives in `packages/quic-tls`.
 
 ## Structure
 
 - `Quic` is the root module; `Quic/` holds the pure protocol core.
 - `packages/` holds separate runtime packages: `packages/quic-crypto` is the delivered crypto FFI
-  adapter exposing `QuicCrypto`; `packages/quic-leanin/` is the delivered LeanIn carrier package
+  adapter exposing `QuicCrypto`; `packages/quic-tls` is the delivered TLS handshake adapter
+  exposing `QuicTls`; `packages/quic-leanin/` is the delivered LeanIn carrier package
   (LeanIn v0.26.1 pinned): a client and server carrier over `Udp.PinnedClient` on one owner
   lane, destination-CID demux, opaque connection and stream handles, explicit clock timers,
   close, and typed errors, with deterministic fake handshake and crypto seams and a loopback
   check under its `tests/`.
 - `tests/` holds the `quic-check` executable, vector checks, and contract checks, including
   scripted peer exchanges over the pure engine; loopback peer fixtures live in the carrier
-  package's own `tests/`.
+  package's own `tests/` and in `packages/quic-tls/tests/`.
 - `ROADMAP.md` records the exploration, decisions, upstream requirements, and sequencing.
 
 ## Commits
