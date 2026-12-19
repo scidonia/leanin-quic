@@ -31,6 +31,11 @@ which of the two ran.
   pinned manifest, offline fixture bundle, fresh package build and check) and
   `bash packages/quic-crypto/tests/contract-root-ffi-free.sh` (FFI1: root paths unchanged and
   free of FFI imports or `@[extern]`).
+- The LeanIn carrier is a separate package, `packages/quic-leanin` (LeanIn v0.26.0 pinned).
+  Build and check it with
+  `nix develop "path:$PWD" -c bash -c 'cd packages/quic-leanin && lake build && lake exe quic-leanin-check'`;
+  the executable covers deterministic fake handshake and crypto seams plus a loopback UDP
+  exchange.
 - `lake build` and `quic-check` are coding and check evidence only: neither performs an
   operational connection or exercises a socket; the pure engine's scripted peer exchanges are
   in-memory value checks, not a live peer or network. The package build and `quic-crypto-check`
@@ -75,10 +80,14 @@ which of the two ran.
   `Quic.CryptoPrimitives` plus raw HKDF, AEAD (AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305),
   AES-ECB/ChaCha20 header-protection blocks and OS random bytes; AES-256-GCM is on the package
   raw surface only, while the core's `CryptoPrimitives` interface maps AES-128-GCM and
-  ChaCha20-Poly1305. The concrete `sc-tls-lean` session adapter and driver, the LeanIn carrier
-  (Q6, `packages/quic-leanin`), and HTTP/3 (in `sc-http-lean`) remain unbuilt and planned;
-  Retry, pure-core AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and
-  path validation, and socket behavior remain deferred. The
+  ChaCha20-Poly1305. The LeanIn carrier (Q6, `packages/quic-leanin`) is delivered over LeanIn
+  v0.26.0: a client and server carrier on owner-pinned UDP endpoints with destination-CID demux,
+  opaque connection and stream handles (`read`/`write`/`flush`/`close` plus
+  `finish`/`reset`/`stopSending`), explicit clock timers, close, and typed errors, with
+  injectable deterministic fake handshake and crypto seams and a loopback UDP check. The
+  concrete `sc-tls-lean` session adapter and driver and HTTP/3 (in `sc-http-lean`) remain
+  unbuilt and planned; Retry, pure-core AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT,
+  connection migration and path validation, and pure-core socket behavior remain deferred. The
   `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
   reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 
@@ -99,9 +108,14 @@ which of the two ran.
 
 - `Quic` is the root module; `Quic/` holds the pure protocol core.
 - `packages/` holds separate runtime packages: `packages/quic-crypto` is the delivered crypto FFI
-  adapter exposing `QuicCrypto`, and the LeanIn carrier is planned as `packages/quic-leanin`.
+  adapter exposing `QuicCrypto`; `packages/quic-leanin/` is the delivered LeanIn carrier package
+  (LeanIn v0.26.0 pinned): a client and server carrier over `Udp.PinnedClient` on one owner
+  lane, destination-CID demux, opaque connection and stream handles, explicit clock timers,
+  close, and typed errors, with deterministic fake handshake and crypto seams and a loopback
+  check under its `tests/`.
 - `tests/` holds the `quic-check` executable, vector checks, and contract checks, including
-  scripted peer exchanges over the pure engine; loopback peer fixtures are planned.
+  scripted peer exchanges over the pure engine; loopback peer fixtures live in the carrier
+  package's own `tests/`.
 - `ROADMAP.md` records the exploration, decisions, upstream requirements, and sequencing.
 
 ## Commits

@@ -1,7 +1,7 @@
 # leanin-quic
 
 A Lean 4 QUIC stack: a runtime-free QUIC protocol core intended to be machine-checked, with a
-carrier package planned to run it on LeanIn's UDP datagram socket.
+LeanIn carrier package at `packages/quic-leanin` that runs it on LeanIn's UDP datagram socket.
 
 Status: The pure, FFI-free core delivers the Q1 wire layer (varints, packet numbers, long and
 short packet headers, frames, transport parameters), the Q2 packet-protection layer (crypto
@@ -41,11 +41,15 @@ socket. The delivered crypto FFI adapter (`packages/quic-crypto`, over `sc-crypt
 supplies a concrete `Quic.CryptoPrimitives` plus raw HKDF, AEAD (AES-128-GCM, AES-256-GCM and
 ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and OS random bytes; the pure
 `Quic` library stays FFI-free, and its `CryptoPrimitives` interface maps only AES-128-GCM and
-ChaCha20-Poly1305, with AES-256-GCM on the package raw surface. The concrete `sc-tls-lean`
-session adapter and driver, the LeanIn carrier (Q6, `packages/quic-leanin`), and HTTP/3 (in
+ChaCha20-Poly1305, with AES-256-GCM on the package raw surface. The LeanIn carrier (Q6,
+`packages/quic-leanin`) is delivered over LeanIn v0.26.0: a client and server carrier on
+owner-pinned UDP endpoints with destination-CID demux, opaque connection and stream handles
+(`read`/`write`/`flush`/`close` plus `finish`/`reset`/`stopSending`), explicit clock timers,
+close, and typed errors, with injectable deterministic fake handshake and crypto seams and a
+loopback UDP check. The concrete `sc-tls-lean` session adapter and driver and HTTP/3 (in
 `sc-http-lean`) remain unbuilt and planned; Retry, pure-core AES-256-GCM and
-`TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and socket behavior
-remain deferred. The
+`TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and pure-core socket
+behavior remain deferred. The
 `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
 reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 `ROADMAP.md` records the exploration: what QUIC requires, what "verified" should mean
@@ -59,7 +63,7 @@ here, the proposed layering, the upstream support needed from `leanin`, `sc-tls-
 | root `quic` | none | wire codecs (variable-length integers, packets, frames), packet protection and key schedule, stream and connection state machines, recovery and flow-control decisions, proofs |
 | `packages/quic-crypto` | OpenSSL (`-lcrypto`) | concrete `Quic.CryptoPrimitives` adapter over `sc-crypto-ffi` v0.2.0: HKDF-SHA256 extract/expand/labeled expansion, AES-128/256-GCM and ChaCha20-Poly1305 AEAD, AES-ECB and ChaCha20 header-protection blocks, OS random bytes |
 | `packages/quic-leanin` | LeanIn | datagram loop over `LeanIn.Net.Udp.PinnedClient`, timers on the runtime clock, connection demux, stream handles |
-| `sc-tls-lean` (external) | none | record-free TLS 1.3 handshake session (TLS phases, exported traffic secrets, opaque extension payload, ALPN, alerts) for QUIC (RFC 9001); handshake-session branch awaits merge, and the concrete adapter/driver is not yet built |
+| `sc-tls-lean` (external) | none | record-free TLS 1.3 handshake session (TLS phases, exported traffic secrets, opaque extension payload, ALPN, alerts) for QUIC (RFC 9001); v0.8.0 shipped, and the concrete adapter (`packages/quic-tls`) is in progress |
 | `sc-http-lean` (consumer) | none | HTTP/3 framing and QPACK over the QUIC stream seam; its transport package drives a QUIC connection |
 
 The core keeps the same split `sc-http-lean` uses: the library defines values and decisions and
@@ -72,6 +76,7 @@ performs no I/O; an adapter owns the socket, timers, and executor. HTTP/3 stays 
 nix develop "path:$PWD" -c lake build
 nix develop "path:$PWD" -c lake exe quic-check
 nix develop "path:$PWD" -c bash -c 'cd packages/quic-crypto && lake build && lake exe quic-crypto-check'
+nix develop "path:$PWD" -c bash -c 'cd packages/quic-leanin && lake build && lake exe quic-leanin-check'
 ```
 
 `lake build` builds the pure `Quic` library, the only default target. `quic-check` is the
@@ -83,6 +88,9 @@ adapter library, and `quic-crypto-check` links OpenSSL (`-lcrypto`) and runs its
 behavior contracts (457 cases in 26 groups). The pure `Quic` library and root `lakefile.lean`
 remain FFI-free. The package's `packages/quic-crypto/tests/contract-package.sh` and
 `packages/quic-crypto/tests/contract-root-ffi-free.sh` verify its pinned manifest and offline
-bundle provisioning, and the FFI-free root boundary,
-respectively. The LeanIn carrier (`packages/quic-leanin`) remains planned. See `ROADMAP.md` for
-the planned layout and `AGENTS.md` for the repository's build and proof decisions.
+bundle provisioning, and the FFI-free root boundary, respectively. The LeanIn carrier is the
+separate `packages/quic-leanin` package (LeanIn v0.26.0 pinned); the package command builds
+`QuicLeanin` and runs `quic-leanin-check`, which covers deterministic fake handshake and crypto
+seams plus a loopback UDP exchange. The concrete `sc-tls-lean` session adapter and driver
+(`packages/quic-tls`) and HTTP/3 remain unbuilt and have no package command. See `ROADMAP.md`
+for the planned layout and `AGENTS.md` for the repository's build and proof decisions.

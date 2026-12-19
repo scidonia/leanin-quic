@@ -39,11 +39,14 @@ reads a clock, or opens a socket. The delivered crypto FFI adapter (`packages/qu
 pinned `sc-crypto-ffi` v0.2.0) supplies a concrete `Quic.CryptoPrimitives` plus raw HKDF, AEAD
 (AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and
 OS random bytes; AES-256-GCM is on the package raw surface only, while the core's
-`CryptoPrimitives` interface maps AES-128-GCM and ChaCha20-Poly1305. The concrete `sc-tls-lean`
-session adapter and driver, the LeanIn carrier (Q6, `packages/quic-leanin`) and HTTP/3 (in
+`CryptoPrimitives` interface maps AES-128-GCM and ChaCha20-Poly1305. The LeanIn carrier (Q6,
+`packages/quic-leanin`) is delivered over LeanIn v0.26.0: client and server carrier on
+owner-pinned UDP endpoints, destination-CID demux, opaque connection and stream handles,
+explicit clock timers, close, typed errors, deterministic fake handshake and crypto seams, and a
+loopback UDP check. The concrete `sc-tls-lean` session adapter and driver and HTTP/3 (in
 `sc-http-lean`) remain unbuilt and planned; Retry, pure-core AES-256-GCM and
-`TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and socket behavior
-remain deferred.
+`TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and pure-core socket
+behavior remain deferred.
 The `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
 reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 This note records what building leanin-quic takes: what QUIC requires, what "verified"
@@ -625,9 +628,9 @@ independent and may land concurrently. TB depends on P2. The shared registry fil
 (`Quic.lean`, `Quic/Error.lean`, `tests/QuicCheck/Vectors.lean`,
 `tests/QuicCheck/Contracts.lean`) and status documentation (`README.md`, `AGENTS.md`,
 `ROADMAP.md`) are advisory shared surfaces: items add separate imports, entries, and prose,
-which are merged and re-gated. The crypto FFI adapter is delivered as `packages/quic-crypto`
-(Milestone 4); the concrete `sc-tls-lean` adapter/driver, the LeanIn carrier (Q6), and HTTP/3
-remain later work.
+which are merged and re-gated. The crypto FFI adapter (`packages/quic-crypto`) and the LeanIn
+carrier (`packages/quic-leanin`) are delivered in Milestone 4; the concrete `sc-tls-lean`
+adapter/driver (TA) and HTTP/3 remain later work.
 
 ## 11. Milestone 3 connection engine
 
@@ -660,9 +663,10 @@ CE consumes the transport-parameter interface (`TP`) owned by PA, so the two ite
 PA's codec repair is delivered, and the connection engine is the only pure item that could
 follow without the still-unreleased runtime adapters; it is now delivered.
 
-The crypto FFI adapter is delivered as `packages/quic-crypto`; the concrete `sc-tls-lean` session
-adapter/driver, LeanIn carrier (`packages/quic-leanin`) and HTTP/3 follow once their runtime
-prerequisites are in place; the carrier needs `sc-tls-lean#19` merged and tagged.
+The crypto FFI adapter (`packages/quic-crypto`) and LeanIn carrier (`packages/quic-leanin`) are
+delivered with injectable fake handshake and crypto seams; the concrete `sc-tls-lean` session
+adapter/driver (`packages/quic-tls`, against v0.8.0) and HTTP/3 follow, and the real loopback
+connection driver needs the adapter packages in place.
 
 ## 12. Milestone 4 runtime adapters and carrier
 
@@ -695,11 +699,16 @@ end-to-end loopback connection driver follows once the adapter packages land; HT
   library remains FFI-free with AES-128-GCM and ChaCha20-Poly1305, and Retry (Appendix A.4)
   stays deferred.
 
-- **CA — LeanIn UDP carrier (planned, not yet built).** `packages/quic-leanin` is planned to
-  run the pure connection engine over `Udp.PinnedClient` on a LeanIn carrier lane with explicit
-  `Runtime.Clock` timers, datagram receive/send, connection demux, and stream handles exposing
-  `read`/`write`/`flush`/`close` plus finish/reset/stopSending. Loopback UDP checks will inject
-  deterministic fake handshake and crypto seams and cover timer, close, and error behavior.
+- **CA — LeanIn UDP carrier (delivered).** `packages/quic-leanin` requires the root `quic`
+  package and pins LeanIn v0.26.0 (git `https://github.com/scidonia/leanin.git`, rev
+  `8e75510b78165c89c7d1f1207c4e1de42dc093f8`). Its `QuicLeanin` package runs the pure connection
+  engine over `Udp.PinnedClient` on one owner lane with explicit `Runtime.Clock` timers,
+  datagram receive/send, destination-CID demux, and opaque connection and stream handles
+  exposing `read`/`write`/`flush`/`close` plus `finish`/`reset`/`stopSending`, close, and typed
+  errors. `quic-leanin-check` covers deterministic fake handshake and crypto seams over a
+  loopback UDP exchange and pinned behavior contracts (1,573 cases including the package
+  boundary, pure-core boundary, and pinned-loopback client exchange groups); the root `Quic`
+  library and root `lakefile.lean` remain free of LeanIn and FFI imports.
 
 - **TA — TLS adapter (planned).** `packages/quic-tls` is planned to expose a concrete
   `Quic.Handshake` backed by `sc-tls-lean` v0.8.0's `Tls.Handshake`: phase-tagged handshake
