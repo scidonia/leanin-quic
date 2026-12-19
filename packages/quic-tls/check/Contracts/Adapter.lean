@@ -710,6 +710,14 @@ private def setupAffirmativeCase : IO (Except String Unit) := guardAction do
             "setup affirmative: the peer reported no received subject messages"
           ensureSetup (rxMessages.any (fun entry => setupMessageType entry == some 1))
             s!"setup affirmative: peer received messages {reprStr rxMessages} had no ClientHello type 1"
+          for phase in [0, 1, 2, 3] do
+            let key := s!"rx_bytes_{phase}"
+            match setupReportFirst audit.reports key with
+            | none =>
+                throw (IO.userError s!"setup affirmative: peer report has no {key}")
+            | some value =>
+                if (phase == 0 || phase == 2) && value.isEmpty then
+                  throw (IO.userError s!"setup affirmative: peer reported empty {key}, expected received client bytes")
           ensureSetupEq "setup affirmative: peer saw client certificate" (some "1")
             (setupReportFirst audit.reports "client_cert_present")
           ensureSetupEq "setup affirmative: peer verified client certificate" (some "1")
