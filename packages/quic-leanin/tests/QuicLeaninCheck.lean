@@ -5,6 +5,8 @@ import QuicLeaninCheck.Loopback
 import QuicLeaninCheck.Contracts.Slice1
 import QuicLeaninCheck.ServerDemux
 import QuicLeaninCheck.Contracts.Slice2
+import QuicLeaninCheck.Streams
+import QuicLeaninCheck.Contracts.Slice3
 
 /-!
 # `quic-leanin-check`
@@ -21,6 +23,9 @@ def main (_args : List String) : IO UInt32 := do
   let slice1 ← slice1ContractGroups
   let serverDemux ← serverDemuxGroups
   let slice2 ← slice2ContractGroups
+  let streams ← streamGroups
+  let slice3 ← slice3ContractGroups
   let ok ← runGroups
-    (cryptoGroups ++ handshakeGroups ++ [loopback] ++ slice1 ++ serverDemux ++ slice2)
+    (cryptoGroups ++ handshakeGroups ++ [loopback] ++ slice1 ++ serverDemux ++ slice2 ++
+      streams ++ slice3)
   pure (if ok then 0 else 1)
