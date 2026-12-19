@@ -54,13 +54,50 @@ which of the two ran.
   `bash packages/quic-tls/tests/contract-root-ffi-free.sh` (FFI1: root paths unchanged from
   the base revision and free of FFI imports or `@[extern]`, with root `lake build` and
   `quic-check` green).
+- `packages/quic-driver` is a separate Lake package that requires the root `quic` package and
+  the three adapter packages by path (`../quic-crypto`, `../quic-leanin`, `../quic-tls`) and
+  pins `sc-crypto-ffi` v0.2.0, LeanIn v0.26.1, and `sc-tls-lean` v0.8.0 in its manifest, with
+  three tracked offline dependency fixture bundles under `tests/fixtures/`: build and check it
+  with
+  `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && lake exe quic-driver-check'`
+  (nine behavior contract groups, 22 cases, through `tests/driver-check.sh`, which generates
+  temporary CA, server, and client credentials with OpenSSL at run time; the executable links
+  OpenSSL and libuv with `-lssl -lcrypto -luv`). The `QuicDriver` library exposes
+  `DriverError`, `TlsCredentials`, `ClientConfig`, `ServerConfig` (with
+  `defaultMintConnectionId`), `ConnectionObservation`, `ReadResult`,
+  `QuicDriver.Client.start`, `QuicDriver.Server.start`, and the opaque `ConnectionHandle`
+  (`localAddr`, `observation`, `waitEstablished`, `openStream`, `acceptStream`, `close`,
+  `closeApplication`, `waitClosed`, `shutdown`), `ServerHandle` (`localAddr`,
+  `acceptConnection`, `close`), and `StreamHandle` (`streamId`, `kind`, `closed`, `read`,
+  `write`, `flush`, `finish`, `reset`, `stopSending`, `close`). It drives the pure engine
+  through a scripted trace of real `QuicTls.adapter` operations, real `QuicCrypto.primitives`,
+  and one owner-pinned LeanIn UDP endpoint per client or server with explicit
+  `LeanIn.Runtime.Clock` timers; behavior contracts `DRV1`–`DRV9` pin the real loopback
+  handshake, idle timeout, connection close, concurrent bidirectional/unidirectional streams
+  with bounded reads and FIN, flow control and backpressure, reset/stop-sending lifecycle,
+  server refusal isolation, configuration and credential refusals (including mismatched ALPN
+  and a peer-rejected handshake), and closing the server with pending accept and close
+  waiters; the register `tests/driver-contract.md` names the groups `contract/drv-hs1`
+  (1 case), `contract/drv-idle1` (1), `contract/drv-close1` (2), `contract/drv-streams1` (2),
+  `contract/drv-flow1` (2), `contract/drv-reset1` (9), `contract/drv-isolate1` (1),
+  `contract/drv-refuse1` (3), and `contract/drv-srvclose1` (1). The root `Quic` library and
+  root `lakefile.lean` remain FFI-free and unchanged and
+  never require the package or its runtime imports. The package's contract checks are
+  `bash packages/quic-driver/tests/contract-package.sh` (PKG1: pinned manifest, tracked
+  offline dependency fixture bundles, fresh offline package build and check) and
+  `bash packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1: root paths unchanged and
+  free of FFI imports or `@[extern]`, with root `lake build` and `quic-check` green).
 - `lake build` and `quic-check` are coding and check evidence only: neither performs an
   operational connection or exercises a socket; the pure engine's scripted peer exchanges are
-  in-memory value checks, not a live peer or network. The package build and `quic-crypto-check`
-  are likewise vector and contract evidence. `quic-tls-check` and its loopback peer exchanges
-  exercise a real TLS 1.3 handshake session against an independent OpenSSL C peer on
-  `127.0.0.1` with temporary runtime-generated credentials, never a public network; the
-  `QuicTls` library itself performs no socket or network IO.
+  in-memory value checks, not a live peer or network. The package builds and
+  `quic-crypto-check` are likewise vector and contract evidence. `quic-tls-check` and its
+  loopback peer exchanges exercise a real TLS 1.3 handshake session against an independent
+  OpenSSL C peer on `127.0.0.1` with temporary runtime-generated credentials, never a public
+  network; the `QuicTls` library itself performs no socket or network IO. `quic-driver-check`
+  exercises real client and server `QuicDriver` connections over loopback UDP (`127.0.0.1`)
+  with real TLS 1.3 through `QuicTls.adapter` and `QuicCrypto.primitives`,
+  runtime-generated temporary credentials, and an explicit runtime or harness clock, never a
+  public network.
 - Status: the pure, FFI-free core delivers the Q1 wire core (variable-length integers,
   packet-number encoding and reconstruction, long and short packet headers, frames, transport
   parameters), the Q2 packet-protection layer (caller-supplied crypto primitive interface,
@@ -110,8 +147,17 @@ which of the two ran.
   exposes a concrete IO `QuicTls.Adapter`/`adapter` over `Tls.Handshake.Session` with pure
   `Config` and event/error mapping and `processNativeEvents` projection into `Quic.Tls`, no
   pure `Quic.Handshake` value, and independent OpenSSL peer exchanges with runtime-generated
-  temporary credentials; the pure `Quic` library remains FFI-free. The real loopback
-  connection driver and HTTP/3 (in `sc-http-lean`) remain unbuilt and planned; Retry,
+  temporary credentials; the pure `Quic` library remains FFI-free. The delivered loopback
+  connection driver (`packages/quic-driver`) composes the pure engine with
+  `QuicCrypto.primitives`, real `QuicTls.adapter` TLS 1.3 sessions, and the LeanIn UDP carrier
+  over owner-pinned loopback endpoints with explicit clock timers, exposing typed driver
+  errors and configuration, client and server entry points, and opaque connection, server,
+  and stream handles for bidirectional and unidirectional streams, bounded reads, buffered
+  write/flush/finish, reset/stop-sending, flow control, idle timeout, and connection close;
+  `quic-driver-check` runs nine real loopback behavior contract groups (22 cases) with
+  runtime-generated temporary credentials, and the package carries PKG1 and FFI1 boundary
+  checks. HTTP/3 (in `sc-http-lean`) and independent OpenSSL QUIC peer interop
+  (`packages/quic-interop`) remain unbuilt and planned; Retry,
   pure-core AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path
   validation, and pure-core socket behavior remain deferred. The
   `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
@@ -128,8 +174,8 @@ which of the two ran.
   primitive's byte-level behavior is pinned by known-answer vectors, not by a proof of OpenSSL.
 - The pure core imports no `ScCrypto`, `LeanIn`, or `Std.Async`, uses no `@[extern]`, reads no
   clock, and opens no socket. Time, datagrams, and timers reach the core as explicit inputs; the
-  carrier performs the effects, the FFI primitives live in `packages/quic-crypto`, and the TLS
-  handshake adapter lives in `packages/quic-tls`.
+  carrier and the loopback driver perform the effects, the FFI primitives live in
+  `packages/quic-crypto`, and the TLS handshake adapter lives in `packages/quic-tls`.
 
 ## Structure
 
@@ -140,10 +186,13 @@ which of the two ran.
   (LeanIn v0.26.1 pinned): a client and server carrier over `Udp.PinnedClient` on one owner
   lane, destination-CID demux, opaque connection and stream handles, explicit clock timers,
   close, and typed errors, with deterministic fake handshake and crypto seams and a loopback
-  check under its `tests/`.
+  check under its `tests/`; `packages/quic-driver/` is the delivered loopback connection
+  driver package exposing `QuicDriver` over the pure engine, `QuicCrypto`, `QuicTls`, and the
+  LeanIn UDP carrier, with opaque connection, server, and stream handles, typed errors, real
+  TLS 1.3 loopback behavior checks, and offline fixture bundles under its `tests/`.
 - `tests/` holds the `quic-check` executable, vector checks, and contract checks, including
   scripted peer exchanges over the pure engine; loopback peer fixtures live in the carrier
-  package's own `tests/` and in `packages/quic-tls/tests/`.
+  package's own `tests/`, in `packages/quic-tls/tests/`, and in the driver package's `tests/`.
 - `ROADMAP.md` records the exploration, decisions, upstream requirements, and sequencing.
 
 ## Commits
