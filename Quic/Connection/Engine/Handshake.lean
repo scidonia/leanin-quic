@@ -1,4 +1,5 @@
 import Quic.Connection.Engine.Types
+import Quic.Connection.Engine.Ids
 import Quic.Connection.Engine.Close
 import Quic.Connection.Engine.Packet
 import Quic.Connection.Engine.Streams
@@ -17,13 +18,21 @@ Completion data is validated with `decodePeerTransportParameters` (inside `Tls.p
 and role-aware `validateTransportParameters` using the peer's Initial Source Connection ID,
 the client's original Destination Connection ID, and any Retry Source Connection ID, with ALPN
 checked by `Tls.processEvents`. Accepted peer transport parameters also update the stream
-table's peer-granted send credit, per-stream send limits, and connection send limit.
+table's peer-granted send credit, per-stream send limits, and connection send limit, and set
+the local connection-ID manager's active limit to the peer's advertised
+`active_connection_id_limit` (fallback 2), which bounds locally issued connection IDs.
 Transport-parameter, TLS, alert, and ALPN refusals map to QUIC close codes
 (`transportParameterCloseCode`, `Tls.closeErrorCode`) and close the connection state with
 `CloseSource.transportError`. Accepted completion also refreshes the negotiated idle deadline
 from the peer transport parameters. The server confirms the handshake on completion and queues
 a `HANDSHAKE_DONE` frame in the application space when 1-RTT send keys are available; the
 client confirms on receipt of `HANDSHAKE_DONE`.
+
+`abortHandshakeSession` reports a handshake-abort refusal as `ConnectionError.handshake` so
+close paths surface it instead of silently dropping the session cleanup. When a
+handshake-processing failure closes the connection, a successful abort keeps the aborted
+session; an abort refusal falls back to closing with the original failure's mapped close code
+and clears the session.
 -/
 
 namespace Quic
@@ -123,8 +132,9 @@ def foldHandshakeEvents {S : Type} (prim : CryptoPrimitives) (tlsConfig : TlsCon
                   | .client => st2.handshakeConfirmed
                 let status' :=
                   if st2.status == .handshaking then .established else st2.status
+                let stWithLimit := applyPeerActiveConnectionIdLimit st2 tp'
                 let stCompleted : State S :=
-                  { st2 with
+                  { stWithLimit with
                       peerTransportParameters := some tp'
                       selectedAlpn := result.selectedAlpn
                       handshakeComplete := true
@@ -297,15 +307,18 @@ def applyHandshakeDone {S : Type} (st : State S) : Except ConnectionError (State
             handshakeConfirmed := true
             keyUpdate := { st.keyUpdate with confirmed := true } }
 
-/-- Best-effort abort of the handshake session when a connection-level close is recorded; the
-abort operation's outgoing events are not transmitted on a closed connection. -/
-def abortHandshakeSession {S : Type} (handshake : Handshake S) (st : State S) : State S :=
+/-- Abort the handshake session when a connection-level close is recorded; the abort
+operation's outgoing events are not transmitted on a closed connection. A successful abort keeps
+the updated session, and an abort refusal is returned as `ConnectionError.handshake` with no
+state returned. -/
+def abortHandshakeSession {S : Type} (handshake : Handshake S) (st : State S) :
+    Except ConnectionError (State S) :=
   match st.session with
-  | none => st
+  | none => .ok st
   | some s =>
       match handshake.abort s with
-      | .ok (s', _) => { st with session := some s' }
-      | .error _ => st
+      | .ok (s', _) => .ok { st with session := some s' }
+      | .error e => .error (.handshake e)
 
 /-- Close a connection state with a mapped error code and transport-error source. -/
 def closeWithCode {S : Type} (st : State S) (code : Nat) : State S :=
@@ -316,10 +329,13 @@ def closeWithCode {S : Type} (st : State S) (code : Nat) : State S :=
       source := .transportError }
 
 /-- Abort the handshake session and close the connection with a handshake-processing failure's
-mapped close code. -/
+mapped close code. A successful abort keeps the aborted session; an abort refusal falls back to
+closing with the original failure's close code and clears the session. -/
 def closeOnHandshakeFailure {S : Type} (handshake : Handshake S) (st : State S)
     (failure : HandshakeFailure) : State S :=
-  closeWithCode (abortHandshakeSession handshake st) failure.closeCode
+  match abortHandshakeSession handshake st with
+  | .ok stAborted => closeWithCode stAborted failure.closeCode
+  | .error _ => closeWithCode { st with session := none } failure.closeCode
 
 end Engine
 end Connection

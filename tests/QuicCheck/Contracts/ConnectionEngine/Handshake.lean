@@ -1962,6 +1962,12 @@ private def handshakeDoneCases : List CheckCase :=
 
 private def localIdsScript : FakeScript := { startReply := .ok [] }
 
+private def issueIdStep? (st? : Option (State FakeSession)) (now : Time) (cid : Bytes) :
+    Option (Except ConnectionError (State FakeSession × List Action)) :=
+  st?.map (fun st =>
+    step testPrimitives (scriptedHandshake localIdsScript) now st
+      (.issueConnectionId cid none))
+
 private def applyFrameOn? (st? : Option (State FakeSession)) (frame : Frame) :
     Option (Except ConnectionError (State FakeSession)) :=
   st?.map (fun st => applyReceivedFrame st .application frame)
@@ -1997,6 +2003,66 @@ private def handshakeConnectionIdsCases : List CheckCase :=
     dupTokenSt?.map (fun st =>
       step testPrimitives (scriptedHandshake localIdsScript) t2 st
         (.issueConnectionId [0x0d, 0x0e] (some token16)))
+  let local4Cfg : Config :=
+    { serverConfig with
+        localTransportParameters :=
+          { initialSourceConnectionId := some serverScid
+            activeConnectionIdLimit := some (v 4 (by decide)) } }
+  let local5Cfg : Config :=
+    { serverConfig with
+        localTransportParameters :=
+          { initialSourceConnectionId := some serverScid
+            activeConnectionIdLimit := some (v 5 (by decide)) } }
+  let local2Cfg : Config :=
+    { serverConfig with
+        localTransportParameters :=
+          { initialSourceConnectionId := some serverScid
+            activeConnectionIdLimit := some (v 2 (by decide)) } }
+  let local4St0? := createState? local4Cfg localIdsScript
+  let local5St0? := createState? local5Cfg localIdsScript
+  let local2St0? := createState? local2Cfg localIdsScript
+  let peerTp5 : TransportParameters :=
+    { validClientTp with activeConnectionIdLimit := some (v 5 (by decide)) }
+  let peerTp2 : TransportParameters :=
+    { validClientTp with activeConnectionIdLimit := some (v 2 (by decide)) }
+  let peer5Limit? := peerTp5.activeConnectionIdLimit.map (fun value => value.value)
+  let peer2Limit? := peerTp2.activeConnectionIdLimit.map (fun value => value.value)
+  let completeLocal2Peer5? := serverCompleteRun? local2Cfg (tpEncoded? peerTp5) (some h3)
+  let completeLocal2Peer5St? := completeLocal2Peer5?.bind resultState?
+  let completeLocal5Peer2? := serverCompleteRun? local5Cfg (tpEncoded? peerTp2) (some h3)
+  let completeLocal5Peer2St? := completeLocal5Peer2?.bind resultState?
+  let completeLocal5Absent? := serverCompleteRun? local5Cfg (tpEncoded? validClientTp) (some h3)
+  let completeLocal5AbsentSt? := completeLocal5Absent?.bind resultState?
+  let absentPeerIssue1? := issueIdStep? completeLocal5AbsentSt? t1 [0x0b]
+  let absentPeerSt1? := absentPeerIssue1?.bind resultState?
+  let absentPeerIssue2? := issueIdStep? absentPeerSt1? t2 [0x0c]
+  let preLocal2First? := issueIdStep? local2St0? t1 [0x0b]
+  let preLocal2St1? := preLocal2First?.bind resultState?
+  let preLocal2Second? := issueIdStep? preLocal2St1? t2 [0x0c]
+  let preLocal5First? := issueIdStep? local5St0? t1 [0x0b]
+  let preLocal5St1? := preLocal5First?.bind resultState?
+  let preLocal5Second? := issueIdStep? preLocal5St1? t2 [0x0c]
+  let peer5Issue1? := issueIdStep? completeLocal2Peer5St? t1 [0x0b]
+  let peer5St1? := peer5Issue1?.bind resultState?
+  let peer5Issue2? := issueIdStep? peer5St1? t1 [0x0c]
+  let peer5St2? := peer5Issue2?.bind resultState?
+  let peer5Issue3? := issueIdStep? peer5St2? t1 [0x0d]
+  let peer5St3? := peer5Issue3?.bind resultState?
+  let peer5Issue4? := issueIdStep? peer5St3? t1 [0x0e]
+  let peer5St4? := peer5Issue4?.bind resultState?
+  let peer5Issue5? := issueIdStep? peer5St4? t2 [0x0f]
+  let peer2Issue1? := issueIdStep? completeLocal5Peer2St? t1 [0x0b]
+  let peer2St1? := peer2Issue1?.bind resultState?
+  let peer2Issue2? := issueIdStep? peer2St1? t2 [0x0c]
+  let peer2Retire? := peer2St1?.map (fun st =>
+    step testPrimitives (scriptedHandshake localIdsScript) t1 st (.retireConnectionId 0))
+  let peer2RetireSt? := peer2Retire?.bind resultState?
+  let peer2AfterRetireIssue? := issueIdStep? peer2RetireSt? t2 [0x0c]
+  let peer2AfterRetireIssueSt? := peer2AfterRetireIssue?.bind resultState?
+  let expectedPeer2AfterRetire? := peer2RetireSt?.bind (fun st =>
+    match ConnectionIds.issue st.localConnectionIds [0x0c] none with
+    | .ok (_, ids) => some ids
+    | .error _ => none)
   let limit2Cfg : Config :=
     { serverConfig with
         localTransportParameters :=
@@ -2077,6 +2143,28 @@ private def handshakeConnectionIdsCases : List CheckCase :=
     fieldOfState? peerLimitAcceptSt? (fun st =>
       (st.peerConnectionIds.filter (fun e => e.status == .active)).head?.map
         (fun e => e.connectionId))
+  let peerHighCfg : Config :=
+    { clientConfig with
+        localTransportParameters :=
+          { activeConnectionIdLimit := some (v 4 (by decide)) } }
+  let peerHighSt0? := createState? peerHighCfg peerScript
+  let cidD : Bytes := [0x2d, 0x2e]
+  let tokenD : Bytes := List.replicate 16 (0x44 : UInt8)
+  let cidE : Bytes := [0x2f, 0x30]
+  let tokenE : Bytes := List.replicate 16 (0x55 : UInt8)
+  let peerHigh0? := peerStep? peerHighSt0? 0 [frameSeq0A]
+  let peerHighSt1? := peerHigh0?.bind resultState?
+  let peerHigh1? := peerStep? peerHighSt1? 1 [frameSeq1B]
+  let peerHighSt2? := peerHigh1?.bind resultState?
+  let peerHigh2? := peerStep? peerHighSt2? 2 [frameSeq2C]
+  let peerHighSt3? := peerHigh2?.bind resultState?
+  let frameSeq3D :=
+    Frame.newConnectionId (v 3 (by decide)) (v 0 (by decide)) cidD tokenD
+  let peerHigh3? := peerStep? peerHighSt3? 3 [frameSeq3D]
+  let peerHighSt4? := peerHigh3?.bind resultState?
+  let frameSeq4E :=
+    Frame.newConnectionId (v 4 (by decide)) (v 0 (by decide)) cidE tokenE
+  let peerHigh4? := peerStep? peerHighSt4? 4 [frameSeq4E]
   let serverRetireScript : FakeScript :=
     { startReply :=
         (.ok [secretEvent .application .client .aes128GcmSha256 appSecretClient] :
@@ -2302,6 +2390,64 @@ private def handshakeConnectionIdsCases : List CheckCase :=
   , checkEq "peer/refuse/retire-already"
       (some (.connectionId .alreadyRetired))
       (peerRetireSecond?.bind errorOfResult)
+  , checkEq "create-default/local-limit-4-active-limit" (some 2)
+      (local4St0?.map (fun st => st.localConnectionIds.activeLimit))
+  , checkEq "create-default/local-limit-5-active-limit" (some 2)
+      (local5St0?.map (fun st => st.localConnectionIds.activeLimit))
+  , checkEq "create-default/local-limit-2-active-limit" (some 2)
+      (local2St0?.map (fun st => st.localConnectionIds.activeLimit))
+  , checkEq "create-default/initial-active-count" (some 1)
+      (local4St0?.map (fun st => ConnectionIds.activeCount st.localConnectionIds))
+  , checkEq "pre-peer/local2-first-ok" (some true) (preLocal2First?.map okFlag)
+  , checkEq "pre-peer/local2-second-refused" (some (.connectionId .activeLimitExceeded))
+      (preLocal2Second?.bind errorOfResult)
+  , checkEq "pre-peer/local5-first-ok" (some true) (preLocal5First?.map okFlag)
+  , checkEq "pre-peer/local5-second-refused" (some (.connectionId .activeLimitExceeded))
+      (preLocal5Second?.bind errorOfResult)
+  , checkEq "post-peer/local2-peer5-ok" (some true) (completeLocal2Peer5?.map okFlag)
+  , checkEq "post-peer/local2-peer5-active-limit-peer-value" peer5Limit?
+      (completeLocal2Peer5St?.map (fun st => st.localConnectionIds.activeLimit))
+  , checkEq "post-peer/local2-peer5-active-count" (some 1)
+      (completeLocal2Peer5St?.map (fun st => ConnectionIds.activeCount st.localConnectionIds))
+  , checkEq "post-peer/local5-peer2-ok" (some true) (completeLocal5Peer2?.map okFlag)
+  , checkEq "post-peer/local5-peer2-active-limit-peer-value" peer2Limit?
+      (completeLocal5Peer2St?.map (fun st => st.localConnectionIds.activeLimit))
+  , checkEq "post-peer/local2-peer5-issue1-ok" (some true) (peer5Issue1?.map okFlag)
+  , checkEq "post-peer/local2-peer5-issue4-ok" (some true) (peer5Issue4?.map okFlag)
+  , checkEq "post-peer/local2-peer5-active-count-5" (some 5)
+      (peer5St4?.map (fun st => ConnectionIds.activeCount st.localConnectionIds))
+  , checkEq "post-peer/local2-peer5-next-sequence" (some 5)
+      (peer5St4?.map (fun st => ConnectionIds.nextSequence st.localConnectionIds))
+  , checkEq "post-peer/local2-peer5-issue5-refused"
+      (some (.connectionId .activeLimitExceeded))
+      (peer5Issue5?.bind errorOfResult)
+  , checkEq "post-peer/local5-peer2-issue1-ok" (some true) (peer2Issue1?.map okFlag)
+  , checkEq "post-peer/local5-peer2-issue2-refused"
+      (some (.connectionId .activeLimitExceeded))
+      (peer2Issue2?.bind errorOfResult)
+  , checkEq "post-peer/local5-absent-peer-tp-ok" (some true)
+      (completeLocal5Absent?.map okFlag)
+  , checkEq "post-peer/local5-absent-peer-active-limit-fallback" (some 2)
+      (completeLocal5AbsentSt?.map (fun st => st.localConnectionIds.activeLimit))
+  , checkEq "post-peer/local5-absent-peer-issue1-ok" (some true)
+      (absentPeerIssue1?.map okFlag)
+  , checkEq "post-peer/local5-absent-peer-issue2-refused"
+      (some (.connectionId .activeLimitExceeded))
+      (absentPeerIssue2?.bind errorOfResult)
+  , checkEq "post-peer/retire-ok" (some true) (peer2Retire?.map okFlag)
+  , checkEq "post-peer/retire-is-retired" (some true)
+      (peer2RetireSt?.map (fun st => ConnectionIds.isRetired st.localConnectionIds 0))
+  , checkEq "post-peer/post-retire-issue-ok" (some true)
+      (peer2AfterRetireIssue?.map okFlag)
+  , checkEq "post-peer/post-retire-manager" expectedPeer2AfterRetire?
+      (peer2AfterRetireIssueSt?.map (fun st => st.localConnectionIds))
+  , checkEq "peer-local-tp/accept-seq0-3-ok" (some true) (peerHigh3?.map okFlag)
+  , checkEq "peer-local-tp/active-count-4" (some 4)
+      (peerHighSt4?.map (fun st =>
+        (st.peerConnectionIds.filter (fun e => e.status == .active)).length))
+  , checkEq "peer-local-tp/limit-exceeded-refused"
+      (some (.connectionId .activeLimitExceeded))
+      (peerHigh4?.bind errorOfResult)
   ]
 
 /-! ## Group 7: handshake-tls-failures -/
@@ -2320,6 +2466,19 @@ private def serverFeedErrorRun? (cfg : Config) (error : HandshakeError) :
 
 private def createTimeError? (script : FakeScript) : Option ConnectionError :=
   errorOfResult (createResult clientConfig script)
+
+private def serverFeedErrorAbortRun? (cfg : Config) (error abortError : HandshakeError) :
+    Option (Except ConnectionError (State FakeSession × List Action)) :=
+  let script : FakeScript :=
+    { startReply := .ok []
+      feedReplies := [.error error]
+      abortReply := .error abortError }
+  let raw? := rawInitial? initialClientKeys dcid clientScid 0
+    [Frame.crypto off0 clientHelloM]
+  match createState? cfg script, raw? with
+  | some st, some bs =>
+      some (step testPrimitives (scriptedHandshake script) t1 st (.receiveDatagram bs))
+  | _, _ => none
 
 private def handshakeTlsFailuresCases : List CheckCase :=
   let malformedCause :=
@@ -2440,7 +2599,33 @@ private def handshakeTlsFailuresCases : List CheckCase :=
         ((resultActions? acceptStartRes).map (fun acts =>
           acts.length == 1 && allSendDatagrams acts))
     ]
+  let failAbortRes? := serverFeedErrorAbortRun? serverConfig (.alert 0x28) .keyUpdate
+  let failAbortSt? := failAbortRes?.bind resultState?
+  let successAbortSt? := (serverFeedErrorRun? serverConfig (.alert 0x28)).bind resultState?
+  let failAbortCases :=
+    [ checkEq "fail-abort/alert-28/ok" (some true) (failAbortRes?.map okFlag)
+    , checkEq "fail-abort/alert-28/status" (some Status.closed)
+        (fieldOfState? failAbortSt? (fun st => st.status))
+    , checkEq "fail-abort/alert-28/close-info"
+        (some (some (transportClose (closeErrorCode (.handshake (.alert 0x28))))))
+        (fieldOfState? failAbortSt? (fun st => st.closeInfo))
+    , checkEq "fail-abort/alert-28/close-code-value" (some (some 0x0128))
+        (fieldOfState? failAbortSt? (fun st => st.closeInfo.map (fun c => c.errorCode)))
+    , checkEq "fail-abort/alert-28/source" (some (some CloseSource.transportError))
+        (fieldOfState? failAbortSt? (fun st => st.closeInfo.map (fun c => c.source)))
+    , checkEq "fail-abort/alert-28/handshake-complete" (some false)
+        (fieldOfState? failAbortSt? (fun st => st.handshakeComplete))
+    , checkEq "fail-abort/alert-28/actions-empty" (some (.ok ([] : List Action)))
+        (actionsResultOf? failAbortRes?)
+    , checkEq "fail-abort/alert-28/session-cleared" (some true)
+        (failAbortSt?.map (fun st => st.session.isNone))
+    , checkEq "fail-abort/alert-28/paired-session-aborted" (some true)
+        (successAbortSt?.map (fun st => st.session.map (fun s => s.aborted) == some true))
+    , checkEq "fail-abort/alert-28/paired-session-present" (some true)
+        (successAbortSt?.map (fun st => st.session.isSome))
+    ]
   acceptChecks ++ feedErrorCases ++ bindingEventCases ++ createFailureCases
+    ++ failAbortCases
 
 def groups : List CheckGroup :=
   [ { name := "contract/connection-engine/handshake-create", cases := handshakeCreateCases }

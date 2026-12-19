@@ -10,11 +10,18 @@ refusal.
 Peer `NEW_CONNECTION_ID` frames are validated for sequence/`retire_prior_to` consistency,
 connection-ID and token length, duplicate sequences with conflicting values, duplicate
 connection-ID bytes or stateless-reset tokens across entries, and the local
-`active_connection_id_limit`. Accepted frames retire entries whose sequence is below
-`retire_prior_to`, append the new active entry, and advance `activeDcid` to the lowest active
-peer entry when the current destination connection ID is no longer active and the peer table
-offers another active connection ID. Peer `RETIRE_CONNECTION_ID` frames retire the named local
-connection ID through `ConnectionIds.retire`.
+`active_connection_id_limit`, which bounds only the active peer connection-ID set. Accepted
+frames retire entries whose sequence is below `retire_prior_to`, append the new active entry,
+and advance `activeDcid` to the lowest active peer entry when the current destination connection
+ID is no longer active and the peer table offers another active connection ID. Peer
+`RETIRE_CONNECTION_ID` frames retire the named local connection ID through
+`ConnectionIds.retire`.
+
+Locally issued connection IDs are bounded by the peer's negotiated
+`active_connection_id_limit` instead: the local manager starts at the RFC 9000 §18.2 default 2
+and adopts the peer's validated advertised value (fallback 2) when peer transport parameters are
+accepted. Lowering the limit assigns it exactly without retiring existing local entries; new
+issuance is refused while the active count has reached the limit.
 -/
 
 namespace Quic
@@ -27,6 +34,24 @@ def peerActiveConnectionIdLimit (config : Config) : Nat :=
   match config.localTransportParameters.activeConnectionIdLimit with
   | some v => v.value
   | none => 2
+
+/-- The peer's advertised active connection-ID limit from validated peer transport parameters,
+falling back to the RFC 9000 §18.2 default 2 when the parameter is absent. -/
+def peerAdvertisedActiveConnectionIdLimit (peerTp : TransportParameters) : Nat :=
+  match peerTp.activeConnectionIdLimit with
+  | some v => v.value
+  | none => 2
+
+/-- Set the local connection-ID manager's active limit to the peer's advertised
+`active_connection_id_limit`. Assigns the limit exactly even when it is below the current active
+count; existing entries are neither retired nor deleted, and new issuance refuses while the
+active count has reached the limit. -/
+def applyPeerActiveConnectionIdLimit {S : Type} (state : State S)
+    (peerTp : TransportParameters) : State S :=
+  { state with
+      localConnectionIds :=
+        { state.localConnectionIds with
+            activeLimit := peerAdvertisedActiveConnectionIdLimit peerTp } }
 
 /-- The active peer entry with the lowest sequence number, or `none` when no peer entry is
 active. -/

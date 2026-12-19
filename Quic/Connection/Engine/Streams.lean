@@ -11,7 +11,9 @@ contiguous reassembled bytes and FIN, writing STREAM frames within the per-strea
 connection send limits, finishing, resetting, stopping sending, replenishing receive flow
 credit with `MAX_DATA`/`MAX_STREAM_DATA` updates, and handling received stream and flow-control
 frames (`STREAM`, `RESET_STREAM`, `STOP_SENDING`, `MAX_DATA`, `MAX_STREAM_DATA`, `MAX_STREAMS`,
-`DATA_BLOCKED`, `STREAM_DATA_BLOCKED`, `STREAMS_BLOCKED`).
+`DATA_BLOCKED`, `STREAM_DATA_BLOCKED`, `STREAMS_BLOCKED`). Non-increasing `MAX_DATA`,
+`MAX_STREAM_DATA`, and `MAX_STREAMS` updates are ignored as no-ops with flow state unchanged;
+only strictly greater values raise a limit.
 
 Every operation returns `Except StreamError ...`; a refusal carries no state, so the caller's
 table is unchanged.
@@ -420,15 +422,18 @@ private def receiveStopSendingFrame (t : StreamTable) (sid : StreamId) (code : V
                   else
                     .ok (t2, [], [.streamStopped sid code])
 
-/-- Receive a MAX_DATA frame, raising the connection send limit. -/
+/-- Receive a MAX_DATA frame: a strictly greater value raises the connection send limit; a
+value at or below the current limit is ignored with the flow state unchanged (RFC 9000 §4.1). -/
 private def receiveMaxDataFrame (t : StreamTable) (limit : Varint) :
     Except StreamError (StreamTable × List Frame × List Action) :=
-  if limit.value < t.sendFlow.maxData then
-    .error .flowControlExceeded
+  if limit.value ≤ t.sendFlow.maxData then
+    .ok (t, [], [])
   else
     .ok ({ t with sendFlow := { t.sendFlow with maxData := limit.value } }, [], [])
 
-/-- Receive a MAX_STREAM_DATA frame, raising stream `sid`'s send limit. -/
+/-- Receive a MAX_STREAM_DATA frame: an absent or send-less stream is refused; a strictly
+greater value raises stream `sid`'s send limit; a value at or below the current stream limit is
+ignored with the send limit unchanged (RFC 9000 §4.1). -/
 private def receiveMaxStreamDataFrame (t : StreamTable) (sid : StreamId) (limit : Varint) :
     Except StreamError (StreamTable × List Frame × List Action) :=
   match ensureStream t sid with
@@ -440,8 +445,8 @@ private def receiveMaxStreamDataFrame (t : StreamTable) (sid : StreamId) (limit 
           match e.send with
           | none => .error .invalidTransition
           | some s =>
-              if limit.value < s.maxData then
-                .error .flowControlExceeded
+              if limit.value ≤ s.maxData then
+                .ok (t1, [], [])
               else
                 .ok ({ t1 with
                         entries :=
@@ -449,18 +454,25 @@ private def receiveMaxStreamDataFrame (t : StreamTable) (sid : StreamId) (limit 
                             { e with send := some { s with maxData := limit.value } } },
                      [], [])
 
-/-- Receive a MAX_STREAMS frame, raising the peer-granted credit of the matching local
-stream-ID space. -/
+/-- Receive a MAX_STREAMS frame for the matching local stream-ID space: a strictly greater
+value raises the peer-granted credit; a value at or below that space's current limit is ignored
+with both local spaces unchanged (RFC 9000 §4.6). -/
 private def receiveMaxStreamsFrame (t : StreamTable) (bidi : Bool) (limit : Varint) :
     Except StreamError (StreamTable × List Frame × List Action) :=
   if bidi then
-    match t.localBidi.updateMaxStreams limit.value with
-    | .error e => .error e
-    | .ok space => .ok ({ t with localBidi := space }, [], [])
+    if limit.value ≤ t.localBidi.maxStreams then
+      .ok (t, [], [])
+    else
+      match t.localBidi.updateMaxStreams limit.value with
+      | .error e => .error e
+      | .ok space => .ok ({ t with localBidi := space }, [], [])
   else
-    match t.localUni.updateMaxStreams limit.value with
-    | .error e => .error e
-    | .ok space => .ok ({ t with localUni := space }, [], [])
+    if limit.value ≤ t.localUni.maxStreams then
+      .ok (t, [], [])
+    else
+      match t.localUni.updateMaxStreams limit.value with
+      | .error e => .error e
+      | .ok space => .ok ({ t with localUni := space }, [], [])
 
 /-- Receive a DATA_BLOCKED frame, answering with the current connection receive limit. -/
 private def receiveDataBlocked (t : StreamTable) :

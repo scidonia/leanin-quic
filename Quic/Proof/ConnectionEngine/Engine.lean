@@ -62,14 +62,29 @@ private theorem enqueueCryptoWrites_antiAmp {S : Type} (st : State S) (writes : 
     (h : AntiAmp st) : AntiAmp (enqueueCryptoWrites st writes) := by
   simp [AntiAmp, enqueueCryptoWrites] at h ⊢; exact h
 
-private theorem abortHandshakeSession_antiAmp {S : Type} (handshake : Handshake S) (st : State S)
-    (h : AntiAmp st) : AntiAmp (abortHandshakeSession handshake st) := by
-  unfold abortHandshakeSession
-  split
-  · exact h
-  · split
-    · exact h
-    · simpa [AntiAmp] using h
+private theorem applyPeerActiveConnectionIdLimit_antiAmp {S : Type} (st : State S)
+    (tp : TransportParameters) (h : AntiAmp st) :
+    AntiAmp (applyPeerActiveConnectionIdLimit st tp) := by
+  simpa [AntiAmp, applyPeerActiveConnectionIdLimit] using h
+
+private theorem abortHandshakeSession_antiAmp {S : Type} (handshake : Handshake S)
+    (st st' : State S)
+    (h : abortHandshakeSession handshake st = .ok st') (hA : AntiAmp st) :
+    AntiAmp st' := by
+  unfold abortHandshakeSession at h
+  cases hs : st.session with
+  | none =>
+      simp [hs] at h
+      subst st'
+      exact hA
+  | some s =>
+      simp only [hs] at h
+      cases hab : handshake.abort s with
+      | error e => simp [hab] at h
+      | ok p =>
+          simp only [hab, Except.ok.injEq] at h
+          subst st'
+          simpa [AntiAmp] using hA
 
 private theorem applyHandshakeDone_antiAmp {S : Type} (st st' : State S)
     (h : applyHandshakeDone st = .ok st') (hA : AntiAmp st) : AntiAmp st' := by
@@ -370,10 +385,12 @@ private theorem foldHandshakeEvents_antiAmp {S : Type} (prim : CryptoPrimitives)
           · split at h
             · simp only [Except.ok.injEq] at h
               subst st'
-              simpa [AntiAmp, State.refreshIdleDeadline] using hst2
+              simpa [AntiAmp, State.refreshIdleDeadline, applyPeerActiveConnectionIdLimit]
+                using hst2
             · simp only [Except.ok.injEq] at h
               subst st'
-              simpa [AntiAmp, State.refreshIdleDeadline] using hst2
+              simpa [AntiAmp, State.refreshIdleDeadline, applyPeerActiveConnectionIdLimit]
+                using hst2
       · simp only [Except.ok.injEq] at h
         subst st'
         exact hst2
@@ -484,8 +501,15 @@ private theorem closeWithCode_antiAmp {S : Type} (st : State S) (code : Nat)
 private theorem closeOnHandshakeFailure_antiAmp {S : Type} (handshake : Handshake S)
     (st : State S) (failure : HandshakeFailure) (hA : AntiAmp st) :
     AntiAmp (closeOnHandshakeFailure handshake st failure) := by
-  unfold closeOnHandshakeFailure closeWithCode
-  exact enterClosed_antiAmp _ _ (abortHandshakeSession_antiAmp handshake st hA)
+  unfold closeOnHandshakeFailure
+  cases hab : abortHandshakeSession handshake st with
+  | error e =>
+      unfold closeWithCode
+      exact enterClosed_antiAmp _ _ (by simpa [AntiAmp] using hA)
+  | ok stAborted =>
+      unfold closeWithCode
+      exact enterClosed_antiAmp _ _
+        (abortHandshakeSession_antiAmp handshake st stAborted hab hA)
 
 private theorem assembleDatagram_antiAmp {S : Type} (prim : CryptoPrimitives)
     (st st' : State S) (space : PacketNumberSpace) (frames : List Frame) (datagram : Bytes)
@@ -977,9 +1001,14 @@ private theorem processClosingDatagram_antiAmp {S : Type} (prim : CryptoPrimitiv
     | ok o =>
         cases o with
         | some info =>
-            simp only [hscan, Except.ok.injEq, Prod.mk.injEq] at h
-            rcases h with ⟨rfl, _⟩
-            exact enterClosed_antiAmp _ _ (abortHandshakeSession_antiAmp handshake accepted hadm)
+            simp only [hscan] at h
+            cases hab : abortHandshakeSession handshake accepted with
+            | error e => simp [hab] at h
+            | ok stAborted =>
+                simp only [hab, Except.ok.injEq, Prod.mk.injEq] at h
+                rcases h with ⟨rfl, _⟩
+                exact enterClosed_antiAmp _ _
+                  (abortHandshakeSession_antiAmp handshake accepted stAborted hab hadm)
         | none =>
             simp only [hscan] at h
             exact releaseHeldSends_antiAmp prim now accepted st' [] actions' h hadm
@@ -1014,18 +1043,21 @@ private theorem handleLocalClose_antiAmp {S : Type} (prim : CryptoPrimitives)
     (h : handleLocalClose prim handshake now state application code reason = .ok (st', actions'))
     (hA : AntiAmp state) : AntiAmp st' := by
   have hAntiBase : AntiAmp (State.clearTransient state) := clearTransient_antiAmp state hA
-  have hAntiOpened : ∀ (frame : Frame) (space? : Option PacketNumberSpace),
-      AntiAmp (abortHandshakeSession handshake
+  have hAntiOpened : ∀ (frame : Frame) (space? : Option PacketNumberSpace)
+      (stAborted : State S),
+      abortHandshakeSession handshake
         { State.clearTransient state with
             status := .closing
             closeInfo := some (localCloseInfo code reason)
             idleDeadline := none
             closingDeadline := some (now + closingDrainTimeoutNs)
             closeFrame := some frame
-            closePacketSpace := space? }) := by
-    intro frame space?
+            closePacketSpace := space? } = .ok stAborted →
+      AntiAmp stAborted := by
+    intro frame space? stAborted hab
     apply abortHandshakeSession_antiAmp
-    simpa [AntiAmp, State.clearTransient] using hAntiBase
+    · exact hab
+    · simpa [AntiAmp, State.clearTransient] using hAntiBase
   cases application with
   | false =>
       unfold handleLocalClose at h
@@ -1037,18 +1069,41 @@ private theorem handleLocalClose_antiAmp {S : Type} (prim : CryptoPrimitives)
           simp only [hframe] at h
           cases hspace : State.transportCloseSpace state with
           | none =>
-              simp only [hspace, Except.ok.injEq, Prod.mk.injEq] at h
-              rcases h with ⟨rfl, _⟩
-              exact hAntiOpened frame none
+              simp only [hspace] at h
+              cases hab : abortHandshakeSession handshake
+                  { State.clearTransient state with
+                      status := .closing
+                      closeInfo := some (localCloseInfo code reason)
+                      idleDeadline := none
+                      closingDeadline := some (now + closingDrainTimeoutNs)
+                      closeFrame := some frame
+                      closePacketSpace := none } with
+              | error e => simp [hab] at h
+              | ok stAborted =>
+                  simp only [hab, Except.ok.injEq, Prod.mk.injEq] at h
+                  rcases h with ⟨rfl, _⟩
+                  exact hAntiOpened frame none stAborted hab
           | some space =>
               simp only [hspace] at h
-              split at h
-              · simp at h
-              · rename_i x stSent acts heq
-                simp only [Except.ok.injEq, Prod.mk.injEq] at h
-                rcases h with ⟨rfl, _⟩
-                exact sendFramesInSpace_antiAmp prim now _ stSent space [frame] []
-                  acts heq (hAntiOpened frame (some space))
+              cases hab : abortHandshakeSession handshake
+                  { State.clearTransient state with
+                      status := .closing
+                      closeInfo := some (localCloseInfo code reason)
+                      idleDeadline := none
+                      closingDeadline := some (now + closingDrainTimeoutNs)
+                      closeFrame := some frame
+                      closePacketSpace := some space } with
+              | error e => simp [hab] at h
+              | ok stAborted =>
+                  simp only [hab] at h
+                  cases hsend : sendFramesInSpace prim now stAborted space [frame] [] with
+                  | error e => simp [hsend] at h
+                  | ok p =>
+                      rcases p with ⟨stSent, acts⟩
+                      simp only [hsend, Except.ok.injEq, Prod.mk.injEq] at h
+                      rcases h with ⟨rfl, _⟩
+                      exact sendFramesInSpace_antiAmp prim now stAborted stSent space [frame] []
+                        acts hsend (hAntiOpened frame (some space) stAborted hab)
   | true =>
       unfold handleLocalClose at h
       dsimp only at h
@@ -1059,18 +1114,41 @@ private theorem handleLocalClose_antiAmp {S : Type} (prim : CryptoPrimitives)
           simp only [hframe] at h
           cases hspace : State.applicationCloseSpace state with
           | none =>
-              simp only [hspace, Except.ok.injEq, Prod.mk.injEq] at h
-              rcases h with ⟨rfl, _⟩
-              exact hAntiOpened frame none
+              simp only [hspace] at h
+              cases hab : abortHandshakeSession handshake
+                  { State.clearTransient state with
+                      status := .closing
+                      closeInfo := some (localCloseInfo code reason)
+                      idleDeadline := none
+                      closingDeadline := some (now + closingDrainTimeoutNs)
+                      closeFrame := some frame
+                      closePacketSpace := none } with
+              | error e => simp [hab] at h
+              | ok stAborted =>
+                  simp only [hab, Except.ok.injEq, Prod.mk.injEq] at h
+                  rcases h with ⟨rfl, _⟩
+                  exact hAntiOpened frame none stAborted hab
           | some space =>
               simp only [hspace] at h
-              split at h
-              · simp at h
-              · rename_i x stSent acts heq
-                simp only [Except.ok.injEq, Prod.mk.injEq] at h
-                rcases h with ⟨rfl, _⟩
-                exact sendFramesInSpace_antiAmp prim now _ stSent space [frame] []
-                  acts heq (hAntiOpened frame (some space))
+              cases hab : abortHandshakeSession handshake
+                  { State.clearTransient state with
+                      status := .closing
+                      closeInfo := some (localCloseInfo code reason)
+                      idleDeadline := none
+                      closingDeadline := some (now + closingDrainTimeoutNs)
+                      closeFrame := some frame
+                      closePacketSpace := some space } with
+              | error e => simp [hab] at h
+              | ok stAborted =>
+                  simp only [hab] at h
+                  cases hsend : sendFramesInSpace prim now stAborted space [frame] [] with
+                  | error e => simp [hsend] at h
+                  | ok p =>
+                      rcases p with ⟨stSent, acts⟩
+                      simp only [hsend, Except.ok.injEq, Prod.mk.injEq] at h
+                      rcases h with ⟨rfl, _⟩
+                      exact sendFramesInSpace_antiAmp prim now stAborted stSent space [frame] []
+                        acts hsend (hAntiOpened frame (some space) stAborted hab)
 
 private theorem applyOnePacket_antiAmp {S : Type} (prim : CryptoPrimitives)
     (handshake : Handshake S) (tlsConfig : TlsConfig) (now : Time)
@@ -1087,9 +1165,14 @@ private theorem applyOnePacket_antiAmp {S : Type} (prim : CryptoPrimitives)
       have hAntiApplied0 : AntiAmp { stApplied with pendingStreamActions := [] } := by
         simpa [AntiAmp] using hAntiApplied
       split at h
-      · simp only [Except.ok.injEq, Prod.mk.injEq] at h
-        rcases h with ⟨rfl, _⟩
-        exact abortHandshakeSession_antiAmp handshake _ hAntiApplied0
+      · cases hab : abortHandshakeSession handshake
+            { stApplied with pendingStreamActions := [] } with
+        | error e => simp [hab] at h
+        | ok stAborted =>
+            simp only [hab, Except.ok.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, _⟩
+            exact abortHandshakeSession_antiAmp handshake _
+              stAborted hab hAntiApplied0
       · cases hdrive : driveHandshakeLevels prim handshake tlsConfig
             { stApplied with pendingStreamActions := [] } with
         | error failure =>
@@ -1260,6 +1343,294 @@ private theorem foldl_probeFold_antiAmp {S : Type} (now : Time)
       simp only [List.foldl_cons]
       exact ih (probeFold now init sp) (probeFold_fst_antiAmp now init sp hA)
 
+private theorem flushPendingCreditFrames_antiAmp {S : Type} (prim : CryptoPrimitives)
+    (now : Time) (st st' : State S) (actions' : List Action)
+    (h : flushPendingCreditFrames prim now st = .ok (st', actions'))
+    (hA : AntiAmp st) : AntiAmp st' := by
+  unfold flushPendingCreditFrames at h
+  cases hq : st.pendingCreditFrames with
+  | nil =>
+      simp only [hq, Except.ok.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨rfl, _⟩
+      exact hA
+  | cons frame rest =>
+      simp only [hq] at h
+      split at h
+      · simp only [Except.ok.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, _⟩
+        exact hA
+      · cases hsend : sendApplicationFrames prim now st (frame :: rest) with
+        | error e =>
+            cases e with
+            | invalidState =>
+                simp only [hsend, Except.ok.injEq, Prod.mk.injEq] at h
+                rcases h with ⟨rfl, _⟩
+                exact hA
+            | _ => simp [hsend] at h
+        | ok p =>
+            rcases p with ⟨stSent, acts⟩
+            simp only [hsend, Except.ok.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, _⟩
+            have hAnti := sendApplicationFrames_antiAmp prim now st stSent
+              (frame :: rest) acts hsend hA
+            simpa [AntiAmp] using hAnti
+
+private theorem flushAfterOpenHandler_antiAmp {S : Type} (prim : CryptoPrimitives) (now : Time)
+    (st st' : State S) (actions actions' : List Action)
+    (h : flushAfterOpenHandler prim now (.ok (st, actions)) = .ok (st', actions'))
+    (hA : AntiAmp st) : AntiAmp st' := by
+  unfold flushAfterOpenHandler at h
+  dsimp only at h
+  split at h
+  · cases hflush : flushPendingCreditFrames prim now st with
+    | error e => simp [hflush] at h
+    | ok p =>
+        rcases p with ⟨stF, creditActs⟩
+        simp only [hflush, Except.ok.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, _⟩
+        exact flushPendingCreditFrames_antiAmp prim now st stF creditActs hflush hA
+  · simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    rcases h with ⟨rfl, _⟩
+    exact hA
+
+private theorem stepOpen_antiAmp {S : Type} (prim : CryptoPrimitives)
+    (handshake : Handshake S) (now : Time) (st st' : State S) (ev : Event)
+    (actions : List Action)
+    (h : stepOpen prim handshake now st ev = .ok (st', actions))
+    (hAnti : AntiAmp st) : AntiAmp st' := by
+  unfold stepOpen at h
+  cases ev with
+  | receiveDatagram bytes =>
+      dsimp only at h
+      generalize hacc :
+        (State.touchActivity
+          ({ st with
+              bytesReceived := st.bytesReceived + bytes.length
+              currentTime := now } : State S) now) = accepted at h
+      have hAntiAccepted : AntiAmp accepted := by
+        rw [← hacc]
+        apply touchActivity_antiAmp
+        rcases hAnti with hv | hb
+        · exact Or.inl (by simpa using hv)
+        · exact Or.inr (by
+            have hle : st.bytesReceived ≤ st.bytesReceived + bytes.length :=
+              Nat.le_add_right _ _
+            have hmul := Nat.mul_le_mul_left 3 hle
+            simpa [Nat.mul_add] using Nat.le_trans hb hmul)
+      split at h
+      · simp at h
+      · split at h
+        · cases hdec : decodeDatagram prim st bytes with
+          | error e => simp [hdec] at h
+          | ok packets =>
+              simp only [hdec] at h
+              split at h
+              · simp only [Except.ok.injEq, Prod.mk.injEq] at h
+                rcases h with ⟨rfl, _⟩
+                exact hAnti
+              · cases hrel : releaseHeldSends prim now accepted [] with
+                | error e => simp [hrel] at h
+                | ok p =>
+                    rcases p with ⟨stRel, relActs⟩
+                    simp only [hrel] at h
+                    have hAntiRel := releaseHeldSends_antiAmp prim now accepted stRel [] relActs
+                      hrel hAntiAccepted
+                    cases hproc : processDecodedPacketList prim handshake
+                        (tlsConfigOf st.config) now stRel relActs [] packets with
+                    | error e => simp [hproc] at h
+                    | ok p2 =>
+                        rcases p2 with ⟨stP, actsP⟩
+                        simp only [hproc] at h
+                        exact drainAfterReceive_antiAmp prim now stP st' actsP actions h
+                          (processDecodedPacketList_antiAmp prim handshake _ now packets
+                            stRel stP relActs actsP [] hproc hAntiRel)
+        · cases hrel : releaseHeldSends prim now accepted [] with
+          | error e => simp [hrel] at h
+          | ok p =>
+              rcases p with ⟨stRel, relActs⟩
+              simp only [hrel] at h
+              have hAntiRel := releaseHeldSends_antiAmp prim now accepted stRel [] relActs
+                hrel hAntiAccepted
+              cases hproc : processIncrementalPackets (bytes.length + 1) prim handshake
+                  (tlsConfigOf st.config) now bytes stRel relActs [] with
+              | error e => simp [hproc] at h
+              | ok p2 =>
+                  rcases p2 with ⟨stP, actsP⟩
+                  simp only [hproc] at h
+                  exact drainAfterReceive_antiAmp prim now stP st' actsP actions h
+                    (processIncrementalPackets_antiAmp prim handshake _ now (bytes.length + 1)
+                      bytes stRel stP relActs actsP [] hproc hAntiRel)
+  | timerExpired =>
+      dsimp only at h
+      split at h
+      · cases hab : abortHandshakeSession handshake st with
+        | error e => simp [hab] at h
+        | ok stAborted =>
+            simp only [hab, Except.ok.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, _⟩
+            exact enterClosed_antiAmp _ _
+              (abortHandshakeSession_antiAmp handshake st stAborted hab hAnti)
+      · split at h
+        · cases hnd : st.nextDeadline with
+          | some deadline =>
+              simp only [hnd, Except.ok.injEq, Prod.mk.injEq] at h
+              rcases h with ⟨rfl, _⟩
+              exact hAnti
+          | none =>
+              simp only [hnd, Except.ok.injEq, Prod.mk.injEq] at h
+              rcases h with ⟨rfl, _⟩
+              exact hAnti
+        · generalize hfold :
+            (List.foldl
+              (fun acc space =>
+                ((applySpaceTimeout acc.fst space now).fst,
+                  if (applySpaceTimeout acc.fst space now).snd = true
+                  then acc.snd ++ [space] else acc.snd))
+              (({ st with currentTime := now } : State S), [])
+              [PacketNumberSpace.initial, PacketNumberSpace.handshake,
+                PacketNumberSpace.application]) = folded at h
+          have hAntiFolded : AntiAmp folded.1 := by
+            rw [← hfold]
+            change AntiAmp
+              (([PacketNumberSpace.initial, PacketNumberSpace.handshake,
+                  PacketNumberSpace.application].foldl (probeFold now)
+                (({ st with currentTime := now } : State S), []))).1
+            apply foldl_probeFold_antiAmp
+            simpa [AntiAmp] using hAnti
+          split at h
+          · simp at h
+          · rename_i x st2 acts2 heq
+            have hAnti2 := flushAllRetransmits_antiAmp prim now folded.1 st2 [] acts2
+              heq hAntiFolded
+            split at h
+            · simp at h
+            · rename_i y st3 acts3 heq2
+              have hAnti3 := emitProbes_antiAmp prim now _ _ st3 _ acts3 heq2 hAnti2
+              cases hnd : st3.nextDeadline with
+              | some deadline =>
+                  simp only [hnd, Except.ok.injEq, Prod.mk.injEq] at h
+                  rcases h with ⟨rfl, _⟩
+                  exact hAnti3
+              | none =>
+                  simp only [hnd, Except.ok.injEq, Prod.mk.injEq] at h
+                  rcases h with ⟨rfl, _⟩
+                  exact hAnti3
+  | issueConnectionId cid token =>
+      dsimp only at h
+      cases h1 : applyIssueConnectionId st cid token with
+      | error e => simp [h1] at h
+      | ok st1 =>
+          simp only [h1, Except.ok.injEq, Prod.mk.injEq] at h
+          rcases h with ⟨rfl, _⟩
+          exact applyIssueConnectionId_antiAmp st st1 cid token h1 hAnti
+  | retireConnectionId sequence =>
+      dsimp only at h
+      cases h1 : applyRetireConnectionId st sequence with
+      | error e => simp [h1] at h
+      | ok st1 =>
+          simp only [h1, Except.ok.injEq, Prod.mk.injEq] at h
+          rcases h with ⟨rfl, _⟩
+          exact applyRetireConnectionId_antiAmp st st1 sequence h1 hAnti
+  | openStream kind =>
+      dsimp only at h
+      cases h1 : StreamTable.openStream st.streams kind with
+      | error e => simp [h1] at h
+      | ok p =>
+          rcases p with ⟨sid, streams'⟩
+          simp only [h1, Except.ok.injEq, Prod.mk.injEq] at h
+          rcases h with ⟨rfl, _⟩
+          simpa [AntiAmp] using hAnti
+  | acceptStream =>
+      dsimp only at h
+      cases hq : st.streams.acceptQueue with
+      | nil =>
+          simp only [hq, Except.ok.injEq, Prod.mk.injEq] at h
+          rcases h with ⟨rfl, _⟩
+          exact hAnti
+      | cons sid rest =>
+          simp only [hq] at h
+          cases h1 : StreamTable.acceptStream st.streams with
+          | error e => simp [h1] at h
+          | ok p =>
+              rcases p with ⟨sid', streams'⟩
+              simp only [h1, Except.ok.injEq, Prod.mk.injEq] at h
+              rcases h with ⟨rfl, _⟩
+              simpa [AntiAmp] using hAnti
+  | writeStream sid data fin =>
+      dsimp only at h
+      split at h
+      · simp at h
+      · cases h1 : StreamTable.write st.streams sid data fin with
+        | error e => simp [h1] at h
+        | ok p =>
+            rcases p with ⟨streams', frames⟩
+            simp only [h1] at h
+            have hAntiStreams : AntiAmp { st with streams := streams' } := by
+              simpa [AntiAmp] using hAnti
+            exact sendApplicationFrames_antiAmp prim now _ st' frames actions h hAntiStreams
+  | finishStream sid =>
+      dsimp only at h
+      split at h
+      · simp at h
+      · cases h1 : StreamTable.finish st.streams sid with
+        | error e => simp [h1] at h
+        | ok p =>
+            rcases p with ⟨streams', frames⟩
+            simp only [h1] at h
+            have hAntiStreams : AntiAmp { st with streams := streams' } := by
+              simpa [AntiAmp] using hAnti
+            exact sendApplicationFrames_antiAmp prim now _ st' frames actions h hAntiStreams
+  | resetStream sid code =>
+      dsimp only at h
+      split at h
+      · simp at h
+      · cases h1 : StreamTable.reset st.streams sid code with
+        | error e => simp [h1] at h
+        | ok p =>
+            rcases p with ⟨streams', frames⟩
+            simp only [h1] at h
+            have hAntiStreams : AntiAmp { st with streams := streams' } := by
+              simpa [AntiAmp] using hAnti
+            exact sendApplicationFrames_antiAmp prim now _ st' frames actions h hAntiStreams
+  | stopSending sid code =>
+      dsimp only at h
+      split at h
+      · simp at h
+      · cases h1 : StreamTable.stopSending st.streams sid code with
+        | error e => simp [h1] at h
+        | ok p =>
+            rcases p with ⟨streams', frames⟩
+            simp only [h1] at h
+            have hAntiStreams : AntiAmp { st with streams := streams' } := by
+              simpa [AntiAmp] using hAnti
+            exact sendApplicationFrames_antiAmp prim now _ st' frames actions h hAntiStreams
+  | readStream sid maxBytes =>
+      dsimp only at h
+      split at h
+      · simp at h
+      · cases h1 : StreamTable.read st.streams sid maxBytes with
+        | error e => simp [h1] at h
+        | ok p =>
+            rcases p with ⟨data, fin, streams'⟩
+            simp only [h1] at h
+            split at h
+            · cases h2 : StreamTable.replenishReadCredit streams' sid data.length with
+              | error e => simp [h2] at h
+              | ok p2 =>
+                  rcases p2 with ⟨streams'', frames⟩
+                  simp only [h2, Except.ok.injEq, Prod.mk.injEq] at h
+                  rcases h with ⟨rfl, _⟩
+                  simpa [AntiAmp] using hAnti
+            · simp only [Except.ok.injEq, Prod.mk.injEq] at h
+              rcases h with ⟨rfl, _⟩
+              simpa [AntiAmp] using hAnti
+  | close code reason =>
+      dsimp only at h
+      exact handleLocalClose_antiAmp prim handshake now st st' false code reason actions h hAnti
+  | closeApplication code reason =>
+      dsimp only at h
+      exact handleLocalClose_antiAmp prim handshake now st st' true code reason actions h hAnti
+
 theorem State.antiAmplification_preserved
     {S : Type} (st st' : State S) (prim : CryptoPrimitives)
     (handshake : Handshake S) (now : Time) (ev : Event)
@@ -1325,248 +1696,14 @@ theorem State.antiAmplification_preserved
     | close code reason => simp at h
     | closeApplication code reason => simp at h
   · -- open (handshaking or established)
-    cases ev with
-    | receiveDatagram bytes =>
-        dsimp only at h
-        generalize hacc :
-          (State.touchActivity
-            ({ st with
-                bytesReceived := st.bytesReceived + bytes.length
-                currentTime := now } : State S) now) = accepted at h
-        have hAntiAccepted : AntiAmp accepted := by
-          rw [← hacc]
-          apply touchActivity_antiAmp
-          rcases hAnti with hv | hb
-          · exact Or.inl (by simpa using hv)
-          · exact Or.inr (by
-              have hle : st.bytesReceived ≤ st.bytesReceived + bytes.length :=
-                Nat.le_add_right _ _
-              have hmul := Nat.mul_le_mul_left 3 hle
-              simpa [Nat.mul_add] using Nat.le_trans hb hmul)
-        split at h
-        · simp at h
-        · split at h
-          · cases hdec : decodeDatagram prim st bytes with
-            | error e => simp [hdec] at h
-            | ok packets =>
-                simp only [hdec] at h
-                split at h
-                · simp only [Except.ok.injEq, Prod.mk.injEq] at h
-                  rcases h with ⟨rfl, _⟩
-                  exact hAnti
-                · cases hrel : releaseHeldSends prim now accepted [] with
-                  | error e => simp [hrel] at h
-                  | ok p =>
-                      rcases p with ⟨stRel, relActs⟩
-                      simp only [hrel] at h
-                      have hAntiRel := releaseHeldSends_antiAmp prim now accepted stRel [] relActs
-                        hrel hAntiAccepted
-                      cases hproc : processDecodedPacketList prim handshake
-                          (tlsConfigOf st.config) now stRel relActs [] packets with
-                      | error e => simp [hproc] at h
-                      | ok p2 =>
-                          rcases p2 with ⟨stP, actsP⟩
-                          simp only [hproc] at h
-                          exact drainAfterReceive_antiAmp prim now stP st' actsP actions h
-                            (processDecodedPacketList_antiAmp prim handshake _ now packets
-                              stRel stP relActs actsP [] hproc hAntiRel)
-          · cases hrel : releaseHeldSends prim now accepted [] with
-            | error e => simp [hrel] at h
-            | ok p =>
-                rcases p with ⟨stRel, relActs⟩
-                simp only [hrel] at h
-                have hAntiRel := releaseHeldSends_antiAmp prim now accepted stRel [] relActs
-                  hrel hAntiAccepted
-                cases hproc : processIncrementalPackets (bytes.length + 1) prim handshake
-                    (tlsConfigOf st.config) now bytes stRel relActs [] with
-                | error e => simp [hproc] at h
-                | ok p2 =>
-                    rcases p2 with ⟨stP, actsP⟩
-                    simp only [hproc] at h
-                    exact drainAfterReceive_antiAmp prim now stP st' actsP actions h
-                      (processIncrementalPackets_antiAmp prim handshake _ now (bytes.length + 1)
-                        bytes stRel stP relActs actsP [] hproc hAntiRel)
-    | timerExpired =>
-        dsimp only at h
-        split at h
-        · simp only [Except.ok.injEq, Prod.mk.injEq] at h
-          rcases h with ⟨rfl, _⟩
-          exact enterClosed_antiAmp _ _ (abortHandshakeSession_antiAmp handshake st hAnti)
-        · split at h
-          · cases hnd : st.nextDeadline with
-            | some deadline =>
-                simp only [hnd, Except.ok.injEq, Prod.mk.injEq] at h
-                rcases h with ⟨rfl, _⟩
-                exact hAnti
-            | none =>
-                simp only [hnd, Except.ok.injEq, Prod.mk.injEq] at h
-                rcases h with ⟨rfl, _⟩
-                exact hAnti
-          · generalize hfold :
-              (List.foldl
-                (fun acc space =>
-                  ((applySpaceTimeout acc.fst space now).fst,
-                    if (applySpaceTimeout acc.fst space now).snd = true
-                    then acc.snd ++ [space] else acc.snd))
-                (({ st with currentTime := now } : State S), [])
-                [PacketNumberSpace.initial, PacketNumberSpace.handshake,
-                  PacketNumberSpace.application]) = folded at h
-            have hAntiFolded : AntiAmp folded.1 := by
-              rw [← hfold]
-              change AntiAmp
-                (([PacketNumberSpace.initial, PacketNumberSpace.handshake,
-                    PacketNumberSpace.application].foldl (probeFold now)
-                  (({ st with currentTime := now } : State S), []))).1
-              apply foldl_probeFold_antiAmp
-              simpa [AntiAmp] using hAnti
-            split at h
-            · simp at h
-            · rename_i x st2 acts2 heq
-              have hAnti2 := flushAllRetransmits_antiAmp prim now folded.1 st2 [] acts2
-                heq hAntiFolded
-              split at h
-              · simp at h
-              · rename_i y st3 acts3 heq2
-                have hAnti3 := emitProbes_antiAmp prim now _ _ st3 _ acts3 heq2 hAnti2
-                cases hnd : st3.nextDeadline with
-                | some deadline =>
-                    simp only [hnd, Except.ok.injEq, Prod.mk.injEq] at h
-                    rcases h with ⟨rfl, _⟩
-                    exact hAnti3
-                | none =>
-                    simp only [hnd, Except.ok.injEq, Prod.mk.injEq] at h
-                    rcases h with ⟨rfl, _⟩
-                    exact hAnti3
-    | issueConnectionId cid token =>
-        dsimp only at h
-        cases h1 : applyIssueConnectionId st cid token with
-        | error e => simp [h1] at h
-        | ok st1 =>
-            simp only [h1, Except.ok.injEq, Prod.mk.injEq] at h
-            rcases h with ⟨rfl, _⟩
-            exact applyIssueConnectionId_antiAmp st st1 cid token h1 hAnti
-    | retireConnectionId sequence =>
-        dsimp only at h
-        cases h1 : applyRetireConnectionId st sequence with
-        | error e => simp [h1] at h
-        | ok st1 =>
-            simp only [h1, Except.ok.injEq, Prod.mk.injEq] at h
-            rcases h with ⟨rfl, _⟩
-            exact applyRetireConnectionId_antiAmp st st1 sequence h1 hAnti
-    | openStream kind =>
-        dsimp only at h
-        cases h1 : StreamTable.openStream st.streams kind with
-        | error e => simp [h1] at h
-        | ok p =>
-            rcases p with ⟨sid, streams'⟩
-            simp only [h1, Except.ok.injEq, Prod.mk.injEq] at h
-            rcases h with ⟨rfl, _⟩
-            simpa [AntiAmp] using hAnti
-    | acceptStream =>
-        dsimp only at h
-        cases hq : st.streams.acceptQueue with
-        | nil =>
-            simp only [hq, Except.ok.injEq, Prod.mk.injEq] at h
-            rcases h with ⟨rfl, _⟩
-            exact hAnti
-        | cons sid rest =>
-            simp only [hq] at h
-            cases h1 : StreamTable.acceptStream st.streams with
-            | error e => simp [h1] at h
-            | ok p =>
-                rcases p with ⟨sid', streams'⟩
-                simp only [h1, Except.ok.injEq, Prod.mk.injEq] at h
-                rcases h with ⟨rfl, _⟩
-                simpa [AntiAmp] using hAnti
-    | writeStream sid data fin =>
-        dsimp only at h
-        split at h
-        · simp at h
-        · cases h1 : StreamTable.write st.streams sid data fin with
-          | error e => simp [h1] at h
-          | ok p =>
-              rcases p with ⟨streams', frames⟩
-              simp only [h1] at h
-              have hAntiStreams : AntiAmp { st with streams := streams' } := by
-                simpa [AntiAmp] using hAnti
-              exact sendApplicationFrames_antiAmp prim now _ st' frames actions h hAntiStreams
-    | finishStream sid =>
-        dsimp only at h
-        split at h
-        · simp at h
-        · cases h1 : StreamTable.finish st.streams sid with
-          | error e => simp [h1] at h
-          | ok p =>
-              rcases p with ⟨streams', frames⟩
-              simp only [h1] at h
-              have hAntiStreams : AntiAmp { st with streams := streams' } := by
-                simpa [AntiAmp] using hAnti
-              exact sendApplicationFrames_antiAmp prim now _ st' frames actions h hAntiStreams
-    | resetStream sid code =>
-        dsimp only at h
-        split at h
-        · simp at h
-        · cases h1 : StreamTable.reset st.streams sid code with
-          | error e => simp [h1] at h
-          | ok p =>
-              rcases p with ⟨streams', frames⟩
-              simp only [h1] at h
-              have hAntiStreams : AntiAmp { st with streams := streams' } := by
-                simpa [AntiAmp] using hAnti
-              exact sendApplicationFrames_antiAmp prim now _ st' frames actions h hAntiStreams
-    | stopSending sid code =>
-        dsimp only at h
-        split at h
-        · simp at h
-        · cases h1 : StreamTable.stopSending st.streams sid code with
-          | error e => simp [h1] at h
-          | ok p =>
-              rcases p with ⟨streams', frames⟩
-              simp only [h1] at h
-              have hAntiStreams : AntiAmp { st with streams := streams' } := by
-                simpa [AntiAmp] using hAnti
-              exact sendApplicationFrames_antiAmp prim now _ st' frames actions h hAntiStreams
-    | readStream sid maxBytes =>
-        dsimp only at h
-        split at h
-        · simp at h
-        · cases h1 : StreamTable.read st.streams sid maxBytes with
-          | error e => simp [h1] at h
-          | ok p =>
-              rcases p with ⟨data, fin, streams'⟩
-              simp only [h1] at h
-              split at h
-              · cases h2 : StreamTable.replenishReadCredit streams' sid data.length with
-                | error e => simp [h2] at h
-                | ok p2 =>
-                    rcases p2 with ⟨streams'', frames⟩
-                    simp only [h2] at h
-                    cases hsend : sendApplicationFrames prim now
-                        { st with streams := streams'' } frames with
-                    | error e =>
-                        cases e with
-                        | invalidState =>
-                            simp only [hsend, Except.ok.injEq, Prod.mk.injEq] at h
-                            rcases h with ⟨rfl, _⟩
-                            simpa [AntiAmp] using hAnti
-                        | _ => simp [hsend] at h
-                    | ok p3 =>
-                        rcases p3 with ⟨stSent, actsSent⟩
-                        simp only [hsend, Except.ok.injEq, Prod.mk.injEq] at h
-                        rcases h with ⟨rfl, _⟩
-                        have hAntiCredit : AntiAmp { st with streams := streams'' } := by
-                          simpa [AntiAmp] using hAnti
-                        exact sendApplicationFrames_antiAmp prim now _ stSent frames actsSent
-                          hsend hAntiCredit
-              · simp only [Except.ok.injEq, Prod.mk.injEq] at h
-                rcases h with ⟨rfl, _⟩
-                simpa [AntiAmp] using hAnti
-    | close code reason =>
-        dsimp only at h
-        exact handleLocalClose_antiAmp prim handshake now st st' false code reason actions h hAnti
-    | closeApplication code reason =>
-        dsimp only at h
-        exact handleLocalClose_antiAmp prim handshake now st st' true code reason actions h hAnti
+    cases hstep : stepOpen prim handshake now st ev with
+    | error e => simp [flushAfterOpenHandler, hstep] at h
+    | ok p =>
+        rcases p with ⟨st1, acts1⟩
+        simp only [hstep] at h
+        have hOpenAnti : AntiAmp st1 :=
+          stepOpen_antiAmp prim handshake now st st1 ev acts1 hstep hAnti
+        exact flushAfterOpenHandler_antiAmp prim now st1 st' acts1 actions h hOpenAnti
 
 theorem State.idleTimeout_closes
     {S : Type} (st st' : State S) (prim : CryptoPrimitives)
@@ -1580,15 +1717,29 @@ theorem State.idleTimeout_closes
   unfold step at h
   rcases hs with hst | hst
   · rw [hst] at h
-    simp only [hexp, ite_true, State.enterClosed] at h
-    simp only [Except.ok.injEq, Prod.mk.injEq] at h
-    rcases h with ⟨rfl, _⟩
-    simp
+    dsimp only at h
+    unfold flushAfterOpenHandler stepOpen at h
+    dsimp only at h
+    simp only [hexp, ite_true] at h
+    cases hab : abortHandshakeSession handshake st with
+    | error e => simp [hab] at h
+    | ok stAborted =>
+        simp only [hab] at h
+        simp [State.enterClosed] at h
+        rcases h with ⟨rfl, _⟩
+        simp
   · rw [hst] at h
-    simp only [hexp, ite_true, State.enterClosed] at h
-    simp only [Except.ok.injEq, Prod.mk.injEq] at h
-    rcases h with ⟨rfl, _⟩
-    simp
+    dsimp only at h
+    unfold flushAfterOpenHandler stepOpen at h
+    dsimp only at h
+    simp only [hexp, ite_true] at h
+    cases hab : abortHandshakeSession handshake st with
+    | error e => simp [hab] at h
+    | ok stAborted =>
+        simp only [hab] at h
+        simp [State.enterClosed] at h
+        rcases h with ⟨rfl, _⟩
+        simp
 
 theorem State.closed_no_send
     {S : Type} (st st' : State S) (prim : CryptoPrimitives)

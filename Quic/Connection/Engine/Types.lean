@@ -489,6 +489,9 @@ structure State (S : Type) where
   handshakeCryptoFed : Nat := 0
   applicationCryptoFed : Nat := 0
   pendingCrypto : List (EncryptionLevel × Bytes) := []
+  /-- Read-credit updates (`MAX_STREAM_DATA`/`MAX_DATA`) waiting for a usable 1-RTT send; flushed
+  into an application-space datagram after an open-state event when sending is admitted. -/
+  pendingCreditFrames : List Frame := []
   deriving Repr, DecidableEq, BEq
 
 /-- Earliest of two optional deadlines. -/

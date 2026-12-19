@@ -341,6 +341,17 @@ private def acceptNoop? (st? : Option (State FakeSession))
   | some _, some (.error _) => some false
   | _, _ => none
 
+private def ignoredFlowOk? (pre? : Option (State FakeSession))
+    (res? : Option (Except ConnectionError (State FakeSession × List Action))) :
+    Option Bool :=
+  match pre?, res? with
+  | some pre, some (.ok (post, acts)) =>
+      some (post.streams == pre.streams
+        && decide (StreamTable.WellFormed post.streams)
+        && acts.length == 1 && allSendDatagrams acts)
+  | some _, some (.error _) => some false
+  | _, _ => none
+
 private def derivedKeys? (secret : Bytes) : Option PacketKeys :=
   exceptOk? (derivePacketKeys testPrimitives .aes128Gcm secret)
 
@@ -1500,8 +1511,20 @@ private def streamFrameRoundtripCases : List CheckCase :=
     , .streamDataBlocked sid1.toVarint (v 99 (by decide))
     , .streamsBlocked true off0 ]
   let maxDataDecRes? := receiveFromClient? stS? 0 [.maxData (v 29 (by decide))]
+  let stMdDec? := stateOf? maxDataDecRes?
+  let maxDataEqRes? := receiveFromClient? stS? 0 [.maxData (v 30 (by decide))]
+  let stMdEq? := stateOf? maxDataEqRes?
   let maxStreamDataDecRes? := receiveFromClient? stO? 0
     [.maxStreamData sid1.toVarint (v 9 (by decide))]
+  let stMsDec? := stateOf? maxStreamDataDecRes?
+  let maxStreamDataEqRes? := receiveFromClient? stO? 0
+    [.maxStreamData sid1.toVarint (v 10 (by decide))]
+  let stMsEq? := stateOf? maxStreamDataEqRes?
+  let peerUniStreamRes? := receiveFromClient? stS? 0
+    [.stream sid2.toVarint off0 false uByte]
+  let stPeerUni? := stateOf? peerUniStreamRes?
+  let maxStreamDataNoSendRes? := receiveFromClient? stPeerUni? 1
+    [.maxStreamData sid2.toVarint (v 5 (by decide))]
   let streamOverRes? := receiveFromClient? stS? 0
     [.stream sid0.toVarint off0 false bytes17]
   let maxStreamDataAbsentRes? := receiveFromClient? stS? 0
@@ -1631,20 +1654,40 @@ private def streamFrameRoundtripCases : List CheckCase :=
       (stMaxStreams?.map (fun st =>
         st.streams.localBidi.maxStreams == 4 && st.streams.localUni.maxStreams == 1
           && decide (StreamTable.WellFormed st.streams)))
-  , checkEq "paired/max-data-decrease-refused" (some true)
-      (refuseResult? maxDataDecRes? (.stream .flowControlExceeded))
+  , checkEq "paired/max-data-decrease-ok" (some true) (maxDataDecRes?.map okFlag)
+  , checkEq "paired/max-data-decrease-unchanged" (some true)
+      (ignoredFlowOk? stS? maxDataDecRes?)
+  , checkEq "paired/max-data-decrease-ack" (some true)
+      (ackDatagramIndexOk? stS? stMdDec? maxDataDecRes? 0)
   , checkEq "paired/max-data-source-unchanged" (some true)
       (stS?.map (fun st => st.streams.sendFlow.maxData == 30
         && decide (StreamTable.WellFormed st.streams)))
-  , checkEq "paired/max-stream-data-decrease-refused" (some true)
-      (refuseResult? maxStreamDataDecRes? (.stream .flowControlExceeded))
+  , checkEq "paired/max-data-equal-ok" (some true) (maxDataEqRes?.map okFlag)
+  , checkEq "paired/max-data-equal-unchanged" (some true)
+      (ignoredFlowOk? stS? maxDataEqRes?)
+  , checkEq "paired/max-data-equal-ack" (some true)
+      (ackDatagramIndexOk? stS? stMdEq? maxDataEqRes? 0)
+  , checkEq "paired/max-stream-data-decrease-ok" (some true)
+      (maxStreamDataDecRes?.map okFlag)
+  , checkEq "paired/max-stream-data-decrease-unchanged" (some true)
+      (ignoredFlowOk? stO? maxStreamDataDecRes?)
+  , checkEq "paired/max-stream-data-decrease-ack" (some true)
+      (ackDatagramIndexOk? stO? stMsDec? maxStreamDataDecRes? 0)
   , checkEq "paired/max-stream-data-source-unchanged" (some true)
       (stO?.map (fun st =>
         (StreamTable.sendStream st.streams sid1).map (fun s => s.maxData) == some 10))
+  , checkEq "paired/max-stream-data-equal-ok" (some true)
+      (maxStreamDataEqRes?.map okFlag)
+  , checkEq "paired/max-stream-data-equal-unchanged" (some true)
+      (ignoredFlowOk? stO? maxStreamDataEqRes?)
+  , checkEq "paired/max-stream-data-equal-ack" (some true)
+      (ackDatagramIndexOk? stO? stMsEq? maxStreamDataEqRes? 0)
   , checkEq "paired/stream-over-limit-refused" (some true)
       (refuseResult? streamOverRes? (.stream .flowControlExceeded))
   , checkEq "paired/max-stream-data-absent-refused" (some true)
       (refuseResult? maxStreamDataAbsentRes? (.stream .invalidTransition))
+  , checkEq "paired/max-stream-data-no-send-refused" (some true)
+      (refuseResult? maxStreamDataNoSendRes? (.stream .invalidTransition))
   , checkEq "paired/fin-first-ok" (some true) (finFirstRes?.map okFlag)
   , checkEq "paired/fin-mismatch-refused" (some true)
       (refuseResult? finMismatchRes? (.stream .finalSizeMismatch))
@@ -1710,6 +1753,28 @@ private def streamCreditAccountingCases : List CheckCase :=
   let mstBidiRes? := receiveFromClient? stS? 0 [.maxStreams true (v 4 (by decide))]
   let sMst? := stateOf? mstBidiRes?
   let mstDecRes? := receiveFromClient? sMst? 1 [.maxStreams true (v 2 (by decide))]
+  let sMdDec? := stateOf? mdDecRes?
+  let sMsDec? := stateOf? msDecRes?
+  let msEqRes? := receiveFromClient? wO? 0
+    [.maxStreamData sid1.toVarint (v 10 (by decide))]
+  let sMsEq? := stateOf? msEqRes?
+  let sMstDec? := stateOf? mstDecRes?
+  let mstBidiEqRes? := receiveFromClient? sMst? 1
+    [.maxStreams true (v 4 (by decide))]
+  let sMstEq? := stateOf? mstBidiEqRes?
+  let mstUniRes? := receiveFromClient? stS? 0 [.maxStreams false (v 2 (by decide))]
+  let sMstU? := stateOf? mstUniRes?
+  let mstUniDecRes? := receiveFromClient? sMstU? 1
+    [.maxStreams false (v 1 (by decide))]
+  let sMstUDec? := stateOf? mstUniDecRes?
+  let mstUniEqRes? := receiveFromClient? sMstU? 1
+    [.maxStreams false (v 2 (by decide))]
+  let sMstUEq? := stateOf? mstUniEqRes?
+  let peerUniRes? := receiveFromClient? stS? 0
+    [.stream sid2.toVarint off0 false pq]
+  let sPeerUni? := stateOf? peerUniRes?
+  let msNoSendRes? := receiveFromClient? sPeerUni? 1
+    [.maxStreamData sid2.toVarint (v 5 (by decide))]
   let lowO1Res? := serverLowConn?.map (fun st => runStep st t2 (.openStream .bidi))
   let lO1? := stateOf? lowO1Res?
   let lowO2Res? := lO1?.map (fun st => runStep st t2 (.openStream .bidi))
@@ -1857,22 +1922,45 @@ private def streamCreditAccountingCases : List CheckCase :=
           && st.streams.sendFlow.highest sid1 == 10
           && (st.streams.sendStream sid1).map (fun s => s.nextOffset) == some 10
           && decide (StreamTable.WellFormed st.streams)))
-  , checkEq "max-data/decrease-refused" (some true)
-      (refuseResult? mdDecRes? (.stream .flowControlExceeded))
+  , checkEq "max-data/decrease-ok" (some true) (mdDecRes?.map okFlag)
+  , checkEq "max-data/decrease-unchanged" (some true)
+      (ignoredFlowOk? stS? mdDecRes?)
+  , checkEq "max-data/decrease-limit-relation"
+      (stS?.map (fun st => st.streams.sendFlow.maxData))
+      (sMdDec?.map (fun st => st.streams.sendFlow.maxData))
+  , checkEq "max-data/decrease-ack" (some true)
+      (ackDatagramIndexOk? stS? sMdDec? mdDecRes? 0)
   , checkEq "max-data/source-unchanged" (some true)
       (match sendAccountingOk? stS?, stS? with
        | some ok, some st =>
            some (ok && st.streams.sendFlow.maxData == 30)
        | _, _ => none)
   , checkEq "max-data/equal-ok" (some true) (mdEqRes?.map okFlag)
+  , checkEq "max-data/equal-unchanged" (some true)
+      (ignoredFlowOk? stS? mdEqRes?)
+  , checkEq "max-data/equal-limit-relation"
+      (stS?.map (fun st => st.streams.sendFlow.maxData))
+      (sEq?.map (fun st => st.streams.sendFlow.maxData))
+  , checkEq "max-data/equal-ack" (some true)
+      (ackDatagramIndexOk? stS? sEq? mdEqRes? 0)
   , checkEq "max-data/equal-accounting" (some true) (sendAccountingOk? sEq?)
-  , checkEq "max-stream-data/decrease-refused" (some true)
-      (refuseResult? msDecRes? (.stream .flowControlExceeded))
+  , checkEq "max-data/equal-well-formed" (some true)
+      (sEq?.map (fun st => decide (StreamTable.WellFormed st.streams)))
+  , checkEq "max-stream-data/decrease-ok" (some true) (msDecRes?.map okFlag)
+  , checkEq "max-stream-data/decrease-unchanged" (some true)
+      (ignoredFlowOk? wO? msDecRes?)
+  , checkEq "max-stream-data/decrease-limit-relation"
+      (sendField? wO? sid1 (fun s => s.maxData))
+      (sendField? sMsDec? sid1 (fun s => s.maxData))
+  , checkEq "max-stream-data/decrease-ack" (some true)
+      (ackDatagramIndexOk? wO? sMsDec? msDecRes? 0)
   , checkEq "max-stream-data/source-unchanged" (some true)
       (wO?.map (fun st =>
         (st.streams.sendStream sid1).map (fun s => s.maxData) == some 10
           && decide (StreamTable.WellFormed st.streams)))
   , checkEq "max-stream-data/increase-ok" (some true) (msIncRes?.map okFlag)
+  , checkEq "max-stream-data/increase-ack" (some true)
+      (ackDatagramIndexOk? wO? sMs? msIncRes? 0)
   , checkEq "max-stream-data/increase-state" (some true)
       (sMs?.map (fun st =>
         (st.streams.sendStream sid1).map (fun s =>
@@ -1880,17 +1968,75 @@ private def streamCreditAccountingCases : List CheckCase :=
           && st.streams.sendFlow.highest sid1 == 0
           && decide (StreamTable.WellFormed st.streams)))
   , checkEq "max-stream-data/increase-accounting" (some true) (sendAccountingOk? sMs?)
+  , checkEq "max-stream-data/equal-ok" (some true) (msEqRes?.map okFlag)
+  , checkEq "max-stream-data/equal-unchanged" (some true)
+      (ignoredFlowOk? wO? msEqRes?)
+  , checkEq "max-stream-data/equal-limit-relation"
+      (sendField? wO? sid1 (fun s => s.maxData))
+      (sendField? sMsEq? sid1 (fun s => s.maxData))
+  , checkEq "max-stream-data/equal-ack" (some true)
+      (ackDatagramIndexOk? wO? sMsEq? msEqRes? 0)
+  , checkEq "max-stream-data/no-send-refused" (some true)
+      (refuseResult? msNoSendRes? (.stream .invalidTransition))
   , checkEq "max-streams/increase-ok" (some true) (mstBidiRes?.map okFlag)
+  , checkEq "max-streams/increase-ack" (some true)
+      (ackDatagramIndexOk? stS? sMst? mstBidiRes? 0)
   , checkEq "max-streams/increase-state" (some true)
       (sMst?.map (fun st =>
         st.streams.localBidi.maxStreams == 4 && st.streams.localUni.maxStreams == 1
           && decide (StreamTable.WellFormed st.streams)))
   , checkEq "max-streams/increase-accounting" (some true) (sendAccountingOk? sMst?)
-  , checkEq "max-streams/decrease-refused" (some true)
-      (refuseResult? mstDecRes? (.stream .flowControlExceeded))
+  , checkEq "max-streams/bidi-decrease-ok" (some true) (mstDecRes?.map okFlag)
+  , checkEq "max-streams/bidi-decrease-unchanged" (some true)
+      (ignoredFlowOk? sMst? mstDecRes?)
+  , checkEq "max-streams/bidi-decrease-limits-relation"
+      (sMst?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+      (sMstDec?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+  , checkEq "max-streams/bidi-decrease-ack" (some true)
+      (ackDatagramIndexOk? sMst? sMstDec? mstDecRes? 0)
   , checkEq "max-streams/source-unchanged" (some true)
       (sMst?.map (fun st =>
         st.streams.localBidi.maxStreams == 4 && st.streams.localUni.maxStreams == 1))
+  , checkEq "max-streams/bidi-equal-ok" (some true) (mstBidiEqRes?.map okFlag)
+  , checkEq "max-streams/bidi-equal-unchanged" (some true)
+      (ignoredFlowOk? sMst? mstBidiEqRes?)
+  , checkEq "max-streams/bidi-equal-limits-relation"
+      (sMst?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+      (sMstEq?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+  , checkEq "max-streams/bidi-equal-ack" (some true)
+      (ackDatagramIndexOk? sMst? sMstEq? mstBidiEqRes? 0)
+  , checkEq "max-streams/uni-increase-ok" (some true) (mstUniRes?.map okFlag)
+  , checkEq "max-streams/uni-increase-state" (some true)
+      (sMstU?.map (fun st =>
+        st.streams.localBidi.maxStreams == 2 && st.streams.localUni.maxStreams == 2
+          && decide (StreamTable.WellFormed st.streams)))
+  , checkEq "max-streams/uni-increase-accounting" (some true) (sendAccountingOk? sMstU?)
+  , checkEq "max-streams/uni-increase-ack" (some true)
+      (ackDatagramIndexOk? stS? sMstU? mstUniRes? 0)
+  , checkEq "max-streams/uni-decrease-ok" (some true) (mstUniDecRes?.map okFlag)
+  , checkEq "max-streams/uni-decrease-unchanged" (some true)
+      (ignoredFlowOk? sMstU? mstUniDecRes?)
+  , checkEq "max-streams/uni-decrease-limits-relation"
+      (sMstU?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+      (sMstUDec?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+  , checkEq "max-streams/uni-decrease-ack" (some true)
+      (ackDatagramIndexOk? sMstU? sMstUDec? mstUniDecRes? 0)
+  , checkEq "max-streams/uni-equal-ok" (some true) (mstUniEqRes?.map okFlag)
+  , checkEq "max-streams/uni-equal-unchanged" (some true)
+      (ignoredFlowOk? sMstU? mstUniEqRes?)
+  , checkEq "max-streams/uni-equal-limits-relation"
+      (sMstU?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+      (sMstUEq?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+  , checkEq "max-streams/uni-equal-ack" (some true)
+      (ackDatagramIndexOk? sMstU? sMstUEq? mstUniEqRes? 0)
   , checkEq "max-raise/low-refused" (some true)
       (refuseResult? lowRefRes? (.stream .flowControlExceeded))
   , checkEq "max-raise/low-source-accounting" (some true)

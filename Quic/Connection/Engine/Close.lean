@@ -12,9 +12,9 @@ supplying a non-zero value the idle timer is disabled.
 
 Local close selects the highest packet-number space with usable send keys (application, then
 handshake, then Initial) for a transport close, and only the application space for an
-application close. Closing a connection clears pending CRYPTO, stream, retransmission, and
-withheld-send work; a closed connection has no armed timers and holds no withheld or
-retransmittable sends.
+application close. Closing a connection clears pending CRYPTO, stream, read-credit,
+retransmission, and withheld-send work; a closed connection has no armed timers and holds no
+withheld or retransmittable sends.
 -/
 
 namespace Quic
@@ -140,13 +140,14 @@ def transportCloseSpace {S : Type} (st : State S) : Option PacketNumberSpace :=
 def applicationCloseSpace {S : Type} (st : State S) : Option PacketNumberSpace :=
   if closeSpaceUsable st .application then some .application else none
 
-/-- Clear queued CRYPTO output, pending stream actions, withheld sends, and retransmission
-queues across all packet-number spaces. -/
+/-- Clear queued CRYPTO output, pending stream actions, queued read-credit frames, withheld
+sends, and retransmission queues across all packet-number spaces. -/
 def clearTransient {S : Type} (st : State S) : State S :=
   let clearSpace (sp : PacketSpace) : PacketSpace := { sp with retransmitFrames := [] }
   { st with
       pendingCrypto := []
       pendingStreamActions := []
+      pendingCreditFrames := []
       heldSends := []
       initialSpace := clearSpace st.initialSpace
       handshakeSpace := clearSpace st.handshakeSpace

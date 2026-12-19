@@ -201,6 +201,8 @@ private def serverCompletionScript (peerTp : TransportParameters) : FakeScript :
 
 private def emptyScript : FakeScript := { startReply := .ok [] }
 
+private def abortError : HandshakeError := .keyUpdate
+
 private def exceptOk? {ε α : Type} : Except ε α → Option α
   | .ok value => some value
   | .error _ => none
@@ -1108,6 +1110,13 @@ private def localCloseCases : List CheckCase :=
     stepResult st emptyScript tClose (.close (2 ^ 62) []))
   let overflowApp? := freshClientSt?.map (fun st =>
     stepResult st emptyScript tClose (.closeApplication (2 ^ 62) []))
+  let failCloseScript : FakeScript :=
+    { clientSecretScript with abortReply := .error abortError }
+  let failCloseSt? := createState? (baseConfig .client (tpIdle 1000)) failCloseScript
+  let failTransportClose? := failCloseSt?.map (fun st =>
+    stepResult st failCloseScript tClose (.close 0x0a reason))
+  let failAppClose? := failCloseSt?.map (fun st =>
+    stepResult st failCloseScript tClose (.closeApplication 0x1d reason))
   [ checkEq "transport-app/matches" (some expectedInfo)
       (shape?.map (fun p => p.2))
   , checkEq "transport-app/ok" (some true) (closeRes?.map okFlag)
@@ -1284,6 +1293,18 @@ private def localCloseCases : List CheckCase :=
   , checkEq "control/valid-code-close-ok"
       (some true)
       (closeRes?.map okFlag)
+  , checkEq "transport-fail-abort/error" (some (.handshake abortError))
+      (errorOf? failTransportClose?)
+  , checkEq "transport-fail-abort/no-state" (none : Option (State FakeSession))
+      (stateOf? failTransportClose?)
+  , checkEq "transport-fail-abort/no-actions" (none : Option (List Action))
+      (actionsOf? failTransportClose?)
+  , checkEq "app-fail-abort/error" (some (.handshake abortError))
+      (errorOf? failAppClose?)
+  , checkEq "app-fail-abort/no-state" (none : Option (State FakeSession))
+      (stateOf? failAppClose?)
+  , checkEq "app-fail-abort/no-actions" (none : Option (List Action))
+      (actionsOf? failAppClose?)
   ]
 
 /-! ## Group 3: peer close -/
@@ -1303,6 +1324,11 @@ private def peerCloseCases : List CheckCase :=
   let closeActs? := actionsOf? closeRes?
   let streamRes? := receiveOn? openSt? peerReceiveScript t1 rawStreamOnly?
   let streamSt? := stateOf? streamRes?
+
+  let failPeerScript : FakeScript :=
+    { peerReceiveScript with abortReply := .error abortError }
+  let openFailSt? := createState? (baseConfig .client streamTp) failPeerScript
+  let failPeerClose? := receiveOn? openFailSt? failPeerScript t1 rawCloseStream?
 
   let openBothSt? := createState? (baseConfig .client streamTp) peerReceiveAndSendScript
   let ackStreamRes? := receiveOn? openBothSt? peerReceiveAndSendScript t1 rawStreamOnly?
@@ -1493,6 +1519,12 @@ private def peerCloseCases : List CheckCase :=
       (assembleErrorOf? closedAssemble?)
   , checkEq "closed/next-deadline-none" (some (none : Option Time))
       (fieldOfState? closedSt? State.nextDeadline)
+  , checkEq "peer-fail-abort/error" (some (.handshake abortError))
+      (errorOf? failPeerClose?)
+  , checkEq "peer-fail-abort/no-state" (none : Option (State FakeSession))
+      (stateOf? failPeerClose?)
+  , checkEq "peer-fail-abort/no-actions" (none : Option (List Action))
+      (actionsOf? failPeerClose?)
   ]
 
 /-! ## Group 4: closing drain -/
@@ -1566,6 +1598,17 @@ private def closingDrainCases : List CheckCase :=
   let peerInfo := peerTransportInfo 0x0e 0x07 reason
   let closingPeerRes? := receiveOn? heldClosing? emptyScript (tClose + 1_000_000) rawPeerClose?
   let closingPeerSt? := stateOf? closingPeerRes?
+  let failClosingScript : FakeScript :=
+    { emptyScript with abortReply := .error abortError }
+  let failClosingSt? := (createState? (baseConfig .server) failClosingScript).map (fun st =>
+    { st with
+        status := .closing
+        closeInfo := some (localInfo 0x0a reason)
+        closingDeadline := some (deadlineOf tClose)
+        closeFrame := some wireCloseFrame
+        closePacketSpace := some .initial })
+  let failClosingPeer? := receiveOn? failClosingSt? failClosingScript
+    (tClose + 1_000_000) rawPeerClose?
 
   let openEvent? := appClosing?.map (fun st =>
     stepResult st appScript (tClose + 1_000_000) (.openStream .bidi))
@@ -1735,6 +1778,12 @@ private def closingDrainCases : List CheckCase :=
       (fieldOfState? closingPeerSt? State.nextDeadline)
   , checkEq "closing-peer-close/bytes-received" (some 1200)
       (fieldOfState? closingPeerSt? (fun st => st.bytesReceived))
+  , checkEq "closing-peer-fail-abort/error" (some (.handshake abortError))
+      (errorOf? failClosingPeer?)
+  , checkEq "closing-peer-fail-abort/no-state" (none : Option (State FakeSession))
+      (stateOf? failClosingPeer?)
+  , checkEq "closing-peer-fail-abort/no-actions" (none : Option (List Action))
+      (actionsOf? failClosingPeer?)
 
   , checkEq "closing-open-event/refused" (some .connectionClosed)
       (errorOf? openEvent?)
@@ -1865,6 +1914,11 @@ private def idleTimeoutCases : List CheckCase :=
     stepResult st emptyScript 1_500_000_000 .timerExpired)
   let atTimerSt? := stateOf? atTimer?
   let lateTimerSt? := stateOf? lateTimer?
+  let failIdleScript : FakeScript :=
+    { emptyScript with abortReply := .error abortError }
+  let failIdleSt? := createState? (baseConfig .client (tpIdle 1000)) failIdleScript
+  let failIdleTimer? := failIdleSt?.map (fun st =>
+    stepResult st failIdleScript 1_000_000_000 .timerExpired)
 
   let concScript : FakeScript :=
     { startReply := .ok [HandshakeEvent.output .plaintext c1] }
@@ -2064,6 +2118,12 @@ private def idleTimeoutCases : List CheckCase :=
       (fieldOfState? lateTimerSt? (fun st => st.status))
   , checkEq "expiry/late-close-info" (some (some idleInfoValue))
       (fieldOfState? lateTimerSt? (fun st => st.closeInfo))
+  , checkEq "idle-fail-abort/error" (some (.handshake abortError))
+      (errorOf? failIdleTimer?)
+  , checkEq "idle-fail-abort/no-state" (none : Option (State FakeSession))
+      (stateOf? failIdleTimer?)
+  , checkEq "idle-fail-abort/no-actions" (none : Option (List Action))
+      (actionsOf? failIdleTimer?)
 
   , checkEq "precedence/create-idle-deadline" (some (some 500_000_000))
       (fieldOfState? concSt? (fun st => st.idleDeadline))

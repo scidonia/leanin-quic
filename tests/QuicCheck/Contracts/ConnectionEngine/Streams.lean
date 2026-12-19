@@ -879,6 +879,31 @@ private def limitIncreaseOk? (pre? post? : Option Nat) (consumed : Nat) : Option
   | some pre, some post => some (post == pre + consumed)
   | _, _ => none
 
+private def ignoredFlowOk? (pre? : Option (State FakeSession))
+    (res? : Option (Except ConnectionError (State FakeSession × List Action))) :
+    Option Bool :=
+  match pre?, res? with
+  | some pre, some (.ok (post, acts)) =>
+      some (post.streams == pre.streams
+        && decide (StreamTable.WellFormed post.streams)
+        && acts.length == 1 && allSendDatagrams acts)
+  | some _, some (.error _) => some false
+  | _, _ => none
+
+private def creditStateDatagramOk? (pre? : Option (State FakeSession))
+    (res? : Option (Except ConnectionError (State FakeSession × List Action)))
+    (sid : StreamId) (keys? : Option PacketKeys) : Option Bool :=
+  match pre?, actionsOf? res? with
+  | some pre, some acts =>
+      match recvStreamLimit? (some pre) sid, connRecvLimit? (some pre) with
+      | some streamLimit, some connLimit =>
+          shortDatagramCheck? keys? pre.activeDcid
+            pre.applicationSpace.nextPacketNumber
+            [.maxStreamData sid.toVarint (vn streamLimit), .maxData (vn connLimit)]
+            (datagramAt? (some acts) 0)
+      | _, _ => none
+  | _, _ => none
+
 private def ackDatagramBytesOk? (st? : Option (State FakeSession)) (bytes? : Option Bytes)
     (keys? : Option PacketKeys) (expectedPn : Nat) (expectedDcid : Bytes)
     (now : Time) : Option Bool :=
@@ -1325,6 +1350,116 @@ private def streamReadCases : List CheckCase :=
         some (post.applicationSpace.nextPacketNumber ==
           pre.applicationSpace.nextPacketNumber)
     | _, _ => none
+  let blockedRelieved? := stBlockedRead?.map (fun st =>
+    match rxBase? with
+    | some base =>
+        { st with
+            applicationSpace :=
+              { st.applicationSpace with
+                  recovery :=
+                    { st.applicationSpace.recovery with
+                        congestion := base.applicationSpace.recovery.congestion } } }
+    | none => st)
+  let blockedReleaseRes? := blockedRelieved?.map (fun st =>
+    runStep st t2 (.issueConnectionId [0x0b] none))
+  let blockedReleaseSt? := stateOf? blockedReleaseRes?
+  let blockedReleaseCreditOk? := creditStateDatagramOk? blockedRelieved? blockedReleaseRes?
+    sid0 (some appKeysServer)
+  let blockedReleaseSingleOk? := singleSendOk? blockedReleaseRes?
+  let blockedReleasePnRelOk? :=
+    match blockedRelieved?, blockedReleaseSt? with
+    | some pre, some post =>
+        some (post.applicationSpace.nextPacketNumber ==
+          pre.applicationSpace.nextPacketNumber + 1)
+    | _, _ => none
+  let blockedReleaseStreamsUnchangedOk? :=
+    match stBlockedRead?, blockedReleaseSt? with
+    | some pre, some post => some (post.streams == pre.streams)
+    | _, _ => none
+  let blockedPostReleaseRes? := blockedReleaseSt?.map (fun st =>
+    runStep st t2 .acceptStream)
+  let blockedRead2Res? := stBlockedRead?.map (fun st =>
+    runStep st t2 (.readStream sid0 1))
+  let blockedRead2St? := stateOf? blockedRead2Res?
+  let blockedRead2ActionsOk? :=
+    actionsOf? blockedRead2Res? == some [Action.streamData sid0 pC false]
+  let blockedRead2NoDatagram? :=
+    match actionsOf? blockedRead2Res? with
+    | some acts => sentDatagrams acts == []
+    | none => false
+  let blockedRead2PnOk? :=
+    match stBlockedRead?, blockedRead2St? with
+    | some pre, some post =>
+        some (post.applicationSpace.nextPacketNumber ==
+          pre.applicationSpace.nextPacketNumber)
+    | _, _ => none
+  let blockedRead2Relieved? := blockedRead2St?.map (fun st =>
+    match rxBase? with
+    | some base =>
+        { st with
+            applicationSpace :=
+              { st.applicationSpace with
+                  recovery :=
+                    { st.applicationSpace.recovery with
+                        congestion := base.applicationSpace.recovery.congestion } } }
+    | none => st)
+  let blockedRead2ExpectedFrames? :=
+    match rxBase? with
+    | some base =>
+        match base.streams.findEntry sid0 with
+        | some entry =>
+            let preStream := entry.recv.stream.maxData
+            let preConn := base.streams.recvFlow.maxData
+            some [ .maxStreamData sid0.toVarint (vn (preStream + ab.length))
+                 , .maxData (vn (preConn + ab.length))
+                 , .maxStreamData sid0.toVarint
+                     (vn (preStream + ab.length + pC.length))
+                 , .maxData (vn (preConn + ab.length + pC.length)) ]
+        | none => none
+    | none => none
+  let blockedRead2ReleaseRes? := blockedRead2Relieved?.map (fun st =>
+    runStep st t2 (.issueConnectionId [0x0b] none))
+  let blockedRead2ReleaseSt? := stateOf? blockedRead2ReleaseRes?
+  let blockedRead2ReleaseCreditOk? :=
+    match blockedRead2Relieved?, blockedRead2ExpectedFrames?, blockedRead2ReleaseRes? with
+    | some pre, some frames, some res =>
+        shortDatagramCheck? (some appKeysServer) pre.activeDcid
+          pre.applicationSpace.nextPacketNumber frames
+          (datagramAt? (actionsOf? (some res)) 0)
+    | _, _, _ => none
+  let blockedRead2ReleaseSingleOk? := singleSendOk? blockedRead2ReleaseRes?
+  let blockedRead2ReleasePnRelOk? :=
+    match blockedRead2Relieved?, blockedRead2ReleaseSt? with
+    | some pre, some post =>
+        some (post.applicationSpace.nextPacketNumber ==
+          pre.applicationSpace.nextPacketNumber + 1)
+    | _, _ => none
+  let blockedRead2ReleaseStreamsPreservedOk? :=
+    match blockedRead2St?, blockedRead2ReleaseSt? with
+    | some pre, some post => some (post.streams == pre.streams)
+    | _, _ => none
+  let recvOnlyReady? := stRd?.map (fun st =>
+    match stS? with
+    | some source => { st with keys := source.keys }
+    | none => st)
+  let recvOnlyReleaseRes? := recvOnlyReady?.map (fun st =>
+    runStep st t2 (.issueConnectionId [0x0b] none))
+  let recvOnlyReleaseSt? := stateOf? recvOnlyReleaseRes?
+  let recvOnlyReleaseCreditOk? := creditStateDatagramOk? recvOnlyReady? recvOnlyReleaseRes?
+    sid0 (some appKeysServer)
+  let recvOnlyReleaseSingleOk? := singleSendOk? recvOnlyReleaseRes?
+  let recvOnlyReleasePnRelOk? :=
+    match recvOnlyReady?, recvOnlyReleaseSt? with
+    | some pre, some post =>
+        some (post.applicationSpace.nextPacketNumber ==
+          pre.applicationSpace.nextPacketNumber + 1)
+    | _, _ => none
+  let recvOnlyReleaseStreamsUnchangedOk? :=
+    match stRd?, recvOnlyReleaseSt? with
+    | some pre, some post => some (post.streams == pre.streams)
+    | _, _ => none
+  let recvOnlyPostReleaseRes? := recvOnlyReleaseSt?.map (fun st =>
+    runStep st t2 .acceptStream)
   [ checkEq "read/receive-0-ok" (some true) (r0?.map okFlag)
   , checkEq "read/receive-1-ok" (some true) (r1?.map okFlag)
   , checkEq "read/receive-2-ok" (some true) (r2?.map okFlag)
@@ -1451,11 +1586,17 @@ private def streamReadCases : List CheckCase :=
       (entryField? stBlockedRead? sid0 (fun e => e.readOffset))
   , checkEq "read/congestion-blocked-available" (some pC)
       (stBlockedRead?.map (fun st => State.streamDataAvailable st sid0))
-  , checkEq "read/congestion-blocked-limits-unchanged" (some true)
-      (match recvStreamLimit? rxBase? sid0, recvStreamLimit? stBlockedRead? sid0,
-          connRecvLimit? rxBase?, connRecvLimit? stBlockedRead? with
-       | some a, some b, some c, some d => some (a == b && c == d)
-       | _, _, _, _ => none)
+  , checkEq "read/congestion-blocked-stream-limit-relation" (some true)
+      (limitIncreaseOk? (recvStreamLimit? rxBase? sid0) (recvStreamLimit? stBlockedRead? sid0)
+        ab.length)
+  , checkEq "read/congestion-blocked-conn-limit-relation" (some true)
+      (limitIncreaseOk? (connRecvLimit? rxBase?) (connRecvLimit? stBlockedRead?) ab.length)
+  , checkEq "read/congestion-blocked-no-credit-datagram" true
+      (match actionsOf? blockedReadRes? with
+       | some acts => sentDatagrams acts == []
+       | none => false)
+  , checkEq "read/congestion-blocked-actions-count" (some true)
+      (actionCountOk? (actionsOf? blockedReadRes?) 1)
   , checkEq "read/congestion-blocked-no-datagram-pn" (some true) blockedReadPnOk?
   , checkEq "read/congestion-blocked-well-formed" (some true)
       (stBlockedRead?.map (fun st => decide (StreamTable.WellFormed st.streams)))
@@ -1472,6 +1613,51 @@ private def streamReadCases : List CheckCase :=
       (limitIncreaseOk? (connRecvLimit? rxBase?) (connRecvLimit? stNormalRead?) ab.length)
   , checkEq "read/congestion-control-offset" (some 2)
       (entryField? stNormalRead? sid0 (fun e => e.readOffset))
+  , checkEq "read/blocked-release-ok" (some true) (blockedReleaseRes?.map okFlag)
+  , checkEq "read/blocked-release-single-datagram" (some true) blockedReleaseSingleOk?
+  , checkEq "read/blocked-release-credit-frames" (some true) blockedReleaseCreditOk?
+  , checkEq "read/blocked-release-pn-relation" (some true) blockedReleasePnRelOk?
+  , checkEq "read/blocked-release-streams-preserved" (some true)
+      blockedReleaseStreamsUnchangedOk?
+  , checkEq "read/blocked-release-well-formed" (some true)
+      (blockedReleaseSt?.map (fun st => decide (StreamTable.WellFormed st.streams)))
+  , checkEq "read/blocked-release-followup-ok" (some true)
+      (blockedPostReleaseRes?.map okFlag)
+  , checkEq "read/blocked-release-followup-actions"
+      (some [Action.streamAccepted sid0])
+      (actionsOf? blockedPostReleaseRes?)
+  , checkEq "read/repeated-blocked-ok" (some true) (blockedRead2Res?.map okFlag)
+  , checkEq "read/repeated-blocked-actions" true blockedRead2ActionsOk?
+  , checkEq "read/repeated-blocked-offset" (some 3)
+      (entryField? blockedRead2St? sid0 (fun e => e.readOffset))
+  , checkEq "read/repeated-blocked-stream-limit-relation" (some true)
+      (limitIncreaseOk? (recvStreamLimit? stBlockedRead? sid0)
+        (recvStreamLimit? blockedRead2St? sid0) pC.length)
+  , checkEq "read/repeated-blocked-conn-limit-relation" (some true)
+      (limitIncreaseOk? (connRecvLimit? stBlockedRead?) (connRecvLimit? blockedRead2St?)
+        pC.length)
+  , checkEq "read/repeated-blocked-total-stream-limit-relation" (some true)
+      (limitIncreaseOk? (recvStreamLimit? rxBase? sid0)
+        (recvStreamLimit? blockedRead2St? sid0) (ab.length + pC.length))
+  , checkEq "read/repeated-blocked-total-conn-limit-relation" (some true)
+      (limitIncreaseOk? (connRecvLimit? rxBase?) (connRecvLimit? blockedRead2St?)
+        (ab.length + pC.length))
+  , checkEq "read/repeated-blocked-no-credit-datagram" true blockedRead2NoDatagram?
+  , checkEq "read/repeated-blocked-no-datagram-pn" (some true) blockedRead2PnOk?
+  , checkEq "read/repeated-blocked-well-formed" (some true)
+      (blockedRead2St?.map (fun st => decide (StreamTable.WellFormed st.streams)))
+  , checkEq "read/repeated-release-ok" (some true)
+      (blockedRead2ReleaseRes?.map okFlag)
+  , checkEq "read/repeated-release-single-datagram" (some true)
+      blockedRead2ReleaseSingleOk?
+  , checkEq "read/repeated-release-credit-frames-order" (some true)
+      blockedRead2ReleaseCreditOk?
+  , checkEq "read/repeated-release-pn-relation" (some true)
+      blockedRead2ReleasePnRelOk?
+  , checkEq "read/repeated-release-streams-preserved" (some true)
+      blockedRead2ReleaseStreamsPreservedOk?
+  , checkEq "read/repeated-release-well-formed" (some true)
+      (blockedRead2ReleaseSt?.map (fun st => decide (StreamTable.WellFormed st.streams)))
   , checkEq "read/recv-only-ok" (some true) (recvOnlyRes?.map okFlag)
   , checkEq "read/recv-only-actions-empty" (some ([] : List Action))
       (actionsOf? recvOnlyRes?)
@@ -1480,16 +1666,30 @@ private def streamReadCases : List CheckCase :=
       (actionsOf? readRvRes?)
   , checkEq "read/recv-only-read-offset" (some 3)
       (entryField? stRd? sid0 (fun e => e.readOffset))
-  , checkEq "read/recv-only-stream-limit-unchanged" (some true)
-      (match recvStreamLimit? stRv? sid0, recvStreamLimit? stRd? sid0 with
-       | some a, some b => some (a == b)
-       | _, _ => none)
-  , checkEq "read/recv-only-conn-limit-unchanged" (some true)
-      (match connRecvLimit? stRv?, connRecvLimit? stRd? with
-       | some a, some b => some (a == b)
-       | _, _ => none)
+  , checkEq "read/recv-only-stream-limit-relation" (some true)
+      (limitIncreaseOk? (recvStreamLimit? stRv? sid0) (recvStreamLimit? stRd? sid0)
+        abc.length)
+  , checkEq "read/recv-only-conn-limit-relation" (some true)
+      (limitIncreaseOk? (connRecvLimit? stRv?) (connRecvLimit? stRd?) abc.length)
   , checkEq "read/recv-only-available-empty" (some ([] : Bytes))
       (stRd?.map (fun st => State.streamDataAvailable st sid0))
+  , checkEq "read/recv-only-release-ok" (some true)
+      (recvOnlyReleaseRes?.map okFlag)
+  , checkEq "read/recv-only-release-single-datagram" (some true)
+      recvOnlyReleaseSingleOk?
+  , checkEq "read/recv-only-release-credit-frames" (some true)
+      recvOnlyReleaseCreditOk?
+  , checkEq "read/recv-only-release-pn-relation" (some true)
+      recvOnlyReleasePnRelOk?
+  , checkEq "read/recv-only-release-streams-preserved" (some true)
+      recvOnlyReleaseStreamsUnchangedOk?
+  , checkEq "read/recv-only-release-well-formed" (some true)
+      (recvOnlyReleaseSt?.map (fun st => decide (StreamTable.WellFormed st.streams)))
+  , checkEq "read/recv-only-release-followup-ok" (some true)
+      (recvOnlyPostReleaseRes?.map okFlag)
+  , checkEq "read/recv-only-release-followup-actions"
+      (some [Action.streamAccepted sid0])
+      (actionsOf? recvOnlyPostReleaseRes?)
   , checkEq "read/reset-rx-ok" (some true) (resetRxRes?.map okFlag)
   , checkEq "read/reset-rx-actions-count" (some true)
       (actionCountOk? (actionsOf? resetRxRes?) 2)
@@ -2061,7 +2261,9 @@ private def streamFlowUpdateCases : List CheckCase :=
           pre.activeDcid t2
     | _, _, _ => none
   let maxDataDecRes? := receiveFromClient? stS? 0 [.maxData (v 29 (by decide))]
+  let stMdDec? := stateOf? maxDataDecRes?
   let maxDataEqRes? := receiveFromClient? stS? 0 [.maxData (v 30 (by decide))]
+  let stMdEq? := stateOf? maxDataEqRes?
   let openRes? := stS?.map (fun st => runStep st t2 (.openStream .bidi))
   let stO? := stateOf? openRes?
   let maxStreamDataRes? := receiveFromClient? stO? 0
@@ -2077,6 +2279,10 @@ private def streamFlowUpdateCases : List CheckCase :=
     | _, _, _ => none
   let maxStreamDataDecRes? := receiveFromClient? stMs? 1
     [.maxStreamData sid1.toVarint (v 19 (by decide))]
+  let stMsDec? := stateOf? maxStreamDataDecRes?
+  let maxStreamDataEqRes? := receiveFromClient? stMs? 1
+    [.maxStreamData sid1.toVarint (v 20 (by decide))]
+  let stMsEq? := stateOf? maxStreamDataEqRes?
   let maxStreamDataAbsentRes? := receiveFromClient? stS? 0
     [.maxStreamData sid5.toVarint (v 20 (by decide))]
   let maxStreamsBidiRes? := receiveFromClient? stS? 0 [.maxStreams true (v 4 (by decide))]
@@ -2092,6 +2298,10 @@ private def streamFlowUpdateCases : List CheckCase :=
   let mso5? := sm4?.map (fun st => runStep st t2 (.openStream .bidi))
   let maxStreamsDecRes? := receiveFromClient? stMst? 1
     [.maxStreams true (v 2 (by decide))]
+  let stMstDec? := stateOf? maxStreamsDecRes?
+  let maxStreamsBidiEqRes? := receiveFromClient? stMst? 1
+    [.maxStreams true (v 4 (by decide))]
+  let stMstEq? := stateOf? maxStreamsBidiEqRes?
   let maxStreamsUniRes? := receiveFromClient? stS? 0 [.maxStreams false (v 2 (by decide))]
   let stMstU? := stateOf? maxStreamsUniRes?
   let msu1? := stMstU?.map (fun st => runStep st t2 (.openStream .uni))
@@ -2101,6 +2311,15 @@ private def streamFlowUpdateCases : List CheckCase :=
   let msu3? := su2?.map (fun st => runStep st t2 (.openStream .uni))
   let maxStreamsUniDecRes? := receiveFromClient? stMstU? 1
     [.maxStreams false (v 1 (by decide))]
+  let stMstUDec? := stateOf? maxStreamsUniDecRes?
+  let maxStreamsUniEqRes? := receiveFromClient? stMstU? 1
+    [.maxStreams false (v 2 (by decide))]
+  let stMstUEq? := stateOf? maxStreamsUniEqRes?
+  let peerUniStreamRes? := receiveFromClient? stS? 0
+    [.stream sid2.toVarint off0 false uByte]
+  let stPeerUni? := stateOf? peerUniStreamRes?
+  let maxStreamDataNoSendRes? := receiveFromClient? stPeerUni? 1
+    [.maxStreamData sid2.toVarint (v 5 (by decide))]
   let dataBlockedRes? := receiveFromClient? stS? 0 [.dataBlocked (v 99 (by decide))]
   let stDb? := stateOf? dataBlockedRes?
   let dbActs? := actionsOf? dataBlockedRes?
@@ -2234,23 +2453,62 @@ private def streamFlowUpdateCases : List CheckCase :=
       (stMd?.map (fun st => st.streams.sendFlow.maxData))
   , checkEq "max-data/well-formed" (some true)
       (stMd?.map (fun st => decide (StreamTable.WellFormed st.streams)))
-  , checkEq "max-data/decrease-refused" (some true)
-      (refuseResult? maxDataDecRes? (.stream .flowControlExceeded))
+  , checkEq "max-data/decrease-ok" (some true) (maxDataDecRes?.map okFlag)
+  , checkEq "max-data/decrease-unchanged" (some true)
+      (ignoredFlowOk? stS? maxDataDecRes?)
+  , checkEq "max-data/decrease-limit-relation"
+      (stS?.map (fun st => st.streams.sendFlow.maxData))
+      (stMdDec?.map (fun st => st.streams.sendFlow.maxData))
+  , checkEq "max-data/decrease-well-formed" (some true)
+      (stMdDec?.map (fun st => decide (StreamTable.WellFormed st.streams)))
+  , checkEq "max-data/decrease-ack" (some true)
+      (ackDatagramIndexOk? stS? stMdDec? maxDataDecRes? 0)
   , checkEq "max-data/equal-ok" (some true) (maxDataEqRes?.map okFlag)
+  , checkEq "max-data/equal-unchanged" (some true)
+      (ignoredFlowOk? stS? maxDataEqRes?)
+  , checkEq "max-data/equal-limit-relation"
+      (stS?.map (fun st => st.streams.sendFlow.maxData))
+      (stMdEq?.map (fun st => st.streams.sendFlow.maxData))
   , checkEq "max-data/equal-limit" (some 30)
-      ((stateOf? maxDataEqRes?).map (fun st => st.streams.sendFlow.maxData))
+      (stMdEq?.map (fun st => st.streams.sendFlow.maxData))
+  , checkEq "max-data/equal-ack" (some true)
+      (ackDatagramIndexOk? stS? stMdEq? maxDataEqRes? 0)
   , checkEq "max-stream-data/ok" (some true) (maxStreamDataRes?.map okFlag)
   , checkEq "max-stream-data/ack" (some true) msAckOk?
   , checkEq "max-stream-data/limit" (some 20)
       (sendField? stMs? sid1 (fun s => s.maxData))
-  , checkEq "max-stream-data/decrease-refused" (some true)
-      (refuseResult? maxStreamDataDecRes? (.stream .flowControlExceeded))
+  , checkEq "max-stream-data/increase-ack" (some true)
+      (ackDatagramIndexOk? stO? stMs? maxStreamDataRes? 0)
+  , checkEq "max-stream-data/decrease-ok" (some true)
+      (maxStreamDataDecRes?.map okFlag)
+  , checkEq "max-stream-data/decrease-unchanged" (some true)
+      (ignoredFlowOk? stMs? maxStreamDataDecRes?)
+  , checkEq "max-stream-data/decrease-limit-relation"
+      (sendField? stMs? sid1 (fun s => s.maxData))
+      (sendField? stMsDec? sid1 (fun s => s.maxData))
+  , checkEq "max-stream-data/decrease-well-formed" (some true)
+      (stMsDec?.map (fun st => decide (StreamTable.WellFormed st.streams)))
+  , checkEq "max-stream-data/decrease-ack" (some true)
+      (ackDatagramIndexOk? stMs? stMsDec? maxStreamDataDecRes? 0)
+  , checkEq "max-stream-data/equal-ok" (some true)
+      (maxStreamDataEqRes?.map okFlag)
+  , checkEq "max-stream-data/equal-unchanged" (some true)
+      (ignoredFlowOk? stMs? maxStreamDataEqRes?)
+  , checkEq "max-stream-data/equal-limit-relation"
+      (sendField? stMs? sid1 (fun s => s.maxData))
+      (sendField? stMsEq? sid1 (fun s => s.maxData))
+  , checkEq "max-stream-data/equal-ack" (some true)
+      (ackDatagramIndexOk? stMs? stMsEq? maxStreamDataEqRes? 0)
   , checkEq "max-stream-data/absent-refused" (some true)
       (refuseResult? maxStreamDataAbsentRes? (.stream .invalidTransition))
+  , checkEq "max-stream-data/no-send-refused" (some true)
+      (refuseResult? maxStreamDataNoSendRes? (.stream .invalidTransition))
   , checkEq "max-streams/bidi-ok" (some true) (maxStreamsBidiRes?.map okFlag)
   , checkEq "max-streams/bidi-limit" (some true)
       (stMst?.map (fun st =>
         st.streams.localBidi.maxStreams == 4 && st.streams.localUni.maxStreams == 1))
+  , checkEq "max-streams/bidi-increase-ack" (some true)
+      (ackDatagramIndexOk? stS? stMst? maxStreamsBidiRes? 0)
   , checkEq "max-streams/bidi-open1" (some true) (mso1?.map okFlag)
   , checkEq "max-streams/bidi-open2" (some true) (mso2?.map okFlag)
   , checkEq "max-streams/bidi-open3" (some true) (mso3?.map okFlag)
@@ -2259,20 +2517,62 @@ private def streamFlowUpdateCases : List CheckCase :=
       (sm4?.map (fun st => st.streams.localBidi.nextIndex))
   , checkEq "max-streams/bidi-five-refused" (some true)
       (refuseResult? mso5? (.stream .streamLimitExceeded))
-  , checkEq "max-streams/bidi-decrease-refused" (some true)
-      (refuseResult? maxStreamsDecRes? (.stream .flowControlExceeded))
+  , checkEq "max-streams/bidi-decrease-ok" (some true) (maxStreamsDecRes?.map okFlag)
+  , checkEq "max-streams/bidi-decrease-unchanged" (some true)
+      (ignoredFlowOk? stMst? maxStreamsDecRes?)
+  , checkEq "max-streams/bidi-decrease-limits-relation"
+      (stMst?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+      (stMstDec?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+  , checkEq "max-streams/bidi-decrease-well-formed" (some true)
+      (stMstDec?.map (fun st => decide (StreamTable.WellFormed st.streams)))
+  , checkEq "max-streams/bidi-decrease-ack" (some true)
+      (ackDatagramIndexOk? stMst? stMstDec? maxStreamsDecRes? 0)
+  , checkEq "max-streams/bidi-equal-ok" (some true) (maxStreamsBidiEqRes?.map okFlag)
+  , checkEq "max-streams/bidi-equal-unchanged" (some true)
+      (ignoredFlowOk? stMst? maxStreamsBidiEqRes?)
+  , checkEq "max-streams/bidi-equal-limits-relation"
+      (stMst?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+      (stMstEq?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+  , checkEq "max-streams/bidi-equal-ack" (some true)
+      (ackDatagramIndexOk? stMst? stMstEq? maxStreamsBidiEqRes? 0)
   , checkEq "max-streams/uni-ok" (some true) (maxStreamsUniRes?.map okFlag)
   , checkEq "max-streams/uni-limit" (some true)
       (stMstU?.map (fun st =>
         st.streams.localUni.maxStreams == 2 && st.streams.localBidi.maxStreams == 2))
+  , checkEq "max-streams/uni-increase-ack" (some true)
+      (ackDatagramIndexOk? stS? stMstU? maxStreamsUniRes? 0)
   , checkEq "max-streams/uni-open1" (some true) (msu1?.map okFlag)
   , checkEq "max-streams/uni-open2" (some true) (msu2?.map okFlag)
   , checkEq "max-streams/uni-two-index" (some 2)
       (su2?.map (fun st => st.streams.localUni.nextIndex))
   , checkEq "max-streams/uni-three-refused" (some true)
       (refuseResult? msu3? (.stream .streamLimitExceeded))
-  , checkEq "max-streams/uni-decrease-refused" (some true)
-      (refuseResult? maxStreamsUniDecRes? (.stream .flowControlExceeded))
+  , checkEq "max-streams/uni-decrease-ok" (some true) (maxStreamsUniDecRes?.map okFlag)
+  , checkEq "max-streams/uni-decrease-unchanged" (some true)
+      (ignoredFlowOk? stMstU? maxStreamsUniDecRes?)
+  , checkEq "max-streams/uni-decrease-limits-relation"
+      (stMstU?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+      (stMstUDec?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+  , checkEq "max-streams/uni-decrease-well-formed" (some true)
+      (stMstUDec?.map (fun st => decide (StreamTable.WellFormed st.streams)))
+  , checkEq "max-streams/uni-decrease-ack" (some true)
+      (ackDatagramIndexOk? stMstU? stMstUDec? maxStreamsUniDecRes? 0)
+  , checkEq "max-streams/uni-equal-ok" (some true) (maxStreamsUniEqRes?.map okFlag)
+  , checkEq "max-streams/uni-equal-unchanged" (some true)
+      (ignoredFlowOk? stMstU? maxStreamsUniEqRes?)
+  , checkEq "max-streams/uni-equal-limits-relation"
+      (stMstU?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+      (stMstUEq?.map (fun st =>
+        (st.streams.localBidi.maxStreams, st.streams.localUni.maxStreams)))
+  , checkEq "max-streams/uni-equal-ack" (some true)
+      (ackDatagramIndexOk? stMstU? stMstUEq? maxStreamsUniEqRes? 0)
   , checkEq "data-blocked/ok" (some true) (dataBlockedRes?.map okFlag)
   , checkEq "data-blocked/actions-count" (some true) (actionCountOk? dbActs? 2)
   , checkEq "data-blocked/all-send" (some true) (actionsAllSend? dbActs?)

@@ -186,6 +186,8 @@ private def clientAppScript : FakeScript :=
 
 private def emptyScript : FakeScript := { startReply := .ok [] }
 
+private def abortError : HandshakeError := .keyUpdate
+
 private def exceptOk? {ε α : Type} : Except ε α → Option α
   | .ok value => some value
   | .error _ => none
@@ -894,6 +896,26 @@ private def closeWireCases : List CheckCase :=
     stepResult st emptyScript (deadlineOf tClose) .timerExpired)
   let deadlineSt? := stateOf? deadlineRes?
   let deadlineActs? := actionsOf? deadlineRes?
+  let failTransportScript : FakeScript :=
+    { emptyScript with abortReply := .error abortError }
+  let failTransportSt? := createState? (baseConfig .client) failTransportScript
+  let failTransportRes? := failTransportSt?.map (fun st =>
+    stepResult st failTransportScript tClose (.close 0x0a reason))
+  let failAppScript : FakeScript :=
+    { clientAppScript with abortReply := .error abortError }
+  let failAppSt? := createState? (baseConfig .client) failAppScript
+  let failAppRes? := failAppSt?.map (fun st =>
+    stepResult st failAppScript tClose (.closeApplication 0x1d reason))
+  let failPeerScript : FakeScript :=
+    { emptyScript with abortReply := .error abortError }
+  let failPeerSt? := createState? (baseConfig .client) failPeerScript
+  let rawPeerClose? := rawInitial? initialServerKeys clientScid serverScid 0
+    [Frame.connectionClose (v 0x0a (by decide)) (v 0 (by decide)) reason]
+  let failPeerRes? := receiveOn? failPeerSt? failPeerScript t1 rawPeerClose?
+  let peerSuccessSt? := createState? (baseConfig .client) emptyScript
+  let peerSuccessRes? := receiveOn? peerSuccessSt? emptyScript t1 rawPeerClose?
+  let peerCloseInfo : CloseInfo :=
+    { errorCode := 0x0a, frameType := some 0, reason := reason, source := .peer }
   [ checkEq "frames/distinct" false (transportFrame == appFrame)
   , checkEq "frames/encoded-distinct" false
       ((exceptOk? (encodeFrame transportFrame)) == (exceptOk? (encodeFrame appFrame)))
@@ -999,6 +1021,40 @@ private def closeWireCases : List CheckCase :=
       (fieldOfState? deadlineSt? State.nextDeadline)
   , checkEq "close-retransmit/deadline-well-formed" (some true)
       (fieldOfState? deadlineSt? (fun st => decide (State.WellFormed st)))
+  , checkEq "fail-abort/local-transport-error" (some (.handshake abortError))
+      (errorOf? failTransportRes?)
+  , checkEq "fail-abort/local-transport-no-state" (none : Option (State FakeSession))
+      (stateOf? failTransportRes?)
+  , checkEq "fail-abort/local-transport-no-actions" (none : Option (List Action))
+      (actionsOf? failTransportRes?)
+  , checkEq "fail-abort/local-application-error" (some (.handshake abortError))
+      (errorOf? failAppRes?)
+  , checkEq "fail-abort/local-application-no-state" (none : Option (State FakeSession))
+      (stateOf? failAppRes?)
+  , checkEq "fail-abort/local-application-no-actions" (none : Option (List Action))
+      (actionsOf? failAppRes?)
+  , checkEq "fail-abort/peer-error" (some (.handshake abortError))
+      (errorOf? failPeerRes?)
+  , checkEq "fail-abort/peer-no-state" (none : Option (State FakeSession))
+      (stateOf? failPeerRes?)
+  , checkEq "fail-abort/peer-no-actions" (none : Option (List Action))
+      (actionsOf? failPeerRes?)
+  , checkEq "pair/local-transport-closing" (some .closing)
+      (fieldOfState? (stateOf? (clientSt?.map (fun st =>
+        stepResult st emptyScript tClose (.close 0x0a reason)))) (fun st => st.status))
+  , checkEq "pair/local-application-closing" (some .closing)
+      (fieldOfState? (stateOf? (appClientSt?.map (fun st =>
+        stepResult st clientAppScript tClose (.closeApplication 0x1d reason))))
+        (fun st => st.status))
+  , checkEq "pair/peer-close-actions" (some [.connectionClosed peerCloseInfo])
+      (actionsOf? peerSuccessRes?)
+  , checkEq "pair/peer-close-status" (some .closed)
+      (fieldOfState? (stateOf? peerSuccessRes?) (fun st => st.status))
+  , checkEq "pair/peer-close-info" (some (some peerCloseInfo))
+      (fieldOfState? (stateOf? peerSuccessRes?) (fun st => st.closeInfo))
+  , checkEq "pair/peer-close-session-aborted" (some true)
+      ((stateOf? peerSuccessRes?).map (fun st =>
+        st.session.map (fun s => s.aborted) == some true))
   ]
 
 /-! ## Group 3: idle deadline relations -/
@@ -1131,6 +1187,16 @@ private def idleDeadlineCases : List CheckCase :=
   let recv1St? := stateOf? recv1?
   let timerRes? := recv1St?.map (fun st =>
     stepResult st emptyScript (t2 + 100_000_000) .timerExpired)
+  let idleInfoV : CloseInfo :=
+    { errorCode := 0, frameType := none, reason := [], source := .idleTimeout }
+  let failIdleScript : FakeScript :=
+    { emptyScript with abortReply := .error abortError }
+  let failIdleSt? := createState? (baseConfig .client (tpIdleMs 700)) failIdleScript
+  let failIdleRes? := failIdleSt?.map (fun st =>
+    stepResult st failIdleScript 1_000_000_000 .timerExpired)
+  let successIdleSt? := createState? (baseConfig .client (tpIdleMs 700)) emptyScript
+  let successIdleRes? := successIdleSt?.map (fun st =>
+    stepResult st emptyScript 1_000_000_000 .timerExpired)
   [ ]
   ++ createCheck "create/client-1500" .client (some 1500)
   ++ createCheck "create/server-1500" .server (some 1500)
@@ -1162,6 +1228,21 @@ private def idleDeadlineCases : List CheckCase :=
         (.ok (st, [.armTimer (t2 + 700_000_000)]) :
           Except ConnectionError (State FakeSession × List Action))))
       timerRes?
+  , checkEq "idle-fail-abort/error" (some (.handshake abortError))
+      (errorOf? failIdleRes?)
+  , checkEq "idle-fail-abort/no-state" (none : Option (State FakeSession))
+      (stateOf? failIdleRes?)
+  , checkEq "idle-fail-abort/no-actions" (none : Option (List Action))
+      (actionsOf? failIdleRes?)
+  , checkEq "pair/idle-expiry-actions" (some [.connectionClosed idleInfoV])
+      (actionsOf? successIdleRes?)
+  , checkEq "pair/idle-expiry-status" (some .closed)
+      (fieldOfState? (stateOf? successIdleRes?) (fun st => st.status))
+  , checkEq "pair/idle-expiry-close-info" (some (some idleInfoV))
+      (fieldOfState? (stateOf? successIdleRes?) (fun st => st.closeInfo))
+  , checkEq "pair/idle-expiry-session-aborted" (some true)
+      ((stateOf? successIdleRes?).map (fun st =>
+        st.session.map (fun s => s.aborted) == some true))
   ]
 
 def groups : List CheckGroup :=

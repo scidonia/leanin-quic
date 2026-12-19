@@ -9,7 +9,8 @@ import Quic.Connection.Engine.Streams
 # Connection-engine construction and step dispatch
 
 `create` validates the configuration, derives the Initial packet-protection keys, installs the
-local Initial connection ID, constructs the three packet-number spaces, key table, and stream
+local Initial connection ID with the default active limit 2, constructs the three packet-number
+spaces, key table, and stream
 table, starts the pure `Quic.Handshake` session with the local transport parameters, cipher
 suites, and ALPN offers encoded through `Quic.Tls.makeHandshakeConfig`, folds start and drain
 events through `Tls.processEvents`, and flushes queued CRYPTO output into protected datagrams
@@ -44,9 +45,12 @@ Stream events are handled in the application packet-number space: opening a loca
 accepting a queued peer stream yield a `streamAccepted` action; writes, finishes, resets, and
 stop-sending requests assemble STREAM, RESET_STREAM, or STOP_SENDING frames and refuse without
 changing state when 1-RTT send keys are unavailable or the congestion window blocks the send;
-reads deliver `streamData` actions and replenish receive flow credit with `MAX_STREAM_DATA` and
-`MAX_DATA` updates when application send keys are available. Stream events for absent streams
-refuse with `streamNotFound`; other stream and flow-control refusals map to `ConnectionError.stream`.
+reads deliver `streamData` actions and, for consumed bytes, always advance receive flow credit
+and queue the `MAX_STREAM_DATA` and `MAX_DATA` updates in the pending credit queue. Open-state
+steps then flush queued credit frames into an application-space datagram when 1-RTT send keys
+are usable and the congestion window admits it; a blocked or keyless send retains the queued
+frames for a later open-state step. Stream events for absent streams refuse with `streamNotFound`;
+other stream and flow-control refusals map to `ConnectionError.stream`.
 A timer expiry runs loss or PTO handling for spaces whose recovery deadline elapsed, resends
 requeued frames or a PING probe, and returns the next timer deadline as an `armTimer` action.
 A datagram shorter than 1200 bytes that carries an Initial packet is discarded once it decodes
@@ -57,12 +61,20 @@ exceed the anti-amplification budget are withheld in send order and released as 
 or a valid Handshake packet raise the limit; a received Handshake packet marks the server's
 peer address validated. Local transport and application close requests record `CloseInfo`,
 clear pending work, enter closing, and send or withhold the corresponding close frame; received
-close frames transition to closed with a `connectionClosed` action. While closing, explicit
-timers retransmit the close frame before the drain deadline and otherwise finish the close;
-closed connections absorb datagrams and timer expiries silently and refuse application requests
-with `connectionClosed`. The idle deadline restarts on successful packet receipt and
+close frames transition to closed with a `connectionClosed` action. A handshake-abort refusal on
+a local close, an open-state peer close, a closing-state peer close, or an idle timeout returns
+`ConnectionError.handshake` with no returned state or actions; a handshake-processing failure
+closes with its mapped close code and clears the session when abort fails. While closing,
+explicit timers retransmit the close frame before the drain deadline and otherwise finish the
+close; closed connections absorb datagrams and timer expiries silently and refuse application
+requests with `connectionClosed`. The idle deadline restarts on successful packet receipt and
 ack-eliciting sends, and an explicit timer expiry past it closes the connection with
 `CloseSource.idleTimeout`.
+
+`create` initializes the local connection-ID manager with the RFC 9000 §18.2 default active
+limit 2 regardless of the local `active_connection_id_limit`, so local issuance is bounded by
+the peer's negotiated limit (installed when peer transport parameters are accepted) while the
+local parameter continues to bound active peer connection IDs.
 -/
 
 namespace Quic
@@ -245,11 +257,7 @@ def create {S : Type} (config : Config) (prim : CryptoPrimitives)
     match encodeTransportParameters config.localTransportParameters with
     | .error e => .error (.transportParameter (.structurallyInvalid e))
     | .ok _ =>
-        let activeLimit :=
-          match config.localTransportParameters.activeConnectionIdLimit with
-          | some v => v.value
-          | none => 2
-        match ConnectionIds.issue (ConnectionIds.empty activeLimit) config.localInitialScid
+        match ConnectionIds.issue (ConnectionIds.empty 2) config.localInitialScid
             config.localResetToken with
         | .error e => .error (.connectionId e)
         | .ok (_, localIds) =>
@@ -612,7 +620,9 @@ def applyOnePacket {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S
       let pending := stApplied.pendingStreamActions
       let stApplied0 := { stApplied with pendingStreamActions := [] }
       if stApplied0.status = .closed then
-        .ok (abortHandshakeSession handshake stApplied0, pending)
+        match abortHandshakeSession handshake stApplied0 with
+        | .error e => .error e
+        | .ok stAborted => .ok (stAborted, pending)
       else
         match driveHandshakeLevels prim handshake tlsConfig stApplied0 with
         | .error failure =>
@@ -767,8 +777,11 @@ def processClosingDatagram {S : Type} (prim : CryptoPrimitives) (handshake : Han
     match scanClosingPackets (bytes.length + 1) prim accepted bytes with
     | .error e => .error e
     | .ok (some info) =>
-        let closed := State.enterClosed (abortHandshakeSession handshake accepted) info
-        .ok (closed, [.connectionClosed info])
+        match abortHandshakeSession handshake accepted with
+        | .error e => .error e
+        | .ok stAborted =>
+            let closed := State.enterClosed stAborted info
+            .ok (closed, [.connectionClosed info])
     | .ok none => releaseHeldSends prim now accepted []
 
 /-- Retransmit the recorded local close frame during closing when no withheld datagram is
@@ -808,58 +821,57 @@ def handleLocalClose {S : Type} (prim : CryptoPrimitives) (handshake : Handshake
             closingDeadline := some (now + closingDrainTimeoutNs)
             closeFrame := some frame
             closePacketSpace := space? }
-      let stOpeningAborted := abortHandshakeSession handshake stOpening
-      match space? with
-      | none => .ok (stOpeningAborted, [.connectionClosed info])
-      | some space =>
-          match sendFramesInSpace prim now stOpeningAborted space [frame] [] with
-          | .error e => .error e
-          | .ok (stSent, acts) =>
-              .ok (stSent, acts ++ [.connectionClosed info])
+      match abortHandshakeSession handshake stOpening with
+      | .error e => .error e
+      | .ok stOpeningAborted =>
+          match space? with
+          | none => .ok (stOpeningAborted, [.connectionClosed info])
+          | some space =>
+              match sendFramesInSpace prim now stOpeningAborted space [frame] [] with
+              | .error e => .error e
+              | .ok (stSent, acts) =>
+                  .ok (stSent, acts ++ [.connectionClosed info])
 
-/-- Advance the connection state by one event at explicit time `now`. A closed connection
-absorbs datagrams and timer expiries without actions and refuses other events with
-`connectionClosed`. A closing connection handles peer close frames and its drain timer, and
-refuses other events with `connectionClosed`. An open connection that successfully decodes a
-datagram shorter than 1200 bytes containing any Initial packet discards it, returning the
-unchanged state and no actions; others are processed packet by packet with handshake feeding,
-key installation, CRYPTO output, loss retransmission, and ACK emission. An explicit timer
-expiry checks the idle deadline first and then runs recovery loss or PTO handling for elapsed
-space deadlines, sends retransmissions or PING probes, and arms the next deadline. Local
-connection-ID issue and retirement events update the local manager with typed refusals; local
-transport and application close requests record close information, enter closing, and send or
-withhold the close frame. -/
-def step {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S) (now : Time)
+/-- Flush queued read-credit frames (`MAX_STREAM_DATA`/`MAX_DATA`) into an application-space
+datagram when 1-RTT send keys are usable. An empty queue yields no actions; discarded or missing
+1-RTT send state retains the queue; a congestion refusal keeps the queue and yields no actions;
+an anti-amplification withholding send moves the frames into the withheld-send queue and clears
+the pending queue; any other error propagates. -/
+def flushPendingCreditFrames {S : Type} (prim : CryptoPrimitives) (now : Time) (st : State S) :
+    Except ConnectionError (State S × List Action) :=
+  match st.pendingCreditFrames with
+  | [] => .ok (st, [])
+  | frames =>
+      if st.applicationSpace.discarded || st.keys.oneRtt.discarded ||
+          st.keys.oneRtt.send.isNone then
+        .ok (st, [])
+      else
+        match sendApplicationFrames prim now st frames with
+        | .error .invalidState => .ok (st, [])
+        | .error e => .error e
+        | .ok (stSent, acts) =>
+            .ok ({ stSent with pendingCreditFrames := [] }, acts)
+
+/-- Run an open-state event handler and then flush queued read-credit frames when the resulting
+connection is still open, appending any credit datagram action after the handler's actions.
+Closing and closed results do not flush. -/
+def flushAfterOpenHandler {S : Type} (prim : CryptoPrimitives) (now : Time)
+    (result : Except ConnectionError (State S × List Action)) :
+    Except ConnectionError (State S × List Action) :=
+  match result with
+  | .error e => .error e
+  | .ok (st', acts) =>
+      if st'.status = .handshaking || st'.status = .established then
+        match flushPendingCreditFrames prim now st' with
+        | .error e => .error e
+        | .ok (stF, creditActs) => .ok (stF, acts ++ creditActs)
+      else
+        .ok (st', acts)
+
+/-- Handle one event on an open (handshaking or established) connection. -/
+def stepOpen {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S) (now : Time)
     (state : State S) (event : Event) : Except ConnectionError (State S × List Action) :=
-  match state.status with
-  | .closed =>
-      match event with
-      | .receiveDatagram _ => .ok (state, [])
-      | .timerExpired => .ok (state, [])
-      | _ => .error .connectionClosed
-  | .closing =>
-      match event with
-      | .receiveDatagram bytes => processClosingDatagram prim handshake now state bytes
-      | .timerExpired =>
-          let closingInfo :=
-            match state.closeInfo with
-            | some info => info
-            | none => { errorCode := 0, frameType := none, reason := [], source := .local }
-          match state.closingDeadline with
-          | none =>
-              let closedState := State.enterClosed state closingInfo
-              .ok (closedState, [])
-          | some deadline =>
-              if now < deadline then
-                match retransmitCloseFrame prim now state with
-                | .error e => .error e
-                | .ok (st1, acts1) => .ok (st1, acts1 ++ [.armTimer deadline])
-              else
-                let closedState := State.enterClosed state closingInfo
-                .ok (closedState, [])
-      | _ => .error .connectionClosed
-  | _ =>
-      match event with
+  match event with
       | .receiveDatagram bytes =>
           if bytes = [] then
             .error (.codec .truncated)
@@ -900,8 +912,11 @@ def step {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S) (now : T
       | .timerExpired =>
           if State.idleExpired state now then
             let info := idleCloseInfo
-            let closed := State.enterClosed (abortHandshakeSession handshake state) info
-            .ok (closed, [.connectionClosed info])
+            match abortHandshakeSession handshake state with
+            | .error e => .error e
+            | .ok stAborted =>
+                let closed := State.enterClosed stAborted info
+                .ok (closed, [.connectionClosed info])
           else
             let spaces : List PacketNumberSpace := [.initial, .handshake, .application]
             let due :=
@@ -998,25 +1013,68 @@ def step {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S) (now : T
             | .error e => .error (.stream e)
             | .ok (data, fin, streams') =>
                 let base := { state with streams := streams' }
-                let appSendAvailable :=
-                  !base.applicationSpace.discarded && !base.keys.oneRtt.discarded
-                    && base.keys.oneRtt.send.isSome
-                if data.length > 0 && appSendAvailable then
+                if data.length > 0 then
                   match StreamTable.replenishReadCredit streams' sid data.length with
                   | .error e => .error (.stream e)
                   | .ok (streams'', frames) =>
-                      let stCredit : State S := { base with streams := streams'' }
-                      match sendApplicationFrames prim now stCredit frames with
-                      | .error .invalidState => .ok (base, [.streamData sid data fin])
-                      | .error e => .error e
-                      | .ok (stSent, actsSent) =>
-                          .ok (stSent, [.streamData sid data fin] ++ actsSent)
+                      .ok ({ base with
+                              streams := streams''
+                              pendingCreditFrames :=
+                                base.pendingCreditFrames ++ frames },
+                        [.streamData sid data fin])
                 else
                   .ok (base, [.streamData sid data fin])
       | .close code reason =>
           handleLocalClose prim handshake now state false code reason
       | .closeApplication code reason =>
           handleLocalClose prim handshake now state true code reason
+
+/-- Advance the connection state by one event at explicit time `now`. A closed connection
+absorbs datagrams and timer expiries without actions and refuses other events with
+`connectionClosed`. A closing connection handles peer close frames and its drain timer, and
+refuses other events with `connectionClosed`. An open connection that successfully decodes a
+datagram shorter than 1200 bytes containing any Initial packet discards it, returning the
+unchanged state and no actions; others are processed packet by packet with handshake feeding,
+key installation, CRYPTO output, loss retransmission, and ACK emission. An explicit timer
+expiry checks the idle deadline first and then runs recovery loss or PTO handling for elapsed
+space deadlines, sends retransmissions or PING probes, and arms the next deadline. Local
+connection-ID issue and retirement events update the local manager with typed refusals; local
+transport and application close requests record close information, enter closing, and send or
+withhold the close frame. Read requests with consumed bytes regularly replenish receive flow
+credit and queue the `MAX_STREAM_DATA`/`MAX_DATA` frames, flushed into an application-space
+datagram after the handler when the connection remains open and the 1-RTT congestion and key
+state admit it. A handshake abort failure on close returns `ConnectionError.handshake` with no
+returned state or actions. -/
+def step {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S) (now : Time)
+    (state : State S) (event : Event) : Except ConnectionError (State S × List Action) :=
+  match state.status with
+  | .closed =>
+      match event with
+      | .receiveDatagram _ => .ok (state, [])
+      | .timerExpired => .ok (state, [])
+      | _ => .error .connectionClosed
+  | .closing =>
+      match event with
+      | .receiveDatagram bytes => processClosingDatagram prim handshake now state bytes
+      | .timerExpired =>
+          let closingInfo :=
+            match state.closeInfo with
+            | some info => info
+            | none => { errorCode := 0, frameType := none, reason := [], source := .local }
+          match state.closingDeadline with
+          | none =>
+              let closedState := State.enterClosed state closingInfo
+              .ok (closedState, [])
+          | some deadline =>
+              if now < deadline then
+                match retransmitCloseFrame prim now state with
+                | .error e => .error e
+                | .ok (st1, acts1) => .ok (st1, acts1 ++ [.armTimer deadline])
+              else
+                let closedState := State.enterClosed state closingInfo
+                .ok (closedState, [])
+      | _ => .error .connectionClosed
+  | _ => flushAfterOpenHandler prim now (stepOpen prim handshake now state event)
 
 end Engine
 end Connection
