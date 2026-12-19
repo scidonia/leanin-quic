@@ -17,6 +17,7 @@ import QuicCheck.Contracts.Tls
 import QuicCheck.Contracts.ConnectionParams
 import QuicCheck.Contracts.Ack
 import QuicCheck.Contracts.Recovery
+import QuicCheck.Contracts.ConnectionEngine
 
 /-!
 # Registered behavior contract groups
@@ -34,7 +35,7 @@ def groups : List CheckGroup :=
     ++ StreamFlow.groups ++ Crypto.groups ++ Keys.groups ++ Protection.groups
     ++ StreamData.groups ++ Handshake.groups ++ Tls.groups
     ++ ConnectionIds.groups ++ ConnectionParams.groups
-    ++ Ack.groups ++ Recovery.groups
+    ++ Ack.groups ++ Recovery.groups ++ ConnectionEngine.groups
 
 end Contracts
 end QuicCheck
