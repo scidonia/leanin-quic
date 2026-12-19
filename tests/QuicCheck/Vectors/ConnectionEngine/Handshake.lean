@@ -495,6 +495,96 @@ private def paddingFramesOk (frames : List Frame) (plaintext : Bytes)
       frames == expectedFrames ++
         List.replicate (plaintext.length - encoded.length) Frame.padding
 
+private def ackRangePairs? : List (Nat × Nat) → Option (List (Varint × Varint))
+  | [] => some []
+  | pair :: rest =>
+      match Varint.ofNat? pair.1, Varint.ofNat? pair.2, ackRangePairs? rest with
+      | .ok gap, .ok len, some rs => some ((gap, len) :: rs)
+      | _, _, _ => none
+
+private def ackFrameFromFields? (f : AckFrameFields) : Option Frame :=
+  match Varint.ofNat? f.largestAcked, Varint.ofNat? f.ackDelayRaw,
+      Varint.ofNat? f.firstAckRange, ackRangePairs? f.ranges with
+  | .ok largest, .ok delay, .ok first, some ranges => some (.ack largest delay first ranges)
+  | _, _, _, _ => none
+
+private def ackFramesMatch? (st : State FakeSession) (space : PacketNumberSpace) (now : Time)
+    (plaintext : Bytes) (frames : List Frame) : Bool :=
+  match AckRanges.frameFields (st.packetSpace space).ack now with
+  | none => false
+  | some fields =>
+      match ackFrameFromFields? fields with
+      | none => false
+      | some ackFrame =>
+          match encodeFrameList [ackFrame] with
+          | none => false
+          | some encoded =>
+              plaintext == encoded ++
+                  List.replicate (plaintext.length - encoded.length) (0 : UInt8)
+                && frames == [ackFrame] ++
+                  List.replicate (plaintext.length - encoded.length) Frame.padding
+
+private def ackDatagramMatches? (keys? : Option PacketKeys) (short : Bool)
+    (expectedPn : Nat) (expectedDcid expectedScid : Bytes)
+    (st : State FakeSession) (space : PacketNumberSpace) (now : Time) (bytes : Bytes) : Bool :=
+  let largest := if expectedPn == 0 then 0 else expectedPn - 1
+  match keys? with
+  | none => false
+  | some keys =>
+      if short then
+        match parseShort? testPrimitives keys expectedDcid.length largest bytes with
+        | none => false
+        | some p =>
+            p.fullPn == expectedPn && p.header.dcid == expectedDcid
+              && p.header.spin == false && p.header.keyPhase == false
+              && ackFramesMatch? st space now p.plaintext p.frames
+      else
+        match parseLong? testPrimitives keys largest bytes with
+        | none => false
+        | some p =>
+            p.header.headerType ==
+                (match space with | .initial => LongHeaderType.initial | _ => .handshake)
+              && p.fullPn == expectedPn
+              && p.header.dcid == expectedDcid
+              && p.header.scid == expectedScid
+              && p.header.token == []
+              && p.rest == []
+              && ackFramesMatch? st space now p.plaintext p.frames
+              && (space != .initial || bytes.length == 1200)
+
+private def singleAckState? (res? : Option
+    (Except ConnectionError (State FakeSession × List Action)))
+    (keys? : Option PacketKeys) (short : Bool) (space : PacketNumberSpace) (now : Time)
+    (expectedPn : Nat) (expectedDcid expectedScid : Bytes) : Option (State FakeSession) :=
+  match res? with
+  | some (.ok (st, [.sendDatagram d])) =>
+      if (st.packetSpace space).nextPacketNumber == expectedPn + 1
+          && ackDatagramMatches? keys? short expectedPn expectedDcid expectedScid st space now d then
+        some st
+      else none
+  | _ => none
+
+private def singleAckOk (res? : Option
+    (Except ConnectionError (State FakeSession × List Action)))
+    (keys? : Option PacketKeys) (short : Bool) (space : PacketNumberSpace) (now : Time)
+    (expectedPn : Nat) (expectedDcid expectedScid : Bytes) : Bool :=
+  (singleAckState? res? keys? short space now expectedPn expectedDcid expectedScid).isSome
+
+private def ackActionAtOk (actions? : Option (List Action))
+    (i : Nat) (keys? : Option PacketKeys) (short : Bool)
+    (st? : Option (State FakeSession)) (space : PacketNumberSpace) (now : Time)
+    (expectedPn : Nat) (expectedDcid expectedScid : Bytes) : Bool :=
+  match datagramAt? actions? i, st? with
+  | some d, some st =>
+      ackDatagramMatches? keys? short expectedPn expectedDcid expectedScid st space now d
+  | _, _ => false
+
+private def parseLongFrom? (keys? : Option PacketKeys) (largest : Nat)
+    (bs? : Option Bytes) : Option ParsedLong :=
+  match keys?, bs? with
+  | some keys, some bs => parseLong? testPrimitives keys largest bs
+  | _, _ => none
+
 private def transportClose (code : Nat) : CloseInfo :=
   { errorCode := code
     frameType := none
@@ -693,6 +783,29 @@ private def handshakeCryptoOffsetCases : List CheckCase :=
     match stepD? with
     | some bs => parseLong? testPrimitives (derivedKeys .aes128Gcm hsSecretClient) 0 bs
     | none => none
+  let stepD1? := datagramAt? stepActions? 1
+  let stepP1 :=
+    match stepD1?, initialKeys? .client with
+    | some bs, some keys => parseLong? testPrimitives keys 0 bs
+    | _, _ => none
+  let stepAckOk :=
+    ackActionAtOk stepActions? 1 (initialKeys? .client) false stepSt?
+      .initial t1 2 serverScid clientScid
+  let stepInitialSentOk :=
+    match fieldOfState? stepSt? (fun st =>
+        (st.initialSpace.recovery.sent, st.initialSpace.sentFrames,
+         st.initialSpace.recovery.congestion.bytesInFlight)) with
+    | some (sent, sf, inFlight) =>
+        let expectedSent :=
+          [{ packetNumber := 0, sentAt := 0, size := 1200, ackEliciting := true },
+           { packetNumber := 1, sentAt := 0, size := 1200, ackEliciting := true },
+           { packetNumber := 2, sentAt := t1, size := 1200, ackEliciting := false }]
+        let expectedFrames :=
+          [{ packetNumber := 0, frames := [Frame.crypto off0 c1] },
+           { packetNumber := 1, frames := [Frame.crypto (vn c1.length) c2] }]
+        some (sent == expectedSent && sf == expectedFrames
+          && inFlight == 3600 && inFlight == RecoveryState.sentBytes sent)
+    | none => none
   let queuedScript : FakeScript :=
     { startReply := .ok []
       feedReplies :=
@@ -717,12 +830,48 @@ private def handshakeCryptoOffsetCases : List CheckCase :=
           (.receiveDatagram bs))
     | _, _ => none
   let qSt2? := qRes2?.bind resultState?
-  let qD? := datagramAt? (qRes2?.bind resultActions?) 0
+  let qActions1? := qRes1?.bind resultActions?
+  let qActions2? := qRes2?.bind resultActions?
+  let qD? := datagramAt? qActions2? 0
   let qParsed := match qD? with
     | some bs =>
         parseShort? testPrimitives (derivedKeys .aes128Gcm appSecretClient)
           serverScid.length 0 bs
     | none => none
+  let qD1? := datagramAt? qActions2? 1
+  let qP1 :=
+    match qD1?, initialKeys? .client with
+    | some bs, some keys => parseLong? testPrimitives keys 0 bs
+    | _, _ => none
+  let qA1? := datagramAt? qActions1? 0
+  let qA1Parsed :=
+    match qA1?, initialKeys? .client with
+    | some bs, some keys => parseLong? testPrimitives keys 0 bs
+    | _, _ => none
+  let qStep1AckOk :=
+    singleAckOk qRes1? (initialKeys? .client) false .initial t0 0 serverScid clientScid
+  let qStep2AckOk :=
+    ackActionAtOk qActions2? 1 (initialKeys? .client) false qSt2?
+      .initial t1 1 serverScid clientScid
+  let qAppSentOk :=
+    match fieldOfState? qSt2? (fun st =>
+        (st.applicationSpace.recovery.sent, st.applicationSpace.sentFrames,
+         st.applicationSpace.recovery.congestion.bytesInFlight)), qD? with
+    | some (sent, sf, inFlight), some d =>
+        some (sent == [{ packetNumber := 0, sentAt := t1, size := d.length,
+                         ackEliciting := true }]
+          && sf == [{ packetNumber := 0, frames := [Frame.crypto off0 appChunk] }]
+          && inFlight == d.length && inFlight == RecoveryState.sentBytes sent)
+    | _, _ => none
+  let qInitialRecoverySentOk :=
+    qSt2?.map (fun st =>
+      st.initialSpace.recovery.sent ==
+          [{ packetNumber := 0, sentAt := t0, size := 1200, ackEliciting := false },
+           { packetNumber := 1, sentAt := t1, size := 1200, ackEliciting := false }]
+        && st.initialSpace.sentFrames == []
+        && st.initialSpace.recovery.congestion.bytesInFlight == 2400
+        && st.initialSpace.recovery.congestion.bytesInFlight
+          == RecoveryState.sentBytes st.initialSpace.recovery.sent)
   [ checkEq "create/actions-three-send" (some true)
       (actions?.map (fun acts => acts.length == 3 && allSendDatagrams acts))
   , checkEq "create/initial0-length" (some 1200) (d0?.map (fun bs => bs.length))
@@ -770,8 +919,8 @@ private def handshakeCryptoOffsetCases : List CheckCase :=
       (fieldOfState? st? (fun st => (st.keysAt .initial).send.map (fun s => s.encrypted)))
   , checkEq "create/handshake-encrypted" (some (some 1))
       (fieldOfState? st? (fun st => (st.keysAt .handshake).send.map (fun s => s.encrypted)))
-  , checkEq "step/actions-single-send" (some true)
-      (stepActions?.map (fun acts => acts.length == 1 && allSendDatagrams acts))
+  , checkEq "step/actions-two-send" (some true)
+      (stepActions?.map (fun acts => acts.length == 2 && allSendDatagrams acts))
   , checkEq "step/handshake-offset" prevHsOffset?
       (stepP.map (fun p => match p.frames with
         | Frame.crypto offset _ :: _ => offset.value | _ => 999))
@@ -786,13 +935,55 @@ private def handshakeCryptoOffsetCases : List CheckCase :=
       (fieldOfState? stepSt? (fun st => st.handshakeSpace.cryptoSendOffset))
   , checkEq "step/handshake-next-pn-advanced" (some 2)
       (fieldOfState? stepSt? (fun st => st.handshakeSpace.nextPacketNumber))
-  , checkEq "queued/step1-actions-empty" (some (.ok ([] : List Action)))
-      (actionsResultOf? qRes1?)
+  , checkEq "step/action1-length" (some 1200)
+      (stepD1?.map (fun bs => bs.length))
+  , checkEq "step/action1-header" (some (LongHeaderType.initial, 2))
+      (stepP1.map (fun p => (p.header.headerType, p.fullPn)))
+  , checkEq "step/action1-dcid" (some serverScid)
+      (stepP1.map (fun p => p.header.dcid))
+  , checkEq "step/action1-scid" (some clientScid)
+      (stepP1.map (fun p => p.header.scid))
+  , checkEq "step/action1-frames" true
+      (match stepSt?, stepP1 with
+       | some st, some p => ackFramesMatch? st .initial t1 p.plaintext p.frames
+       | _, _ => false)
+  , checkEq "step/action1-valid" true stepAckOk
+  , checkEq "step/initial-next-pn-advanced" (some 3)
+      (fieldOfState? stepSt? (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "step/initial-sent-frames"
+      (some
+        [ { packetNumber := 0, frames := [Frame.crypto off0 c1] }
+        , { packetNumber := 1, frames := [Frame.crypto (vn c1.length) c2] } ])
+      (fieldOfState? stepSt? (fun st => st.initialSpace.sentFrames))
+  , checkEq "step/initial-recovery-sent" (some true) stepInitialSentOk
+  , checkEq "queued/step1-actions-single-ack" true qStep1AckOk
+  , checkEq "queued/step1-action-length" (some 1200)
+      (qA1?.map (fun bs => bs.length))
+  , checkEq "queued/step1-action-header" (some (LongHeaderType.initial, 0))
+      (qA1Parsed.map (fun p => (p.header.headerType, p.fullPn)))
+  , checkEq "queued/step1-action-dcid" (some serverScid)
+      (qA1Parsed.map (fun p => p.header.dcid))
+  , checkEq "queued/step1-action-scid" (some clientScid)
+      (qA1Parsed.map (fun p => p.header.scid))
+  , checkEq "queued/step1-action-frames" true
+      (match qSt1?, qA1Parsed with
+       | some st, some p => ackFramesMatch? st .initial t0 p.plaintext p.frames
+       | _, _ => false)
+  , checkEq "queued/step1-initial-next-pn" (some 1)
+      (fieldOfState? qSt1? (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "queued/step1-initial-recovery-sent" (some true)
+      (qSt1?.map (fun st =>
+        st.initialSpace.recovery.sent ==
+            [{ packetNumber := 0, sentAt := t0, size := 1200, ackEliciting := false }]
+          && st.initialSpace.sentFrames == []
+          && st.initialSpace.recovery.congestion.bytesInFlight == 1200
+          && st.initialSpace.recovery.congestion.bytesInFlight
+            == RecoveryState.sentBytes st.initialSpace.recovery.sent))
   , checkEq "queued/step1-app-offset-zero" (some 0)
       (fieldOfState? qSt1? (fun st => st.applicationSpace.cryptoSendOffset))
-  , checkEq "queued/step2-actions-single-send" (some true)
-      ((qRes2?.bind resultActions?).map (fun acts =>
-        acts.length == 1 && allSendDatagrams acts))
+  , checkEq "queued/step2-actions-two-send" (some true)
+      (qActions2?.map (fun acts =>
+        acts.length == 2 && allSendDatagrams acts))
   , checkEq "queued/step2-short-dcid" (some serverScid)
       (qParsed.map (fun p => p.header.dcid))
   , checkEq "queued/step2-short-pn" (some 0)
@@ -801,6 +992,23 @@ private def handshakeCryptoOffsetCases : List CheckCase :=
       (match qParsed with
        | some p => paddingFramesOk p.frames p.plaintext [Frame.crypto off0 appChunk]
        | none => false)
+  , checkEq "queued/step2-action1-length" (some 1200)
+      (qD1?.map (fun bs => bs.length))
+  , checkEq "queued/step2-action1-header" (some (LongHeaderType.initial, 1))
+      (qP1.map (fun p => (p.header.headerType, p.fullPn)))
+  , checkEq "queued/step2-action1-dcid" (some serverScid)
+      (qP1.map (fun p => p.header.dcid))
+  , checkEq "queued/step2-action1-scid" (some clientScid)
+      (qP1.map (fun p => p.header.scid))
+  , checkEq "queued/step2-action1-frames" true
+      (match qSt2?, qP1 with
+       | some st, some p => ackFramesMatch? st .initial t1 p.plaintext p.frames
+       | _, _ => false)
+  , checkEq "queued/step2-action1-valid" true qStep2AckOk
+  , checkEq "queued/step2-initial-next-pn" (some 2)
+      (fieldOfState? qSt2? (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "queued/step2-application-recovery-sent" (some true) qAppSentOk
+  , checkEq "queued/step2-initial-recovery-sent" (some true) qInitialRecoverySentOk
   , checkEq "queued/step2-app-offset" (some appChunk.length)
       (fieldOfState? qSt2? (fun st => st.applicationSpace.cryptoSendOffset))
   , checkEq "queued/step2-app-next-pn" (some 1)
@@ -817,20 +1025,49 @@ private def handshakeCloseCodeCases : List CheckCase :=
   let malformedCode := closeErrorCode (.malformedTransportParameters malformedCause)
   let clientTpEnc? := tpEncoded? validClientTp
   let acceptRes? := serverCompleteRun? serverConfig clientTpEnc? (some h3)
+  let acceptSt? := acceptRes?.bind resultState?
   let acceptEstablished? :=
-    (acceptRes?.bind resultState?).map (fun st =>
+    acceptSt?.map (fun st =>
       st.status == .established && st.closeInfo.isNone
         && st.handshakeComplete && st.handshakeConfirmed
         && st.peerTransportParameters == some validClientTp
         && st.selectedAlpn == some h3)
+  let acceptA? := datagramAt? (acceptRes?.bind resultActions?) 0
+  let acceptParsed := parseLongFrom? (initialKeys? .server) 0 acceptA?
+  let acceptAckOk :=
+    singleAckOk acceptRes? (initialKeys? .server) false .initial t1 0 clientScid serverScid
   let acceptChecks :=
     [ checkEq "accept/established" (some true) acceptEstablished?
     , checkEq "accept/status" (some Status.established)
         (fieldOfResult? acceptRes? (fun st => st.status))
     , checkEq "accept/close-info-none" (some (none : Option CloseInfo))
         (fieldOfResult? acceptRes? (fun st => st.closeInfo))
-    , checkEq "accept/actions-empty" (some (.ok ([] : List Action)))
-        (actionsResultOf? acceptRes?)
+    , checkEq "accept/actions-single-ack" true acceptAckOk
+    , checkEq "accept/action-length" (some 1200)
+        (acceptA?.map (fun bs => bs.length))
+    , checkEq "accept/action-header" (some (LongHeaderType.initial, 0))
+        (acceptParsed.map (fun p => (p.header.headerType, p.fullPn)))
+    , checkEq "accept/action-dcid" (some clientScid)
+        (acceptParsed.map (fun p => p.header.dcid))
+    , checkEq "accept/action-scid" (some serverScid)
+        (acceptParsed.map (fun p => p.header.scid))
+    , checkEq "accept/action-frames" true
+        (match acceptSt?, acceptParsed with
+         | some st, some p => ackFramesMatch? st .initial t1 p.plaintext p.frames
+         | _, _ => false)
+    , checkEq "accept/initial-next-pn" (some 1)
+        (fieldOfState? acceptSt? (fun st => st.initialSpace.nextPacketNumber))
+    , checkEq "accept/bytes-sent" (some 1200)
+        (fieldOfState? acceptSt? (fun st => st.bytesSent))
+    , checkEq "accept/recovery-sent-ack-only"
+        (some [{ packetNumber := 0, sentAt := t1, size := 1200, ackEliciting := false }])
+        (fieldOfState? acceptSt? (fun st => st.initialSpace.recovery.sent))
+    , checkEq "accept/bytes-in-flight" (some (1200, 1200))
+        (fieldOfState? acceptSt? (fun st =>
+          (st.initialSpace.recovery.congestion.bytesInFlight,
+            RecoveryState.sentBytes st.initialSpace.recovery.sent)))
+    , checkEq "accept/sent-frames-empty" (some ([] : List SentPacketFrames))
+        (fieldOfState? acceptSt? (fun st => st.initialSpace.sentFrames))
     ]
   let forbiddenTp : TransportParameters :=
     { validClientTp with maxUdpPayloadSize := some (v 1000 (by decide)) }

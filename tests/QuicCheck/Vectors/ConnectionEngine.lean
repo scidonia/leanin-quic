@@ -1,5 +1,6 @@
 import QuicCheck.Vectors.ConnectionEngine.Packet
 import QuicCheck.Vectors.ConnectionEngine.Handshake
+import QuicCheck.Vectors.ConnectionEngine.Recovery
 
 /-!
 # Connection-engine helper check groups
@@ -11,7 +12,7 @@ namespace QuicCheck
 namespace Vectors
 namespace ConnectionEngine
 
-def groups : List CheckGroup := Packet.groups ++ Handshake.groups
+def groups : List CheckGroup := Packet.groups ++ Handshake.groups ++ Recovery.groups
 
 end ConnectionEngine
 end Vectors

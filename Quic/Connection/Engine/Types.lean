@@ -105,7 +105,7 @@ def cryptoStreamReceiveLimit : Nat := 2 ^ 62
 
 /-- State of one packet-number space: the next packet number to allocate, received-packet ACK
 ranges, recovery state, CRYPTO receive reassembly and send offset, frames sent per packet for
-retransmission, and whether the space has been discarded. -/
+retransmission, queued retransmission frames, and whether the space has been discarded. -/
 structure PacketSpace where
   space : PacketNumberSpace
   nextPacketNumber : Nat := 0
@@ -114,6 +114,7 @@ structure PacketSpace where
   cryptoRecv : RecvData
   cryptoSendOffset : Nat := 0
   sentFrames : List SentPacketFrames := []
+  retransmitFrames : List Frame := []
   discarded : Bool := false
   deriving Repr, DecidableEq, BEq
 
@@ -418,6 +419,9 @@ structure State (S : Type) where
   peerAddressValidated : Bool := true
   lastActivity : Time := 0
   idleDeadline : Option Time := none
+  /-- Explicit time of the event currently being processed, used as the send timestamp when
+  packets are assembled. Zero at construction. -/
+  currentTime : Time := 0
   closeInfo : Option CloseInfo := none
   keyUpdate : KeyUpdateState :=
     { confirmed := false, updatesInitiated := 0, currentPhaseAcknowledged := false }

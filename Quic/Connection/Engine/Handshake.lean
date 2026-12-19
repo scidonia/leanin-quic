@@ -214,7 +214,9 @@ def spaceOfCryptoLevel : EncryptionLevel → Option PacketNumberSpace
 
 /-- Flush queued CRYPTO chunks in order, assembling one protected datagram per chunk through
 `State.assembleDatagram` at the space's CRYPTO send offset. A chunk whose level has no send key
-yet stops the flush and remains queued; chunks for discarded levels are dropped from the queue. -/
+yet stops the flush and remains queued; chunks for discarded levels are dropped from the queue.
+A chunk whose in-flight send is blocked by the congestion window is held with the remaining queue
+retained and earlier flushed chunks kept in the result. -/
 def flushCryptoQueue {S : Type} (prim : CryptoPrimitives) (st : State S)
     (queue : List (EncryptionLevel × Bytes)) (actions : List Action) :
     Except ConnectionError (State S × List Action) :=
@@ -235,6 +237,8 @@ def flushCryptoQueue {S : Type} (prim : CryptoPrimitives) (st : State S)
                 if h : sp.cryptoSendOffset < 2 ^ 62 then
                   let frame : Frame := .crypto ⟨sp.cryptoSendOffset, h⟩ data
                   match State.assembleDatagram prim st space [frame] with
+                  | .error .invalidState =>
+                      .ok ({ st with pendingCrypto := queue }, actions)
                   | .error e => .error e
                   | .ok (st', datagram) =>
                       let sp' := st'.packetSpace space

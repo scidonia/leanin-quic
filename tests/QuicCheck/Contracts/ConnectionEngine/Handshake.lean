@@ -563,6 +563,107 @@ private def paddingFramesOk (frames : List Frame) (plaintext : Bytes)
       frames == expectedFrames ++
         List.replicate (plaintext.length - encoded.length) Frame.padding
 
+private def ackRangePairs? : List (Nat × Nat) → Option (List (Varint × Varint))
+  | [] => some []
+  | pair :: rest =>
+      match Varint.ofNat? pair.1, Varint.ofNat? pair.2, ackRangePairs? rest with
+      | .ok gap, .ok len, some rs => some ((gap, len) :: rs)
+      | _, _, _ => none
+
+private def ackFrameFromFields? (f : AckFrameFields) : Option Frame :=
+  match Varint.ofNat? f.largestAcked, Varint.ofNat? f.ackDelayRaw,
+      Varint.ofNat? f.firstAckRange, ackRangePairs? f.ranges with
+  | .ok largest, .ok delay, .ok first, some ranges => some (.ack largest delay first ranges)
+  | _, _, _, _ => none
+
+private def ackFramesMatch? (st : State FakeSession) (space : PacketNumberSpace) (now : Time)
+    (plaintext : Bytes) (frames : List Frame) : Bool :=
+  match AckRanges.frameFields (st.packetSpace space).ack now with
+  | none => false
+  | some fields =>
+      match ackFrameFromFields? fields with
+      | none => false
+      | some ackFrame =>
+          match encodeFrameList [ackFrame] with
+          | none => false
+          | some encoded =>
+              plaintext == encoded ++
+                  List.replicate (plaintext.length - encoded.length) (0 : UInt8)
+                && frames == [ackFrame] ++
+                  List.replicate (plaintext.length - encoded.length) Frame.padding
+
+private def ackDatagramMatches? (keys? : Option PacketKeys) (short : Bool)
+    (expectedPn : Nat) (expectedDcid expectedScid : Bytes)
+    (st : State FakeSession) (space : PacketNumberSpace) (now : Time) (bytes : Bytes) : Bool :=
+  let largest := if expectedPn == 0 then 0 else expectedPn - 1
+  match keys? with
+  | none => false
+  | some keys =>
+      if short then
+        match parseShort? testPrimitives keys expectedDcid.length largest bytes with
+        | none => false
+        | some p =>
+            p.fullPn == expectedPn && p.header.dcid == expectedDcid
+              && p.header.spin == false && p.header.keyPhase == false
+              && ackFramesMatch? st space now p.plaintext p.frames
+      else
+        match parseLong? testPrimitives keys largest bytes with
+        | none => false
+        | some p =>
+            p.header.headerType ==
+                (match space with | .initial => LongHeaderType.initial | _ => .handshake)
+              && p.fullPn == expectedPn
+              && p.header.dcid == expectedDcid
+              && p.header.scid == expectedScid
+              && p.header.token == []
+              && p.rest == []
+              && ackFramesMatch? st space now p.plaintext p.frames
+              && (space != .initial || bytes.length == 1200)
+
+private def singleAckState? (res? : Option
+    (Except ConnectionError (State FakeSession × List Action)))
+    (keys? : Option PacketKeys) (short : Bool) (space : PacketNumberSpace) (now : Time)
+    (expectedPn : Nat) (expectedDcid expectedScid : Bytes) : Option (State FakeSession) :=
+  match res? with
+  | some (.ok (st, [.sendDatagram d])) =>
+      if (st.packetSpace space).nextPacketNumber == expectedPn + 1
+          && ackDatagramMatches? keys? short expectedPn expectedDcid expectedScid st space now d then
+        some st
+      else none
+  | _ => none
+
+private def singleAckOk (res? : Option
+    (Except ConnectionError (State FakeSession × List Action)))
+    (keys? : Option PacketKeys) (short : Bool) (space : PacketNumberSpace) (now : Time)
+    (expectedPn : Nat) (expectedDcid expectedScid : Bytes) : Bool :=
+  (singleAckState? res? keys? short space now expectedPn expectedDcid expectedScid).isSome
+
+private def ackActionAtOk (actions? : Option (List Action))
+    (i : Nat) (keys? : Option PacketKeys) (short : Bool)
+    (st? : Option (State FakeSession)) (space : PacketNumberSpace) (now : Time)
+    (expectedPn : Nat) (expectedDcid expectedScid : Bytes) : Bool :=
+  match datagramAt? actions? i, st? with
+  | some d, some st =>
+      ackDatagramMatches? keys? short expectedPn expectedDcid expectedScid st space now d
+  | _, _ => false
+
+private def expectedAckDelayExponent (tp : TransportParameters) : Nat :=
+  match tp.ackDelayExponent with
+  | some value => value.value
+  | none => 3
+
+private def expectedMaxAckDelay (tp : TransportParameters) : Time :=
+  match tp.maxAckDelay with
+  | some value => value.value * 1_000_000
+  | none => 25_000_000
+
+private def recoveryParamsMatch (st : State FakeSession) (tp : TransportParameters) : Bool :=
+  let exp := expectedAckDelayExponent tp
+  let maxAck := expectedMaxAckDelay tp
+  let ok (sp : PacketSpace) : Bool :=
+    sp.recovery.ackDelayExponent == exp && sp.recovery.maxAckDelay == maxAck
+  ok st.initialSpace && ok st.handshakeSpace && ok st.applicationSpace
+
 private def plaintextPaddedOk (plaintext : Bytes) (expectedFrames : List Frame) : Bool :=
   match encodeFrameList expectedFrames with
   | none => false
@@ -794,9 +895,47 @@ private def handshakeExchangeCases : List CheckCase :=
   let sd0? := datagramAt? serverActions? 0
   let sd1? := datagramAt? serverActions? 1
   let sd2? := datagramAt? serverActions? 2
+  let sd3? := datagramAt? serverActions? 3
   let sp0 := parseLongFrom? (initialKeys? .server) 0 sd0?
   let sp1 := parseLongFrom? (derivedKeys? .aes128Gcm hsSecretServer) 0 sd1?
   let sp2 := parseShortFrom? (derivedKeys? .aes128Gcm appSecretServer) clientScid.length 0 sd2?
+  let sp3 := parseLongFrom? (initialKeys? .server) 0 sd3?
+  let serverAckActionOk :=
+    ackActionAtOk serverActions? 3 (initialKeys? .server) false serverSt1?
+      .initial t1 1 clientScid serverScid
+  let serverInitialSentOk :=
+    match fieldOfState? serverSt1? (fun st => st.initialSpace.recovery.sent), sd0? with
+    | some sent, some d0 =>
+        some (sent ==
+            [{ packetNumber := 0, sentAt := t1, size := 1200, ackEliciting := true },
+             { packetNumber := 1, sentAt := t1, size := 1200, ackEliciting := false }]
+          && d0.length == 1200)
+    | _, _ => none
+  let serverInitialInFlightOk :=
+    match fieldOfState? serverSt1? (fun st =>
+        (st.initialSpace.recovery.congestion.bytesInFlight,
+         st.initialSpace.recovery.congestion.cwnd,
+         st.initialSpace.recovery.sent)) with
+    | some (inFlight, cwnd, sent) =>
+        some (inFlight == 2400 && inFlight == RecoveryState.sentBytes sent
+          && cwnd == 12000)
+    | none => none
+  let serverHsSentOk :=
+    match fieldOfState? serverSt1? (fun st =>
+        (st.handshakeSpace.recovery.sent, st.handshakeSpace.sentFrames)), sd1? with
+    | some (sent, sf), some d1 =>
+        some (sent == [{ packetNumber := 0, sentAt := t1, size := d1.length,
+                         ackEliciting := true }]
+          && sf == [{ packetNumber := 0, frames := [Frame.crypto off0 sHs] }])
+    | _, _ => none
+  let serverAppSentOk :=
+    match fieldOfState? serverSt1? (fun st =>
+        (st.applicationSpace.recovery.sent, st.applicationSpace.sentFrames)), sd2? with
+    | some (sent, sf), some d2 =>
+        some (sent == [{ packetNumber := 0, sentAt := t1, size := d2.length,
+                         ackEliciting := true }]
+          && sf == [{ packetNumber := 0, frames := [Frame.crypto off0 sApp] }])
+    | _, _ => none
   let serverTpOk :=
     match fieldOfState? serverSt1? (fun st => st.peerTransportParameters) with
     | some (some tp) => tp == validClientTp
@@ -830,8 +969,44 @@ private def handshakeExchangeCases : List CheckCase :=
   let clientActions? := clientRes?.bind resultActions?
   let cd0? := datagramAt? clientActions? 0
   let cd1? := datagramAt? clientActions? 1
+  let cd2? := datagramAt? clientActions? 2
   let cp0 := parseLongFrom? (derivedKeys? .aes128Gcm hsSecretClient) 0 cd0?
   let cp1 := parseLongFrom? (initialKeys? .client) 0 cd1?
+  let cp2 := parseLongFrom? (initialKeys? .client) 0 cd2?
+  let clientAckActionOk :=
+    ackActionAtOk clientActions? 2 (initialKeys? .client) false clientSt1?
+      .initial t2 2 serverScid clientScid
+  let clientInitialSentOk :=
+    match fieldOfState? clientSt1? (fun st =>
+        (st.initialSpace.recovery.sent, st.initialSpace.sentFrames,
+         st.initialSpace.recovery.congestion.bytesInFlight)) with
+    | some (sent, sf, inFlight) =>
+        let expectedSent :=
+          [{ packetNumber := 0, sentAt := 0, size := 1200, ackEliciting := true },
+           { packetNumber := 1, sentAt := t2, size := 1200, ackEliciting := true },
+           { packetNumber := 2, sentAt := t2, size := 1200, ackEliciting := false }]
+        let expectedFrames :=
+          [{ packetNumber := 0, frames := [Frame.crypto off0 clientHello] },
+           { packetNumber := 1, frames := [Frame.crypto (vn clientHello.length) cInit] }]
+        some (sent == expectedSent && sf == expectedFrames
+          && inFlight == 3600 && inFlight == RecoveryState.sentBytes sent)
+    | none => none
+  let clientPeerValidationOk :=
+    clientSt1?.map (fun st =>
+      !st.initialSpace.recovery.peerCompletedAddressValidation
+        && !st.handshakeSpace.recovery.peerCompletedAddressValidation
+        && !st.applicationSpace.recovery.peerCompletedAddressValidation)
+  let clientHsSentOk :=
+    match fieldOfState? clientSt1? (fun st =>
+        (st.handshakeSpace.recovery.sent, st.handshakeSpace.sentFrames)), cd0? with
+    | some (sent, sf), some d0 =>
+        some (sent == [{ packetNumber := 0, sentAt := t2, size := d0.length,
+                         ackEliciting := true }]
+          && sf == [{ packetNumber := 0, frames := [Frame.crypto off0 cHs] }])
+    | _, _ => none
+  let clientAppEmptyOk :=
+    clientSt1?.map (fun st =>
+      st.applicationSpace.recovery.sent == [] && st.applicationSpace.sentFrames == [])
   let coalescedScript : FakeScript :=
     { startReply := .ok []
       feedReplies :=
@@ -860,7 +1035,11 @@ private def handshakeExchangeCases : List CheckCase :=
         some (step testPrimitives (scriptedHandshake coalescedScript) t1 st
           (.receiveDatagram bs))
     | _, _ => none
-  let coalSt1? := coalRes?.bind resultState?
+  let coalAckParsed :=
+    parseLongFrom? (initialKeys? .client) 0
+      (datagramAt? (coalRes?.bind resultActions?) 0)
+  let coalSt1? := singleAckState? coalRes? (initialKeys? .client) false
+    .initial t1 0 serverScid clientScid
   let hsOnlyScript : FakeScript :=
     { startReply :=
         (.ok [secretEvent .handshake .server .aes128GcmSha256 hsSecretServer] :
@@ -887,8 +1066,8 @@ private def handshakeExchangeCases : List CheckCase :=
     | _, _ => none
   let failSt1? := failRes?.bind resultState?
   [ checkEq "server/ok" (some true) (serverRes?.map okFlag)
-  , checkEq "server/actions-three-send" (some true)
-      (serverActions?.map (fun acts => acts.length == 3 && allSendDatagrams acts))
+  , checkEq "server/actions-four-send" (some true)
+      (serverActions?.map (fun acts => acts.length == 4 && allSendDatagrams acts))
   , checkEq "server/fed-log" (some [(.plaintext, clientHelloM)])
       (fedOfState? serverSt1?)
   , checkEq "server/peer-initial-scid" (some clientScid)
@@ -961,14 +1140,35 @@ private def handshakeExchangeCases : List CheckCase :=
       (match sp2 with
        | some p => paddingFramesOk p.frames p.plaintext [Frame.crypto off0 sApp]
        | none => false)
+  , checkEq "server/action3-length" (some 1200) (sd3?.map (fun bs => bs.length))
+  , checkEq "server/action3-header" (some (LongHeaderType.initial, 1))
+      (sp3.map (fun p => (p.header.headerType, p.fullPn)))
+  , checkEq "server/action3-dcid" (some clientScid)
+      (sp3.map (fun p => p.header.dcid))
+  , checkEq "server/action3-scid" (some serverScid)
+      (sp3.map (fun p => p.header.scid))
+  , checkEq "server/action3-frames" true
+      (match serverSt1?, sp3 with
+       | some st, some p => ackFramesMatch? st .initial t1 p.plaintext p.frames
+       | _, _ => false)
+  , checkEq "server/action3-valid" true serverAckActionOk
   , checkEq "server/initial-send-offset" (some sInit.length)
       (fieldOfState? serverSt1? (fun st => st.initialSpace.cryptoSendOffset))
   , checkEq "server/handshake-send-offset" (some sHs.length)
       (fieldOfState? serverSt1? (fun st => st.handshakeSpace.cryptoSendOffset))
   , checkEq "server/application-send-offset" (some sApp.length)
       (fieldOfState? serverSt1? (fun st => st.applicationSpace.cryptoSendOffset))
-  , checkEq "server/initial-next-pn" (some 1)
+  , checkEq "server/initial-next-pn" (some 2)
       (fieldOfState? serverSt1? (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "server/sent-frames-initial"
+      (some [{ packetNumber := 0, frames := [Frame.crypto off0 sInit] }])
+      (fieldOfState? serverSt1? (fun st => st.initialSpace.sentFrames))
+  , checkEq "server/recovery-sent-initial" (some true) serverInitialSentOk
+  , checkEq "server/initial-recovery-inflight" (some true) serverInitialInFlightOk
+  , checkEq "server/initial-cwnd" (some 12000)
+      (fieldOfState? serverSt1? (fun st => st.initialSpace.recovery.congestion.cwnd))
+  , checkEq "server/handshake-recovery-sent" (some true) serverHsSentOk
+  , checkEq "server/application-recovery-sent" (some true) serverAppSentOk
   , checkEq "server/handshake-next-pn" (some 1)
       (fieldOfState? serverSt1? (fun st => st.handshakeSpace.nextPacketNumber))
   , checkEq "server/application-next-pn" (some 1)
@@ -977,8 +1177,8 @@ private def handshakeExchangeCases : List CheckCase :=
   , checkEq "client/create-action-single" (some true)
       ((resultActions? clientCreate).map (fun acts =>
         acts.length == 1 && allSendDatagrams acts))
-  , checkEq "client/actions-two-send" (some true)
-      (clientActions?.map (fun acts => acts.length == 2 && allSendDatagrams acts))
+  , checkEq "client/actions-three-send" (some true)
+      (clientActions?.map (fun acts => acts.length == 3 && allSendDatagrams acts))
   , checkEq "client/fed-log" (some [(.plaintext, serverHelloM)])
       (fedOfState? clientSt1?)
   , checkEq "client/peer-initial-scid" (some serverScid)
@@ -1030,17 +1230,58 @@ private def handshakeExchangeCases : List CheckCase :=
              [Frame.crypto (vn clientHello.length) cInit]
        | none => false)
   , checkEq "client/action1-length" (some 1200) (cd1?.map (fun bs => bs.length))
+  , checkEq "client/action2-length" (some 1200) (cd2?.map (fun bs => bs.length))
+  , checkEq "client/action2-header" (some (LongHeaderType.initial, 2))
+      (cp2.map (fun p => (p.header.headerType, p.fullPn)))
+  , checkEq "client/action2-dcid" (some serverScid)
+      (cp2.map (fun p => p.header.dcid))
+  , checkEq "client/action2-scid" (some clientScid)
+      (cp2.map (fun p => p.header.scid))
+  , checkEq "client/action2-frames" true
+      (match clientSt1?, cp2 with
+       | some st, some p => ackFramesMatch? st .initial t2 p.plaintext p.frames
+       | _, _ => false)
+  , checkEq "client/action2-valid" true clientAckActionOk
   , checkEq "client/handshake-send-offset" (some cHs.length)
       (fieldOfState? clientSt1? (fun st => st.handshakeSpace.cryptoSendOffset))
   , checkEq "client/initial-send-offset" (some (clientHello.length + cInit.length))
       (fieldOfState? clientSt1? (fun st => st.initialSpace.cryptoSendOffset))
   , checkEq "client/handshake-next-pn" (some 1)
       (fieldOfState? clientSt1? (fun st => st.handshakeSpace.nextPacketNumber))
-  , checkEq "client/initial-next-pn" (some 2)
+  , checkEq "client/initial-next-pn" (some 3)
       (fieldOfState? clientSt1? (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "client/initial-recovery-sent" (some true) clientInitialSentOk
+  , checkEq "client/peer-completed-address-validation" (some true) clientPeerValidationOk
+  , checkEq "client/handshake-recovery-sent" (some true) clientHsSentOk
+  , checkEq "client/application-recovery-empty" (some true) clientAppEmptyOk
   , checkEq "coalesced/ok" (some true) (coalRes?.map okFlag)
-  , checkEq "coalesced/actions-empty" (some (.ok ([] : List Action)))
-      (actionsResultOf? coalRes?)
+  , checkEq "coalesced/actions-single-ack" true
+      (singleAckOk coalRes? (initialKeys? .client) false .initial t1 0 serverScid clientScid)
+  , checkEq "coalesced/action-length"
+      (some 1200)
+      ((datagramAt? (coalRes?.bind resultActions?) 0).map (fun bs => bs.length))
+  , checkEq "coalesced/action-header" (some (LongHeaderType.initial, 0))
+      (coalAckParsed.map (fun p => (p.header.headerType, p.fullPn)))
+  , checkEq "coalesced/action-dcid" (some serverScid)
+      (coalAckParsed.map (fun p => p.header.dcid))
+  , checkEq "coalesced/action-scid" (some clientScid)
+      (coalAckParsed.map (fun p => p.header.scid))
+  , checkEq "coalesced/action-frames" true
+      (match coalSt1?, coalAckParsed with
+       | some st, some p => ackFramesMatch? st .initial t1 p.plaintext p.frames
+       | _, _ => false)
+  , checkEq "coalesced/initial-next-pn" (some 1)
+      (fieldOfState? coalSt1? (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "coalesced/bytes-sent" (some 1200)
+      (fieldOfState? coalSt1? (fun st => st.bytesSent))
+  , checkEq "coalesced/initial-recovery-sent" (some true)
+      (coalSt1?.map (fun st =>
+        st.initialSpace.recovery.sent ==
+            [{ packetNumber := 0, sentAt := t1, size := 1200, ackEliciting := false }]
+          && st.initialSpace.sentFrames == []
+          && st.initialSpace.recovery.congestion.bytesInFlight == 1200
+          && st.initialSpace.recovery.congestion.bytesInFlight
+            == RecoveryState.sentBytes st.initialSpace.recovery.sent))
   , checkEq "coalesced/fed-order"
       (some [(.plaintext, initData), (.handshake, hsData), (.application, appData)])
       (fedOfState? coalSt1?)
@@ -1144,13 +1385,19 @@ private def cryptoReassemblyCases : List CheckCase :=
           (.receiveDatagram bs))
     | _, _ => none
   let pingSt1? := pingRes?.bind resultState?
+  let r0Ack := singleAckOk r0? (initialKeys? .server) false .initial t0 0 clientScid serverScid
+  let r1Ack := singleAckOk r1? (initialKeys? .server) false .initial t1 1 clientScid serverScid
+  let r2Ack := singleAckOk r2? (initialKeys? .server) false .initial t2 2 clientScid serverScid
+  let r3Ack := singleAckOk r3? (initialKeys? .server) false .initial t2 3 clientScid serverScid
+  let pingAck := singleAckOk pingRes? (initialKeys? .server) false .initial t1 0 clientScid serverScid
   [ checkEq "raw/pn0-length" (some 1200) (raw0?.map (fun bs => bs.length))
   , checkEq "raw/pn1-length" (some 1200) (raw1?.map (fun bs => bs.length))
   , checkEq "raw/pn2-length" (some 1200) (raw2?.map (fun bs => bs.length))
   , checkEq "raw/pn3-length" (some 1200) (raw3?.map (fun bs => bs.length))
   , checkEq "pn0/ok" (some true) (r0?.map okFlag)
-  , checkEq "pn0/actions-empty" (some (.ok ([] : List Action)))
-      (actionsResultOf? r0?)
+  , checkEq "pn0/actions-single-ack" true r0Ack
+  , checkEq "pn0/initial-next-pn" (some 1)
+      (fieldOfState? st1? (fun st => st.initialSpace.nextPacketNumber))
   , checkEq "pn0/fed" (some [(.plaintext, abc)]) (fedOfState? st1?)
   , checkEq "pn0/contiguous" (some 3)
       (fieldOfState? st1? (fun st => st.initialSpace.cryptoRecv.contiguous))
@@ -1159,6 +1406,9 @@ private def cryptoReassemblyCases : List CheckCase :=
   , checkEq "pn0/ack-largest" (some (some 0))
       (fieldOfState? st1? (fun st => st.initialSpace.ack.largestReceived))
   , checkEq "pn1/ok" (some true) (r1?.map okFlag)
+  , checkEq "pn1/actions-single-ack" true r1Ack
+  , checkEq "pn1/initial-next-pn" (some 2)
+      (fieldOfState? st2? (fun st => st.initialSpace.nextPacketNumber))
   , checkEq "pn1/fed-unchanged" (some [(.plaintext, abc)]) (fedOfState? st2?)
   , checkEq "pn1/contiguous-stays" (some 3)
       (fieldOfState? st2? (fun st => st.initialSpace.cryptoRecv.contiguous))
@@ -1167,6 +1417,9 @@ private def cryptoReassemblyCases : List CheckCase :=
   , checkEq "pn1/ack-largest" (some (some 1))
       (fieldOfState? st2? (fun st => st.initialSpace.ack.largestReceived))
   , checkEq "pn2/ok" (some true) (r2?.map okFlag)
+  , checkEq "pn2/actions-single-ack" true r2Ack
+  , checkEq "pn2/initial-next-pn" (some 3)
+      (fieldOfState? st3? (fun st => st.initialSpace.nextPacketNumber))
   , checkEq "pn2/fed-newly-contiguous"
       (some [(.plaintext, abc), (.plaintext, de ++ fg)])
       (fedOfState? st3?)
@@ -1177,6 +1430,9 @@ private def cryptoReassemblyCases : List CheckCase :=
   , checkEq "pn2/ack-ranges" (some [{ low := 0, high := 2 }])
       (fieldOfState? st3? (fun st => st.initialSpace.ack.ranges))
   , checkEq "pn3/ok" (some true) (r3?.map okFlag)
+  , checkEq "pn3/actions-single-ack" true r3Ack
+  , checkEq "pn3/initial-next-pn" (some 4)
+      (fieldOfState? st4? (fun st => st.initialSpace.nextPacketNumber))
   , checkEq "pn3/fed-unchanged"
       (some [(.plaintext, abc), (.plaintext, de ++ fg)])
       (fedOfState? st4?)
@@ -1186,13 +1442,35 @@ private def cryptoReassemblyCases : List CheckCase :=
       (fieldOfState? st4? (fun st => st.initialSpace.ack.ranges))
   , checkEq "final/bytes-received" (some (4 * 1200))
       (fieldOfState? st4? (fun st => st.bytesReceived))
+  , checkEq "final/bytes-sent" (some (4 * 1200))
+      (fieldOfState? st4? (fun st => st.bytesSent))
+  , checkEq "final/initial-recovery-sent" (some true)
+      (st4?.map (fun st =>
+        st.initialSpace.recovery.sent ==
+            [{ packetNumber := 0, sentAt := t0, size := 1200, ackEliciting := false },
+             { packetNumber := 1, sentAt := t1, size := 1200, ackEliciting := false },
+             { packetNumber := 2, sentAt := t2, size := 1200, ackEliciting := false },
+             { packetNumber := 3, sentAt := t2, size := 1200, ackEliciting := false }]
+          && st.initialSpace.sentFrames == []
+          && st.initialSpace.recovery.congestion.bytesInFlight == 4800
+          && st.initialSpace.recovery.congestion.bytesInFlight
+            == RecoveryState.sentBytes st.initialSpace.recovery.sent))
   , checkEq "final/last-activity" (some t2)
       (fieldOfState? st4? (fun st => st.lastActivity))
   , checkEq "final/peer-initial-scid" (some clientScid)
       (fieldOfState? st4? (fun st => st.peerInitialScid))
   , checkEq "control/ping/ok" (some true) (pingRes?.map okFlag)
-  , checkEq "control/ping/actions-empty" (some (.ok ([] : List Action)))
-      (actionsResultOf? pingRes?)
+  , checkEq "control/ping/actions-single-ack" true pingAck
+  , checkEq "control/ping/initial-next-pn" (some 1)
+      (fieldOfState? pingSt1? (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "control/ping/initial-recovery-sent" (some true)
+      (pingSt1?.map (fun st =>
+        st.initialSpace.recovery.sent ==
+            [{ packetNumber := 0, sentAt := t1, size := 1200, ackEliciting := false }]
+          && st.initialSpace.sentFrames == []
+          && st.initialSpace.recovery.congestion.bytesInFlight == 1200
+          && st.initialSpace.recovery.congestion.bytesInFlight
+            == RecoveryState.sentBytes st.initialSpace.recovery.sent))
   , checkEq "control/ping/fed-empty" (some ([] : List (TlsPhase × Bytes)))
       (fedOfState? pingSt1?)
   , checkEq "control/ping/contiguous-zero" (some 0)
@@ -1281,6 +1559,27 @@ private def handshakeTpAlpnCases : List CheckCase :=
   let serverAcceptRes? := serverCompleteRun? serverConfig clientTpEnc? (some h3)
   let serverAcceptSt? := serverAcceptRes?.bind resultState?
   let serverAcceptOk? := serverAcceptEstablished? serverAcceptRes? validClientTp (some h3)
+  let serverAcceptA? := datagramAt? (serverAcceptRes?.bind resultActions?) 0
+  let serverAcceptParsed := parseLongFrom? (initialKeys? .server) 0 serverAcceptA?
+  let serverAcceptAckOk :=
+    singleAckOk serverAcceptRes? (initialKeys? .server) false .initial t1 0 clientScid serverScid
+  let serverAcceptParamsOk :=
+    serverAcceptSt?.map (fun st =>
+      match st.peerTransportParameters with
+      | none => false
+      | some tp =>
+          recoveryParamsMatch st tp
+            && st.initialSpace.recovery.ackDelayExponent
+                == expectedAckDelayExponent validClientTp
+            && st.handshakeSpace.recovery.ackDelayExponent
+                == expectedAckDelayExponent validClientTp
+            && st.applicationSpace.recovery.ackDelayExponent
+                == expectedAckDelayExponent validClientTp
+            && st.initialSpace.recovery.maxAckDelay == expectedMaxAckDelay validClientTp
+            && st.handshakeSpace.recovery.maxAckDelay == expectedMaxAckDelay validClientTp
+            && st.applicationSpace.recovery.maxAckDelay == expectedMaxAckDelay validClientTp
+            && expectedAckDelayExponent validClientTp == 3
+            && expectedMaxAckDelay validClientTp == 25_000_000)
   let serverTpRefusals : List (String × TransportParameters) :=
     [ ("server/refuse/client-odcid",
         { validClientTp with originalDestinationConnectionId := some dcid })
@@ -1321,8 +1620,33 @@ private def handshakeTpAlpnCases : List CheckCase :=
         (fieldOfState? serverAcceptSt? (fun st => st.selectedAlpn))
     , checkEq "server/accept/close-info-none" (some (none : Option CloseInfo))
         (fieldOfState? serverAcceptSt? (fun st => st.closeInfo))
-    , checkEq "server/accept/actions-empty" (some (.ok ([] : List Action)))
-        (actionsResultOf? serverAcceptRes?)
+    , checkEq "server/accept/actions-single-ack" true serverAcceptAckOk
+    , checkEq "server/accept/action-length" (some 1200)
+        (serverAcceptA?.map (fun bs => bs.length))
+    , checkEq "server/accept/action-header" (some (LongHeaderType.initial, 0))
+        (serverAcceptParsed.map (fun p => (p.header.headerType, p.fullPn)))
+    , checkEq "server/accept/action-dcid" (some clientScid)
+        (serverAcceptParsed.map (fun p => p.header.dcid))
+    , checkEq "server/accept/action-scid" (some serverScid)
+        (serverAcceptParsed.map (fun p => p.header.scid))
+    , checkEq "server/accept/action-frames" true
+        (match serverAcceptSt?, serverAcceptParsed with
+         | some st, some p => ackFramesMatch? st .initial t1 p.plaintext p.frames
+         | _, _ => false)
+    , checkEq "server/accept/initial-next-pn" (some 1)
+        (fieldOfState? serverAcceptSt? (fun st => st.initialSpace.nextPacketNumber))
+    , checkEq "server/accept/bytes-sent" (some 1200)
+        (fieldOfState? serverAcceptSt? (fun st => st.bytesSent))
+    , checkEq "server/accept/recovery-sent-ack-only"
+        (some [{ packetNumber := 0, sentAt := t1, size := 1200, ackEliciting := false }])
+        (fieldOfState? serverAcceptSt? (fun st => st.initialSpace.recovery.sent))
+    , checkEq "server/accept/bytes-in-flight" (some (1200, 1200))
+        (fieldOfState? serverAcceptSt? (fun st =>
+          (st.initialSpace.recovery.congestion.bytesInFlight,
+            RecoveryState.sentBytes st.initialSpace.recovery.sent)))
+    , checkEq "server/accept/sent-frames-empty" (some ([] : List SentPacketFrames))
+        (fieldOfState? serverAcceptSt? (fun st => st.initialSpace.sentFrames))
+    , checkEq "server/accept/recovery-params" (some true) serverAcceptParamsOk
     , checkEq "server/accept/established" (some true) serverAcceptOk?
     ]
   let serverTpValidClient : TransportParameters :=
@@ -1346,6 +1670,27 @@ private def handshakeTpAlpnCases : List CheckCase :=
   let clientAcceptRes? := clientCompleteRun? clientConfig serverScid clientServerTpEnc? (some h3)
   let clientAcceptSt? := clientAcceptRes?.bind resultState?
   let clientAcceptOk? := clientAcceptEstablished? clientAcceptRes? validServerTp (some h3)
+  let clientAcceptA? := datagramAt? (clientAcceptRes?.bind resultActions?) 0
+  let clientAcceptParsed := parseLongFrom? (initialKeys? .client) 0 clientAcceptA?
+  let clientAcceptAckOk :=
+    singleAckOk clientAcceptRes? (initialKeys? .client) false .initial t1 0 serverScid clientScid
+  let clientAcceptParamsOk :=
+    clientAcceptSt?.map (fun st =>
+      match st.peerTransportParameters with
+      | none => false
+      | some tp =>
+          recoveryParamsMatch st tp
+            && st.initialSpace.recovery.ackDelayExponent
+                == expectedAckDelayExponent validServerTp
+            && st.handshakeSpace.recovery.ackDelayExponent
+                == expectedAckDelayExponent validServerTp
+            && st.applicationSpace.recovery.ackDelayExponent
+                == expectedAckDelayExponent validServerTp
+            && st.initialSpace.recovery.maxAckDelay == expectedMaxAckDelay validServerTp
+            && st.handshakeSpace.recovery.maxAckDelay == expectedMaxAckDelay validServerTp
+            && st.applicationSpace.recovery.maxAckDelay == expectedMaxAckDelay validServerTp
+            && expectedAckDelayExponent validServerTp == 3
+            && expectedMaxAckDelay validServerTp == 25_000_000)
   let clientAcceptChecks :=
     [ checkEq "client/accept/ok" (some true) (clientAcceptRes?.map okFlag)
     , checkEq "client/accept/status" (some Status.established)
@@ -1360,8 +1705,33 @@ private def handshakeTpAlpnCases : List CheckCase :=
         (fieldOfState? clientAcceptSt? (fun st => st.selectedAlpn))
     , checkEq "client/accept/close-info-none" (some (none : Option CloseInfo))
         (fieldOfState? clientAcceptSt? (fun st => st.closeInfo))
-    , checkEq "client/accept/actions-empty" (some (.ok ([] : List Action)))
-        (actionsResultOf? clientAcceptRes?)
+    , checkEq "client/accept/actions-single-ack" true clientAcceptAckOk
+    , checkEq "client/accept/action-length" (some 1200)
+        (clientAcceptA?.map (fun bs => bs.length))
+    , checkEq "client/accept/action-header" (some (LongHeaderType.initial, 0))
+        (clientAcceptParsed.map (fun p => (p.header.headerType, p.fullPn)))
+    , checkEq "client/accept/action-dcid" (some serverScid)
+        (clientAcceptParsed.map (fun p => p.header.dcid))
+    , checkEq "client/accept/action-scid" (some clientScid)
+        (clientAcceptParsed.map (fun p => p.header.scid))
+    , checkEq "client/accept/action-frames" true
+        (match clientAcceptSt?, clientAcceptParsed with
+         | some st, some p => ackFramesMatch? st .initial t1 p.plaintext p.frames
+         | _, _ => false)
+    , checkEq "client/accept/initial-next-pn" (some 1)
+        (fieldOfState? clientAcceptSt? (fun st => st.initialSpace.nextPacketNumber))
+    , checkEq "client/accept/bytes-sent" (some 1200)
+        (fieldOfState? clientAcceptSt? (fun st => st.bytesSent))
+    , checkEq "client/accept/recovery-sent-ack-only"
+        (some [{ packetNumber := 0, sentAt := t1, size := 1200, ackEliciting := false }])
+        (fieldOfState? clientAcceptSt? (fun st => st.initialSpace.recovery.sent))
+    , checkEq "client/accept/bytes-in-flight" (some (1200, 1200))
+        (fieldOfState? clientAcceptSt? (fun st =>
+          (st.initialSpace.recovery.congestion.bytesInFlight,
+            RecoveryState.sentBytes st.initialSpace.recovery.sent)))
+    , checkEq "client/accept/sent-frames-empty" (some ([] : List SentPacketFrames))
+        (fieldOfState? clientAcceptSt? (fun st => st.initialSpace.sentFrames))
+    , checkEq "client/accept/recovery-params" (some true) clientAcceptParamsOk
     , checkEq "client/accept/established" (some true) clientAcceptOk?
     ]
   let clientTpRefusals : List (String × TransportParameters) :=

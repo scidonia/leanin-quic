@@ -289,6 +289,81 @@ private def parseShort? (prim : CryptoPrimitives) (recvKeys : PacketKeys)
           | .error _ => none
           | .ok plaintext => some { header := h, fullPn := fullPn, plaintext := plaintext }
 
+private def ackRangePairs? : List (Nat × Nat) → Option (List (Varint × Varint))
+  | [] => some []
+  | pair :: rest =>
+      match Varint.ofNat? pair.1, Varint.ofNat? pair.2, ackRangePairs? rest with
+      | .ok gap, .ok len, some rs => some ((gap, len) :: rs)
+      | _, _, _ => none
+
+private def ackFrameFromFields? (f : AckFrameFields) : Option Frame :=
+  match Varint.ofNat? f.largestAcked, Varint.ofNat? f.ackDelayRaw,
+      Varint.ofNat? f.firstAckRange, ackRangePairs? f.ranges with
+  | .ok largest, .ok delay, .ok first, some ranges => some (.ack largest delay first ranges)
+  | _, _, _, _ => none
+
+private def ackPlaintextOk (st : State Unit) (space : PacketNumberSpace) (now : Time)
+    (plaintext : Bytes) : Bool :=
+  match AckRanges.frameFields (st.packetSpace space).ack now with
+  | none => false
+  | some fields =>
+      match ackFrameFromFields? fields with
+      | none => false
+      | some ackFrame =>
+          match exceptOk? (encodeFrame ackFrame), decodeAllFrames? plaintext with
+          | some encoded, some frames =>
+              plaintext == encoded ++
+                  List.replicate (plaintext.length - encoded.length) (0 : UInt8)
+                && frames == [ackFrame] ++
+                  List.replicate (plaintext.length - encoded.length) Frame.padding
+          | _, _ => false
+
+private def ackActionMatches? (st : State Unit) (space : PacketNumberSpace) (now : Time)
+    (expectedPn : Nat) (expectedDcid expectedScid : Bytes) (senderKeys? : Option PacketKeys)
+    (bytes : Bytes) : Bool :=
+  let largest := if expectedPn == 0 then 0 else expectedPn - 1
+  match senderKeys? with
+  | none => false
+  | some keys =>
+      match space with
+      | .application =>
+          match parseShort? testPrimitives keys expectedDcid.length largest bytes with
+          | none => false
+          | some p =>
+              p.fullPn == expectedPn && p.header.dcid == expectedDcid
+                && p.header.spin == false && p.header.keyPhase == false
+                && ackPlaintextOk st space now p.plaintext
+      | .initial | .handshake =>
+          match parseLong? testPrimitives keys largest bytes with
+          | none => false
+          | some p =>
+              p.header.headerType ==
+                  (match space with | .initial => LongHeaderType.initial | _ => .handshake)
+                && p.fullPn == expectedPn
+                && p.header.dcid == expectedDcid
+                && p.header.scid == expectedScid
+                && p.header.token == []
+                && p.rest == []
+                && ackPlaintextOk st space now p.plaintext
+                && (space != .initial || bytes.length == 1200)
+
+private def stepAckState? (result : Except ConnectionError (State Unit × List Action))
+    (senderKeys? : Option PacketKeys) (space : PacketNumberSpace) (now : Time)
+    (expectedPn : Nat) (expectedDcid expectedScid : Bytes) : Option (State Unit) :=
+  match result with
+  | .ok (st, [.sendDatagram bytes]) =>
+      if (st.packetSpace space).nextPacketNumber == expectedPn + 1
+          && ackActionMatches? st space now expectedPn expectedDcid expectedScid
+              senderKeys? bytes then
+        some st
+      else none
+  | _ => none
+
+private def stepAckOk (result : Except ConnectionError (State Unit × List Action))
+    (senderKeys? : Option PacketKeys) (space : PacketNumberSpace) (now : Time)
+    (expectedPn : Nat) (expectedDcid expectedScid : Bytes) : Bool :=
+  (stepAckState? result senderKeys? space now expectedPn expectedDcid expectedScid).isSome
+
 private def decodedPackets? (st : State Unit) (bs : Bytes) : Option (List DecodedPacket) :=
   exceptOk? (decodeDatagram testPrimitives st bs)
 
@@ -518,6 +593,13 @@ def keysSpacesCases : List CheckCase :=
     | some st, some bs => decodedError st bs
     | _, _ => none
   let validInitial := validClientInitial?
+  let acceptedResult? :=
+    match serverState?, validInitial with
+    | some st, some bs => some (stepResult st t1 (.receiveDatagram bs))
+    | _, _ => none
+  let acceptedAfter :=
+    acceptedResult?.bind (fun r =>
+      stepAckState? r initialKeysServer .initial t1 0 clientScid serverScid)
   let expectedIssueIds? :=
     serverState?.bind (fun st =>
       match ConnectionIds.issue st.localConnectionIds [0x09] none with
@@ -601,10 +683,23 @@ def keysSpacesCases : List CheckCase :=
       (stepFrom .server t0 (.receiveDatagram [0xD0, 0x00, 0x00, 0x00, 0x01]))
   , checkEq "retry/unsupported" (some (.error .unsupportedFeature))
       (stepFrom .server t0 (.receiveDatagram [0xF0, 0x00, 0x00, 0x00, 0x01]))
-  , checkEq "initial/accepted-control" (some (.ok ([] : List Action)))
-      (match validInitial with
-       | some bs => stepActionsFrom .server t1 (.receiveDatagram bs)
-       | none => none)
+  , checkBool "initial/accepted-control"
+      (match acceptedResult? with
+       | some r => stepAckOk r initialKeysServer .initial t1 0 clientScid serverScid
+       | none => false)
+  , checkEq "initial/accepted-next-pn" (some 1)
+      (fieldOf acceptedAfter (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "initial/accepted-bytes-sent" (some 1200)
+      (fieldOf acceptedAfter (fun st => st.bytesSent))
+  , checkEq "initial/accepted-recovery-sent"
+      (some [{ packetNumber := 0, sentAt := t1, size := 1200, ackEliciting := false }])
+      (fieldOf acceptedAfter (fun st => st.initialSpace.recovery.sent))
+  , checkEq "initial/accepted-bytes-in-flight" (some (1200, 1200))
+      (fieldOf acceptedAfter (fun st =>
+        (st.initialSpace.recovery.congestion.bytesInFlight,
+          RecoveryState.sentBytes st.initialSpace.recovery.sent)))
+  , checkEq "initial/accepted-sent-frames" (some ([] : List SentPacketFrames))
+      (fieldOf acceptedAfter (fun st => st.initialSpace.sentFrames))
   , checkEq "open-event/open-stream" (some (.error .unsupportedFeature))
       (stepFrom .server t0 (.openStream .bidi))
   , checkEq "open-event/close" (some (.error .unsupportedFeature))
@@ -911,7 +1006,8 @@ def stepReceiveCases : List CheckCase :=
     match server0, firstDatagram with
     | some st, some bs => some (stepResult st t1 (.receiveDatagram bs))
     | _, _ => none
-  let afterFirst := firstResult.bind stepOkState?
+  let afterFirst := firstResult.bind (fun r =>
+    stepAckState? r initialKeysServer .initial t1 0 clientScid serverScid)
   let firstActions := firstResult.map stepActions
   let parsedAfterFirst :=
     match afterFirst, firstDatagram with
@@ -924,7 +1020,9 @@ def stepReceiveCases : List CheckCase :=
     | .error _ => none
   let afterSticky : Option (State Unit) :=
     match afterFirst, secondScidPacket with
-    | some st, some bs => stepOkState? (stepResult st t2 (.receiveDatagram bs))
+    | some st, some bs =>
+        stepAckState? (stepResult st t2 (.receiveDatagram bs))
+          initialKeysServer .initial t2 1 clientScid serverScid
     | _, _ => none
   let ackPackets := clientPacket? [.ping] [.ping]
   let ackPackets2 :=
@@ -937,16 +1035,20 @@ def stepReceiveCases : List CheckCase :=
   let ackStep0 :=
     match serverState?, ackPackets with
     | some st, some p =>
-        stepOkState? (stepResult st t0 (.receiveDatagram p.first))
+        stepAckState? (stepResult st t0 (.receiveDatagram p.first))
+          initialKeysServer .initial t0 0 clientScid serverScid
     | _, _ => none
   let ackStep1 :=
     match ackStep0, ackPackets2 with
-    | some st, some (_, d2) => stepOkState? (stepResult st t1 (.receiveDatagram d2))
+    | some st, some (_, d2) =>
+        stepAckState? (stepResult st t1 (.receiveDatagram d2))
+          initialKeysServer .initial t1 1 clientScid serverScid
     | _, _ => none
   let ackStep2 :=
     match ackStep1, ackPackets with
     | some st, some p =>
-        stepOkState? (stepResult st t2 (.receiveDatagram p.second))
+        stepAckState? (stepResult st t2 (.receiveDatagram p.second))
+          initialKeysServer .initial t2 2 clientScid serverScid
     | _, _ => none
   let reorderPairs := clientPacket? [cryptoFrame off0 hello] [cryptoFrame off7 world]
   let reorder2 :=
@@ -959,17 +1061,20 @@ def stepReceiveCases : List CheckCase :=
   let reorderStep0 :=
     match serverState?, reorderPairs with
     | some st, some p =>
-        stepOkState? (stepResult st t0 (.receiveDatagram p.first))
+        stepAckState? (stepResult st t0 (.receiveDatagram p.first))
+          initialKeysServer .initial t0 0 clientScid serverScid
     | _, _ => none
   let reorderStep1 :=
     match reorderStep0, reorderPairs with
     | some st, some p =>
-        stepOkState? (stepResult st t1 (.receiveDatagram p.second))
+        stepAckState? (stepResult st t1 (.receiveDatagram p.second))
+          initialKeysServer .initial t1 1 clientScid serverScid
     | _, _ => none
   let reorderStep2 :=
     match reorderStep1, reorder2 with
     | some st, some (_, _, d5) =>
-        stepOkState? (stepResult st t2 (.receiveDatagram d5))
+        stepAckState? (stepResult st t2 (.receiveDatagram d5))
+          initialKeysServer .initial t2 2 clientScid serverScid
     | _, _ => none
   let clientInitialSendKeys := initialKeysClient.getD
     { algorithm := .aes128Gcm, secret := [], key := [], iv := [], hpKey := [] }
@@ -990,7 +1095,8 @@ def stepReceiveCases : List CheckCase :=
     match server0, paddedControl with
     | some st, some bs => some (stepResult st t1 (.receiveDatagram bs))
     | _, _ => none
-  let paddedControlAfter := paddedControlStep.bind stepOkState?
+  let paddedControlAfter := paddedControlStep.bind (fun r =>
+    stepAckState? r initialKeysServer .initial t1 0 clientScid serverScid)
   let serverInitialSendKeys := initialKeysServer.getD
     { algorithm := .aes128Gcm, secret := [], key := [], iv := [], hpKey := [] }
   let undersizedServerInitial :=
@@ -1011,8 +1117,9 @@ def stepReceiveCases : List CheckCase :=
     match clientState?, paddedServerInitial with
     | some st, some bs => some (stepResult st t1 (.receiveDatagram bs))
     | _, _ => none
-  let clientControlAfter := clientControlStep.bind stepOkState?
-  [ checkEq "first/ok-empty-actions" (some (.ok ([] : List Action))) firstActions
+  let clientControlAfter := clientControlStep.bind (fun r =>
+    stepAckState? r initialKeysClient .initial t1 0 serverScid clientScid)
+  [ checkBool "first/single-ack" afterFirst.isSome
   , checkEq "first/datagram-length" (some 1200)
       (firstDatagram.map (fun bs => bs.length))
   , checkEq "first/peer-initial-scid" (some clientScid)
@@ -1029,6 +1136,8 @@ def stepReceiveCases : List CheckCase :=
       (fieldOf afterFirst (fun st => st.initialSpace.ack.largestReceivedTime))
   , checkEq "first/ack-ranges" (some [{ low := 0, high := 0 }])
       (fieldOf afterFirst (fun st => st.initialSpace.ack.ranges))
+  , checkEq "first/initial-next-pn" (some 1)
+      (fieldOf afterFirst (fun st => st.initialSpace.nextPacketNumber))
   , checkEq "first/crypto-contiguous" (some hello.length)
       (fieldOf afterFirst (fun st => st.initialSpace.cryptoRecv.contiguous))
   , checkEq "first/crypto-segments" (some [{ offset := 0, data := hello }])
@@ -1048,6 +1157,18 @@ def stepReceiveCases : List CheckCase :=
       (fieldOf afterSticky (fun st => st.peerInitialScid))
   , checkEq "sticky/active-dcid-unchanged" (some clientScid)
       (fieldOf afterSticky (fun st => st.activeDcid))
+  , checkBool "sticky/single-ack" afterSticky.isSome
+  , checkEq "sticky/ack-ranges" (some [{ low := 0, high := 0 }])
+      (fieldOf afterSticky (fun st => st.initialSpace.ack.ranges))
+  , checkEq "sticky/ack-largest" (some (some 0))
+      (fieldOf afterSticky (fun st => st.initialSpace.ack.largestReceived))
+  , checkEq "sticky/ack-largest-time" (some (some t1))
+      (fieldOf afterSticky (fun st => st.initialSpace.ack.largestReceivedTime))
+  , checkEq "sticky/ack-fields"
+      (some (some { largestAcked := 0, ackDelayRaw := 125, firstAckRange := 0, ranges := [] }))
+      (fieldOf afterSticky (fun st => AckRanges.frameFields st.initialSpace.ack t2))
+  , checkEq "sticky/initial-next-pn" (some 2)
+      (fieldOf afterSticky (fun st => st.initialSpace.nextPacketNumber))
   , checkEq "ack/pn0-at-t0" (some [{ low := 0, high := 0 }])
       (fieldOf ackStep0 (fun st => st.initialSpace.ack.ranges))
   , checkEq "ack/pn0-largest" (some (some 0))
@@ -1109,10 +1230,13 @@ def stepReceiveCases : List CheckCase :=
       (undersizedStep.map stepActions)
   , checkEq "padded-control/datagram-length" (some 1200)
       (paddedControl.map (fun bs => bs.length))
-  , checkEq "padded-control/actions" (some (.ok ([] : List Action)))
-      (paddedControlStep.map stepActions)
+  , checkBool "padded-control/actions" paddedControlAfter.isSome
   , checkEq "padded-control/bytes-received" (some 1200)
       (fieldOf paddedControlAfter (fun st => st.bytesReceived))
+  , checkEq "padded-control/initial-next-pn" (some 1)
+      (fieldOf paddedControlAfter (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "padded-control/bytes-sent" (some 1200)
+      (fieldOf paddedControlAfter (fun st => st.bytesSent))
   , checkEq "padded-control/ack-largest" (some (some 0))
       (fieldOf paddedControlAfter (fun st => st.initialSpace.ack.largestReceived))
   , checkEq "padded-control/crypto-contiguous" (some hello.length)
@@ -1141,14 +1265,17 @@ def stepReceiveCases : List CheckCase :=
       (undersizedClientStep.map stepActions)
   , checkEq "client-padded-control/datagram-length" (some 1200)
       (paddedServerInitial.map (fun bs => bs.length))
-  , checkEq "client-padded-control/actions" (some (.ok ([] : List Action)))
-      (clientControlStep.map stepActions)
+  , checkBool "client-padded-control/actions" clientControlAfter.isSome
   , checkEq "client-padded-control/peer-initial-scid" (some serverScid)
       (fieldOf clientControlAfter (fun st => st.peerInitialScid))
   , checkEq "client-padded-control/active-dcid" (some serverScid)
       (fieldOf clientControlAfter (fun st => st.activeDcid))
   , checkEq "client-padded-control/bytes-received" (some 1200)
       (fieldOf clientControlAfter (fun st => st.bytesReceived))
+  , checkEq "client-padded-control/initial-next-pn" (some 1)
+      (fieldOf clientControlAfter (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "client-padded-control/bytes-sent" (some 1200)
+      (fieldOf clientControlAfter (fun st => st.bytesSent))
   ]
 
 /-- Malformed and mismatched datagrams: empty and truncated wire input, corrupted payloads,
@@ -1191,6 +1318,12 @@ def malformedCases : List CheckCase :=
     match serverWithHs, hsPacket with
     | some st, some bs => (stepOnServer (some st) bs).bind stepOkState?
     | _, _ => none
+  let clientInitialResult? :=
+    match serverState?, validInitial with
+    | some st, some bs => some (stepResult st t1 (.receiveDatagram bs))
+    | _, _ => none
+  let clientInitialAfter := clientInitialResult?.bind (fun r =>
+    stepAckState? r initialKeysServer .initial t1 0 clientScid serverScid)
   [ checkEq "empty/truncated" (some (.error (.codec .truncated)))
       (stepServer [])
   , checkEq "truncated/long-header" (some (.error (.codec .truncated)))
@@ -1244,10 +1377,9 @@ def malformedCases : List CheckCase :=
            | some r => some (stepActions r)
            | none => none
        | _, _ => none)
-  , checkEq "control/client-initial-accepted" (some (.ok ([] : List Action)))
-      (match validInitial with
-       | some bs => stepActionsFrom .server t1 (.receiveDatagram bs)
-       | none => none)
+  , checkBool "control/client-initial-accepted" clientInitialAfter.isSome
+  , checkEq "control/client-initial-next-pn" (some 1)
+      (fieldOf clientInitialAfter (fun st => st.initialSpace.nextPacketNumber))
   ]
 
 /-- Coalesced datagrams: independent parsing of concatenated Initial packets and cross-level
@@ -1288,7 +1420,9 @@ def coalescedCases : List CheckCase :=
         (p.space, p.packetNumber, p.frames, p.headerType, p.dcid, p.scid)))
   let stepCoalesced :=
     match serverState?, coalesced with
-    | some st, some bs => stepOkState? (stepResult st t2 (.receiveDatagram bs))
+    | some st, some bs =>
+        stepAckState? (stepResult st t2 (.receiveDatagram bs))
+          initialKeysServer .initial t2 0 clientScid serverScid
     | _, _ => none
   let stepCoalescedActions :=
     match serverState?, coalesced with
@@ -1333,7 +1467,8 @@ def coalescedCases : List CheckCase :=
     match serverWithHs, crossCombined with
     | some st, some bs => some (stepResult st t2 (.receiveDatagram bs))
     | _, _ => none
-  let crossStep := crossStepResult.bind stepOkState?
+  let crossStep := crossStepResult.bind (fun r =>
+    stepAckState? r initialKeysServer .initial t2 0 clientScid serverScid)
   let crossStepActions := crossStepResult.map stepActions
   [ checkEq "same-level/coalesced-built" true coalesced.isSome
   , checkEq "same-level/first-datagram-length" (some 1200)
@@ -1366,10 +1501,22 @@ def coalescedCases : List CheckCase :=
        | some p, some enc =>
            p.plaintext == enc ++ List.replicate (p.plaintext.length - enc.length) (0 : UInt8)
        | _, _ => false)
-  , checkEq "same-level/step-actions" (some (.ok ([] : List Action)))
-      stepCoalescedActions
+  , checkBool "same-level/step-actions" stepCoalesced.isSome
   , checkEq "same-level/bytes-received" (some 2400)
       (fieldOf stepCoalesced (fun st => st.bytesReceived))
+  , checkEq "same-level/initial-next-pn" (some 1)
+      (fieldOf stepCoalesced (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "same-level/bytes-sent" (some 1200)
+      (fieldOf stepCoalesced (fun st => st.bytesSent))
+  , checkEq "same-level/recovery-sent"
+      (some [{ packetNumber := 0, sentAt := t2, size := 1200, ackEliciting := false }])
+      (fieldOf stepCoalesced (fun st => st.initialSpace.recovery.sent))
+  , checkEq "same-level/bytes-in-flight" (some (1200, 1200))
+      (fieldOf stepCoalesced (fun st =>
+        (st.initialSpace.recovery.congestion.bytesInFlight,
+          RecoveryState.sentBytes st.initialSpace.recovery.sent)))
+  , checkEq "same-level/sent-frames" (some ([] : List SentPacketFrames))
+      (fieldOf stepCoalesced (fun st => st.initialSpace.sentFrames))
   , checkEq "same-level/ack-ranges" (some [{ low := 0, high := 1 }])
       (fieldOf stepCoalesced (fun st => st.initialSpace.ack.ranges))
   , checkEq "same-level/crypto-contiguous" (some 10)
@@ -1406,8 +1553,22 @@ def coalescedCases : List CheckCase :=
                  (.handshake, 0, crossUserHs)]
        | _, _ => none)
       crossDecode
-  , checkEq "cross-level/step-actions" (some (.ok ([] : List Action)))
-      crossStepActions
+  , checkBool "cross-level/step-actions" crossStep.isSome
+  , checkEq "cross-level/initial-next-pn" (some 1)
+      (fieldOf crossStep (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "cross-level/handshake-next-pn" (some 0)
+      (fieldOf crossStep (fun st => st.handshakeSpace.nextPacketNumber))
+  , checkEq "cross-level/bytes-sent" (some 1200)
+      (fieldOf crossStep (fun st => st.bytesSent))
+  , checkEq "cross-level/recovery-sent"
+      (some [{ packetNumber := 0, sentAt := t2, size := 1200, ackEliciting := false }])
+      (fieldOf crossStep (fun st => st.initialSpace.recovery.sent))
+  , checkEq "cross-level/bytes-in-flight" (some (1200, 1200))
+      (fieldOf crossStep (fun st =>
+        (st.initialSpace.recovery.congestion.bytesInFlight,
+          RecoveryState.sentBytes st.initialSpace.recovery.sent)))
+  , checkEq "cross-level/sent-frames" (some ([] : List SentPacketFrames))
+      (fieldOf crossStep (fun st => st.initialSpace.sentFrames))
   , checkEq "cross-level/initial-ack" (some (some 0))
       (fieldOf crossStep (fun st => st.initialSpace.ack.largestReceived))
   , checkEq "cross-level/handshake-ack" (some (some 0))
@@ -1442,12 +1603,14 @@ def closedTimerCases : List CheckCase :=
     | some st, some r =>
         some (r == (.ok (st, ([] : List Action))))
     | _, _ => none
-  let openDatagramControl :=
+  let openDatagramAfter :=
     match openState, validInitial with
     | some st, some bs =>
-        (stepOkState? (stepResult st t2 (.receiveDatagram bs))).map (fun st' =>
-          (st'.bytesReceived, st'.lastActivity))
+        stepAckState? (stepResult st t2 (.receiveDatagram bs))
+          initialKeysServer .initial t2 0 clientScid serverScid
     | _, _ => none
+  let openDatagramControl :=
+    openDatagramAfter.map (fun st' => (st'.bytesReceived, st'.lastActivity))
   let closedDatagram :=
     match closedState, validInitial with
     | some st, some bs => some (stepResult st t2 (.receiveDatagram bs))
@@ -1492,11 +1655,9 @@ def closedTimerCases : List CheckCase :=
       closedOpenEvent
   , checkEq "control/open/open-stream-unsupported" (some (.error .unsupportedFeature))
       openOpenEvent
-  , checkEq "control/open/datagram-accepted"
-      (some (.ok ([] : List Action)))
-      (match validInitial with
-       | some bs => stepActionsFrom .server t2 (.receiveDatagram bs)
-       | none => none)
+  , checkBool "control/open/datagram-accepted" openDatagramAfter.isSome
+  , checkEq "control/open/initial-next-pn" (some 1)
+      (openDatagramAfter.map (fun st => st.initialSpace.nextPacketNumber))
   ]
 
 def groups : List CheckGroup :=
