@@ -159,6 +159,18 @@ def clientConfig (clock : LeanIn.Runtime.Clock) (files : CredentialFiles)
     remoteAddr := remoteAddr
     bindAddr := LeanIn.Runtime.loopback 0 }
 
+/-- The default client engine configuration with a caller-chosen ALPN protocol list. -/
+def clientEngineConfigWithAlpn (idleMs : Nat)
+    (alpnProtocols : List Quic.Bytes) : Quic.Connection.Engine.Config :=
+  { clientEngineConfig idleMs with alpnProtocols := alpnProtocols }
+
+/-- A client configuration over `remoteAddr` whose ALPN protocol list is chosen by the caller. -/
+def clientConfigWithAlpn (clock : LeanIn.Runtime.Clock) (files : CredentialFiles)
+    (remoteAddr : Std.Net.SocketAddress) (idleMs : Nat)
+    (alpnProtocols : List Quic.Bytes) : ClientConfig :=
+  { clientConfig clock files remoteAddr idleMs with
+      engineConfig := clientEngineConfigWithAlpn idleMs alpnProtocols }
+
 def serverConfig (clock : LeanIn.Runtime.Clock) (files : CredentialFiles)
     (idleMs : Nat) : ServerConfig :=
   { engineConfig := serverEngineConfig idleMs

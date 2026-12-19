@@ -273,6 +273,45 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-reset1'
   ```
 
+### DRV7
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-isolate1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported in
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.localAddr`, `ServerHandle.acceptConnection`, `ServerHandle.close`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.observation`,
+  `ConnectionHandle.shutdown`, `StreamHandle.streamId`, `StreamHandle.kind`,
+  `StreamHandle.write`, `StreamHandle.flush`, `StreamHandle.finish`, `StreamHandle.read`,
+  `DriverError`, and `ReadResult`, over real loopback UDP endpoints and real TLS 1.3
+  through `QuicTls.adapter` and `QuicCrypto.primitives` with runtime-generated
+  credentials.
+- **Observable outcome**: `contract/drv-isolate1` contains one case on a real server with
+  server ALPN `[0x68, 0x33]` and the shared harness clock. A real client A with the
+  matching ALPN establishes connection A and exchanges an exact bidirectional stream
+  payload (`before`) with FIN once and a `.data [] false` read after FIN (before-control),
+  with both endpoints observed `.established` and `closeInfo == none`. A second real client
+  B is started with the same credentials and server address but a deliberately
+  non-overlapping ALPN list `[0x68, 0x32]`; `Client.start` resolves `.ok` without awaiting
+  B's handshake. A third real client C with the matching ALPN list is then started to the
+  same server (`Client.start` resolves `.ok`), and `ServerHandle.acceptConnection` resolves
+  `.ok` with a server connection handle for C rather than a driver error, so the refused
+  mismatched-ALPN connection is isolated and the server listener remains available. On
+  both C client and C server connection handles `waitEstablished` resolves `.ok ()`. Both
+  A and C endpoints observe status `.established` with `closeInfo == none`, and A exchanges
+  a second exact bidirectional stream payload (`after`) whose stream identifier has the
+  next client bidi index after the `before` stream, with FIN once, a `.data [] false` read
+  after FIN, and remains `.established` with `closeInfo == none`. Teardown shuts down the A,
+  C, and B handles and closes the server, resolving `.ok ()` on every shutdown and on
+  `ServerHandle.close`, and no harness timers remain. No wall-clock sleep or elapsed-time
+  assertion appears.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-isolate1'
+  ```
+
 ### PKG1
 
 - **Actor**: repository verifier invoking `bash packages/quic-driver/tests/contract-package.sh`

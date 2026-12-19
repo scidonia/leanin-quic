@@ -45,6 +45,14 @@ private def captureNet {α : Type} (action : LeanIn.Task.EAsync LeanIn.Net.Error
     LeanIn.Task.EAsync DriverError (Except LeanIn.Net.Error α) :=
   ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
+private def loopFailureWithCloseResult (error : DriverError)
+    (closeResult : Except LeanIn.Net.Error Unit) : DriverError :=
+  match closeResult with
+  | .ok () => error
+  | .error closeError =>
+      .endpoint
+        s!"{reprStr error}; endpoint close failed: {reprStr (DriverError.transport closeError)}"
+
 private def sharedPushE :
     LeanIn.Task.EAsync DriverError (LeanIn.Task.Item → BaseIO Unit) :=
   LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.resumeShared
@@ -1379,13 +1387,14 @@ private def notifyClientClosed (rt : LoopRuntime) :
 
 private def failLoop (rt : LoopRuntime) (error : DriverError) :
     LeanIn.Task.EAsync DriverError Unit := do
-  let _ ← captureNet rt.endpoint.close
+  let closeResult ← captureNet rt.endpoint.close
+  let reported := loopFailureWithCloseResult error closeResult
   let push ← sharedPushE
-  let groups ← liftIO (rt.control.failAll error)
+  let groups ← liftIO (rt.control.failAll reported)
   for streamLocal in groups.locals do
     liftIO (streamLocal.markClosed)
   liftIO (Bridge.freeSession rt.bridge)
-  liftIO (resolveAllGroups push groups error)
+  liftIO (resolveAllGroups push groups reported)
 
 private def applyClientSignals (rt : LoopRuntime) (signals : StreamSignals) :
     LeanIn.Task.EAsync DriverError Unit := do
@@ -1955,13 +1964,25 @@ private structure ServerLoopRuntime where
   engineConfig : Quic.Connection.Engine.Config
   credentials : TlsCredentials
   mintConnectionId : Nat → Quic.Bytes
-  bridges : IO.Ref (List Bridge.Context)
+  bridges : IO.Ref (List (Nat × Bridge.Context))
 
 private structure ServerConn where
   id : Nat
   driver : QuicLeanin.DriverState Bridge.Trace
   bridge : Bridge.Context
   counters : Counters
+
+private def trackServerBridge (rt : ServerLoopRuntime) (connId : Nat)
+    (bridge : Bridge.Context) : IO Unit := do
+  rt.bridges.modify fun current => current ++ [(connId, bridge)]
+
+private def freeServerBridge (rt : ServerLoopRuntime) (connId : Nat) : IO Unit := do
+  let entries ← rt.bridges.get
+  let removed := entries.filter fun entry => entry.1 == connId
+  let remaining := entries.filter fun entry => entry.1 != connId
+  rt.bridges.set remaining
+  for (_, bridge) in removed do
+    Bridge.freeSession bridge
 
 private def publishServerObservation (rt : ServerLoopRuntime)
     (connId : Nat) (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters) :
@@ -2011,7 +2032,7 @@ private def applyServerSignals (rt : ServerLoopRuntime) (connId : Nat)
     liftIO (resolveAllFor push reads (.ok (.stopped code)))
 
 private def applyServerEffects (rt : ServerLoopRuntime) (connId : Nat)
-    (bridge : Bridge.Context) (driver : QuicLeanin.DriverState Bridge.Trace)
+    (driver : QuicLeanin.DriverState Bridge.Trace)
     (counters : Counters) (actions : List Quic.Connection.Engine.Action) :
     LeanIn.Task.EAsync DriverError (Counters × StreamSignals) := do
   let processed ← processActions rt.endpoint driver counters actions
@@ -2020,24 +2041,26 @@ private def applyServerEffects (rt : ServerLoopRuntime) (connId : Nat)
   if processed.closed?.isSome || driver.state.status == .closed then
     failServerProtocolWaiters rt connId
   if driver.state.status == .closed then
-    liftIO (Bridge.freeSession bridge)
+    liftIO (freeServerBridge rt connId)
     notifyServerClosed rt connId
   pure (processed.counters, processed.signals)
 
 private def freeAllBridges (rt : ServerLoopRuntime) : LeanIn.Task.EAsync DriverError Unit := do
-  let bridges ← liftIO rt.bridges.get
-  for bridge in bridges do
+  let entries ← liftIO rt.bridges.get
+  liftIO (rt.bridges.set [])
+  for (_, bridge) in entries do
     liftIO (Bridge.freeSession bridge)
 
 private def failServerLoop (rt : ServerLoopRuntime) (error : DriverError) :
     LeanIn.Task.EAsync DriverError Unit := do
-  let _ ← captureNet rt.endpoint.close
+  let closeResult ← captureNet rt.endpoint.close
+  let reported := loopFailureWithCloseResult error closeResult
   let push ← sharedPushE
-  let groups ← liftIO (rt.control.failAll error)
+  let groups ← liftIO (rt.control.failAll reported)
   for streamLocal in groups.locals do
     liftIO (streamLocal.markClosed)
   freeAllBridges rt
-  liftIO (resolveAllGroups push groups error)
+  liftIO (resolveAllGroups push groups reported)
 
 private def replaceServerConn (conn : ServerConn) (connections : List ServerConn) :
     List ServerConn :=
@@ -2116,17 +2139,16 @@ private partial def processServerCommands (rt : ServerLoopRuntime)
                       liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
                       processServerCommands rt connections nextId rest
                   | _ =>
-                      liftIO (Bridge.freeSession conn.bridge)
                       liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
+                      liftIO (freeServerBridge rt connId)
                       failServerConnectionWaiters rt connId error
-                      liftIO (resolveServerCommandsError push rest error)
-                      throw error
+                      processServerCommands rt (dropServerConn connId connections) nextId rest
               | .ok (state', actions) =>
                   let driver' := driverOf state' conn.driver.peerAddr actions
                   let effectsResult ←
                     try
                       let result ←
-                        applyServerEffects rt connId conn.bridge driver' conn.counters actions
+                        applyServerEffects rt connId driver' conn.counters actions
                       pure (.ok result : Except DriverError (Counters × StreamSignals))
                     catch error =>
                       pure (.error (error : DriverError))
@@ -2152,9 +2174,7 @@ private partial def processServerCommands (rt : ServerLoopRuntime)
           else
             for streamLocal in deactivated.locals do
               liftIO (streamLocal.markClosed)
-            match connections.find? (fun conn => conn.id == connId) with
-            | some conn => liftIO (Bridge.freeSession conn.bridge)
-            | none => pure ()
+            liftIO (freeServerBridge rt connId)
             liftIO (resolveAll push deactivated.establishedWaiters (.error .handleClosed))
             liftIO (resolveAll push deactivated.closedWaiters (.error .handleClosed))
             liftIO (resolveAllFor push deactivated.streamJoins (.error .handleClosed))
@@ -2181,14 +2201,15 @@ private partial def processServerCommands (rt : ServerLoopRuntime)
                   match error with
                   | .engine _ => processServerCommands rt connections nextId rest
                   | _ =>
-                      liftIO (resolveServerCommandsError push rest error)
-                      throw error
+                      liftIO (freeServerBridge rt connId)
+                      failServerConnectionWaiters rt connId error
+                      processServerCommands rt (dropServerConn connId connections) nextId rest
               | .ok (state', actions) =>
                   let driver' := driverOf state' conn.driver.peerAddr actions
                   let effectsResult ←
                     try
                       let result ←
-                        applyServerEffects rt connId conn.bridge driver' conn.counters actions
+                        applyServerEffects rt connId driver' conn.counters actions
                       pure (.ok result : Except DriverError (Counters × StreamSignals))
                     catch error =>
                       pure (.error (error : DriverError))
@@ -2253,14 +2274,15 @@ private partial def processServerCommands (rt : ServerLoopRuntime)
                           match error with
                           | .engine _ => processServerCommands rt connections nextId rest
                           | _ =>
-                              liftIO (resolveServerCommandsError push rest error)
-                              throw error
+                              liftIO (freeServerBridge rt connId)
+                              failServerConnectionWaiters rt connId error
+                              processServerCommands rt (dropServerConn connId connections) nextId rest
                       | .ok (state', actions) =>
                           let driver' := driverOf state' conn.driver.peerAddr actions
                           let effectsResult ←
                             try
                               let result ←
-                                applyServerEffects rt connId conn.bridge driver' conn.counters
+                                applyServerEffects rt connId driver' conn.counters
                                   actions
                               pure (.ok result : Except DriverError (Counters × StreamSignals))
                             catch error =>
@@ -2313,14 +2335,15 @@ private partial def processServerCommands (rt : ServerLoopRuntime)
                           match error with
                           | .engine _ => processServerCommands rt connections nextId rest
                           | _ =>
-                              liftIO (resolveServerCommandsError push rest error)
-                              throw error
+                              liftIO (freeServerBridge rt connId)
+                              failServerConnectionWaiters rt connId error
+                              processServerCommands rt (dropServerConn connId connections) nextId rest
                       | .ok (state', actions) =>
                           let driver' := driverOf state' conn.driver.peerAddr actions
                           let effectsResult ←
                             try
                               let result ←
-                                applyServerEffects rt connId conn.bridge driver' conn.counters
+                                applyServerEffects rt connId driver' conn.counters
                                   actions
                               pure (.ok result : Except DriverError (Counters × StreamSignals))
                             catch error =>
@@ -2376,14 +2399,15 @@ private partial def processServerCommands (rt : ServerLoopRuntime)
                           match error with
                           | .engine _ => processServerCommands rt connections nextId rest
                           | _ =>
-                              liftIO (resolveServerCommandsError push rest error)
-                              throw error
+                              liftIO (freeServerBridge rt connId)
+                              failServerConnectionWaiters rt connId error
+                              processServerCommands rt (dropServerConn connId connections) nextId rest
                       | .ok (state', actions) =>
                           let driver' := driverOf state' conn.driver.peerAddr actions
                           let effectsResult ←
                             try
                               let result ←
-                                applyServerEffects rt connId conn.bridge driver' conn.counters
+                                applyServerEffects rt connId driver' conn.counters
                                   actions
                               pure (.ok result : Except DriverError (Counters × StreamSignals))
                             catch error =>
@@ -2439,14 +2463,15 @@ private partial def processServerCommands (rt : ServerLoopRuntime)
                           match error with
                           | .engine _ => processServerCommands rt connections nextId rest
                           | _ =>
-                              liftIO (resolveServerCommandsError push rest error)
-                              throw error
+                              liftIO (freeServerBridge rt connId)
+                              failServerConnectionWaiters rt connId error
+                              processServerCommands rt (dropServerConn connId connections) nextId rest
                       | .ok (state', actions) =>
                           let driver' := driverOf state' conn.driver.peerAddr actions
                           let effectsResult ←
                             try
                               let result ←
-                                applyServerEffects rt connId conn.bridge driver' conn.counters
+                                applyServerEffects rt connId driver' conn.counters
                                   actions
                               pure (.ok result : Except DriverError (Counters × StreamSignals))
                             catch error =>
@@ -2489,14 +2514,15 @@ private partial def processServerCommands (rt : ServerLoopRuntime)
                       match error with
                       | .engine _ => processServerCommands rt connections nextId rest
                       | _ =>
-                          liftIO (resolveServerCommandsError push rest error)
-                          throw error
+                          liftIO (freeServerBridge rt connId)
+                          failServerConnectionWaiters rt connId error
+                          processServerCommands rt (dropServerConn connId connections) nextId rest
                   | .ok (state', actions) =>
                       let driver' := driverOf state' conn.driver.peerAddr actions
                       let effectsResult ←
                         try
                           let result ←
-                            applyServerEffects rt connId conn.bridge driver' conn.counters actions
+                            applyServerEffects rt connId driver' conn.counters actions
                           pure (.ok result : Except DriverError (Counters × StreamSignals))
                         catch error =>
                           pure (.error (error : DriverError))
@@ -2552,13 +2578,13 @@ private partial def advanceServerTimers (rt : ServerLoopRuntime)
               match ← liftIO (Bridge.step conn.bridge rt.crypto now conn.driver.state
                   .timerExpired) with
               | .error error =>
-                  liftIO (Bridge.freeSession conn.bridge)
+                  liftIO (freeServerBridge rt conn.id)
                   failServerConnectionWaiters rt conn.id error
                   pure rest'
               | .ok (state', actions) =>
                   let driver' := driverOf state' conn.driver.peerAddr actions
                   let (counters', _) ←
-                    applyServerEffects rt conn.id conn.bridge driver' conn.counters actions
+                    applyServerEffects rt conn.id driver' conn.counters actions
                   if driver'.state.status == .closed then
                     pure rest'
                   else pure ({ conn with driver := driver', counters := counters' } :: rest')
@@ -2584,7 +2610,7 @@ private partial def retryServerConnAccepts (rt : ServerLoopRuntime)
       | .ok (state', actions) =>
           let driver' := driverOf state' conn.driver.peerAddr actions
           let (counters', signals) ←
-            applyServerEffects rt conn.id conn.bridge driver' conn.counters actions
+            applyServerEffects rt conn.id driver' conn.counters actions
           match signals.accepted with
           | sid :: _ =>
               liftIO (rt.control.dropPendingAccept conn.id)
@@ -2620,7 +2646,7 @@ private partial def retryServerConnReads (rt : ServerLoopRuntime)
           | .ok (state', actions) =>
               let driver' := driverOf state' conn.driver.peerAddr actions
               let (counters', signals) ←
-                applyServerEffects rt conn.id conn.bridge driver' conn.counters actions
+                applyServerEffects rt conn.id driver' conn.counters actions
               match signals.datas.find? (fun item => item.1 == entry.sid) with
               | some (_, data, fin) =>
                   if data.length > 0 || fin || entry.maxBytes == 0 then
@@ -2676,13 +2702,13 @@ private partial def handleServerDatagram (rt : ServerLoopRuntime)
                     pure (replaceServerConn { conn with counters := counters } connections,
                       nextId)
                 | _ =>
-                    liftIO (Bridge.freeSession conn.bridge)
+                    liftIO (freeServerBridge rt conn.id)
                     failServerConnectionWaiters rt conn.id error
                     pure (dropServerConn conn.id connections, nextId)
             | .ok (state', actions) =>
                 let driver' := driverOf state' conn.driver.peerAddr actions
                 let (counters', _) ←
-                  applyServerEffects rt conn.id conn.bridge driver' counters actions
+                  applyServerEffects rt conn.id driver' counters actions
                 pure (replaceServerConn
                   { conn with driver := driver', counters := counters' } connections, nextId)
   | .newConnection dcid _scid =>
@@ -2693,21 +2719,18 @@ private partial def handleServerDatagram (rt : ServerLoopRuntime)
           "minted connection ID duplicates an active connection ID")
       let config := QuicLeanin.connectionConfigForInitial rt.engineConfig dcid localCid
       let bridge ← liftIO (Bridge.Context.new config rt.credentials)
-      liftIO (rt.bridges.modify fun current => current ++ [bridge])
+      liftIO (trackServerBridge rt connId bridge)
       match ← liftIO (Bridge.create bridge rt.crypto) with
-      | .error error => throw error
+      | .error _ =>
+          liftIO (freeServerBridge rt connId)
+          pure (connections, nextId + 1)
       | .ok (state0, actions0) =>
           let baseCounters : Counters :=
             { datagramsReceived := 1, bytesReceived := bytes.length }
           match ← liftIO (Bridge.step bridge rt.crypto now state0 (.receiveDatagram bytes)) with
-          | .error error =>
-              match error with
-              | .engine _ =>
-                  liftIO (Bridge.freeSession bridge)
-                  pure (connections, nextId + 1)
-              | _ =>
-                  liftIO (Bridge.freeSession bridge)
-                  throw error
+          | .error _ =>
+              liftIO (freeServerBridge rt connId)
+              pure (connections, nextId + 1)
           | .ok (state', actions') =>
               let actions := actions0 ++ actions'
               let driver' := driverOf state' (some received.source) actions
@@ -2715,29 +2738,27 @@ private partial def handleServerDatagram (rt : ServerLoopRuntime)
                 try
                   processActions rt.endpoint driver' baseCounters actions
                 catch error =>
-                  liftIO (Bridge.freeSession bridge)
+                  liftIO (freeServerBridge rt connId)
                   throw (error : DriverError)
-              liftIO (rt.control.registerConnection connId
-                (observationOf driver' processed.counters))
-              applyServerSignals rt connId processed.signals
-              publishServerObservation rt connId driver' processed.counters
-              if processed.closed?.isSome || driver'.state.status == .closed then
-                failServerProtocolWaiters rt connId
               if driver'.state.status == .closed then
-                liftIO (Bridge.freeSession bridge)
-                notifyServerClosed rt connId
-              let conn : ServerConn :=
-                { id := connId, driver := driver', bridge := bridge,
-                  counters := processed.counters }
-              let push ← sharedPushE
-              match ← liftIO (rt.control.offerConnection connId) with
-              | some reply =>
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok connId))
-              | none => pure ()
-              let connections' :=
-                if driver'.state.status == .closed then connections
-                else connections ++ [conn]
-              pure (connections', nextId + 1)
+                liftIO (freeServerBridge rt connId)
+                pure (connections, nextId + 1)
+              else
+                liftIO (rt.control.registerConnection connId
+                  (observationOf driver' processed.counters))
+                applyServerSignals rt connId processed.signals
+                publishServerObservation rt connId driver' processed.counters
+                if processed.closed?.isSome then
+                  failServerProtocolWaiters rt connId
+                let conn : ServerConn :=
+                  { id := connId, driver := driver', bridge := bridge,
+                    counters := processed.counters }
+                let push ← sharedPushE
+                match ← liftIO (rt.control.offerConnection connId) with
+                | some reply =>
+                    liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok connId))
+                | none => pure ()
+                pure (connections ++ [conn], nextId + 1)
 
 private partial def serverLoopRun (rt : ServerLoopRuntime)
     (connections : List ServerConn) (nextId : Nat) :
@@ -2891,7 +2912,7 @@ def startServerCarrier (config : ServerConfig) :
       let _ ← captureNet endpoint.close
       throw (error : DriverError)
   let control ← liftIO ServerControl.new
-  let bridges ← liftIO (IO.mkRef ([] : List Bridge.Context))
+  let bridges ← liftIO (IO.mkRef ([] : List (Nat × Bridge.Context)))
   let rt : ServerLoopRuntime :=
     { crypto := config.crypto
       clock := config.clock
