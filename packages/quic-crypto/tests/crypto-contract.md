@@ -102,8 +102,11 @@ boundary, and the FFI-free root `Quic` package with the adapter package present.
   `bash packages/quic-crypto/tests/contract-package.sh` from the repository root.
 - **Boundary**: the `packages/quic-crypto` Lake package directory, `lakefile.lean`,
   `lean-toolchain`, `lake-manifest.json`, and the `lake build` and
-  `lake exe quic-crypto-check` executable boundary. The package build consumes the pinned
-  public `sc-crypto-ffi` v0.2.0 source materialized by Lake from the package's git require.
+  `lake exe quic-crypto-check` executable boundary, built in a fresh temporary copy of the
+  worktree (`.git` and `.lake` excluded at every depth) against the exact pinned
+  `sc-crypto-ffi` v0.2.0 source provisioned deterministically offline from the tracked
+  fixture bundle `packages/quic-crypto/tests/fixtures/sc-crypto-lean-v0.2.0.bundle`; no
+  remote fetch is possible.
 - **Observable outcome**: the script resolves the repository root from its own path, changes
   to that root, and exits nonzero on any mismatch: package files
   `packages/quic-crypto/{lakefile.lean,lean-toolchain,lake-manifest.json,QuicCrypto.lean}`
@@ -115,15 +118,30 @@ boundary, and the FFI-free root `Quic` package with the adapter package present.
   `lake-manifest.json` is nonempty and contains exactly one top-level package object whose
   `"name"` is `"«sc-crypto-ffi»"`, and that same object records `"type": "git"`, `"url":
   "https://github.com/scidonia/sc-crypto-lean.git"`, `"subDir": "packages/sc-crypto-ffi"`,
-  `"inputRev": "v0.2.0"`, and `"rev": "8541e02454cc9202f4bc681607d2ef726efc6662"`; and
-  `nix develop "path:$ROOT" -c bash -c 'cd packages/quic-crypto && lake build && lake exe quic-crypto-check'`
-  exits 0 with output containing a line starting `ok   ` and a line starting
-  `all checks passed (`. No scenario constructs a mock for a network service, clock, or LLM,
-  and no fixture calls an external service directly; on a clean archive the package build's
-  Lake dependency resolution materializes the pinned public git dependency `sc-crypto-ffi`
-  v0.2.0 (rev `8541e02454cc9202f4bc681607d2ef726efc6662`, subDir `packages/sc-crypto-ffi`)
-  from `https://github.com/scidonia/sc-crypto-lean.git`. Offline dependency provisioning is
-  not what this scenario tests, and a warmed `.lake` directory is not evidence for it.
+  `"inputRev": "v0.2.0"`, and `"rev": "8541e02454cc9202f4bc681607d2ef726efc6662"`; the
+  fixture bundle exists and is non-empty; `git bundle verify` passes and its
+  `refs/tags/v0.2.0` peels to `8541e02454cc9202f4bc681607d2ef726efc6662`; a temporary local
+  bare repository materialized from the bundle has `refs/heads/main` at that commit and
+  `HEAD` symbolic to `refs/heads/main`; a fresh temporary copy of the current worktree bytes
+  excludes `.git` and `.lake` at every depth and is verified identical to the worktree files
+  (so untracked fixture and script are copied) with none of `.git` or `.lake` present; the
+  temporary directory is removed on exit; under `GIT_CONFIG_COUNT=1`,
+  `GIT_CONFIG_KEY_0="url.file://<bare>.insteadOf"`,
+  `GIT_CONFIG_VALUE_0="https://github.com/scidonia/sc-crypto-lean.git"`,
+  `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_ALLOW_PROTOCOL=file`, and
+  `GIT_TERMINAL_PROMPT=0`, the positive control
+  `git ls-remote https://github.com/scidonia/sc-crypto-lean.git refs/heads/main` resolves to
+  `8541e02454cc9202f4bc681607d2ef726efc6662` via the file rewrite and the negative control
+  `git ls-remote https://example.invalid/sc-crypto-lean.git refs/heads/main` fails without
+  network; `nix develop --offline "path:$TREE" -c bash -c 'cd packages/quic-crypto && lake build && lake exe quic-crypto-check'`
+  runs from the fresh copy under that environment, exits 0, and its output contains a line
+  starting `ok   ` and a line starting `all checks passed (`; and the fresh copy's own
+  materialized dependency checkout at `packages/quic-crypto/.lake/packages/sc-crypto-ffi` is
+  at rev `8541e02454cc9202f4bc681607d2ef726efc6662`. No warmed `.lake` directory is used or
+  accepted, the committed `lakefile.lean` require lines, `lake-manifest.json` pin, and
+  `quic-crypto-check` gate behavior are unchanged, no scenario constructs a mock for a
+  network service, clock, or LLM, and no fixture calls a remote service directly (the bundle
+  is an offline source fixture for the exact pinned dependency).
 - **Focused command**:
   ```bash
   bash packages/quic-crypto/tests/contract-package.sh
