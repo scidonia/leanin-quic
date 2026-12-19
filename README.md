@@ -41,8 +41,15 @@ socket. The delivered crypto FFI adapter (`packages/quic-crypto`, over `sc-crypt
 supplies a concrete `Quic.CryptoPrimitives` plus raw HKDF, AEAD (AES-128-GCM, AES-256-GCM and
 ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and OS random bytes; the pure
 `Quic` library stays FFI-free, and its `CryptoPrimitives` interface maps only AES-128-GCM and
-ChaCha20-Poly1305, with AES-256-GCM on the package raw surface. The concrete `sc-tls-lean`
-session adapter and driver, the LeanIn carrier (Q6, `packages/quic-leanin`), and HTTP/3 (in
+ChaCha20-Poly1305, with AES-256-GCM on the package raw surface. The delivered TLS handshake
+adapter (`packages/quic-tls`, over pinned `sc-tls-lean` v0.8.0) supplies a concrete IO
+`QuicTls.Adapter`/`QuicTls.adapter` over the upstream `Tls.Handshake.Session` (start, feed,
+drain, abort, free) with phase-tagged handshake events, per-direction traffic secrets, the
+opaque `quic_transport_parameters` (0x39) slot, ALPN, and alerts, verification failures and
+`KeyUpdate` mapped to `Quic.Tls` binding errors and close codes; its pure `QuicTls.Config`,
+mapping, and `processNativeEvents` projection feed `Quic.Tls` without exposing a pure
+`Quic.Handshake` value, and the pure `Quic` library stays FFI-free. The real loopback
+connection driver, the LeanIn carrier (Q6, `packages/quic-leanin`), and HTTP/3 (in
 `sc-http-lean`) remain unbuilt and planned; Retry, pure-core AES-256-GCM and
 `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and socket behavior
 remain deferred. The
@@ -58,8 +65,9 @@ here, the proposed layering, the upstream support needed from `leanin`, `sc-tls-
 | --- | --- | --- |
 | root `quic` | none | wire codecs (variable-length integers, packets, frames), packet protection and key schedule, stream and connection state machines, recovery and flow-control decisions, proofs |
 | `packages/quic-crypto` | OpenSSL (`-lcrypto`) | concrete `Quic.CryptoPrimitives` adapter over `sc-crypto-ffi` v0.2.0: HKDF-SHA256 extract/expand/labeled expansion, AES-128/256-GCM and ChaCha20-Poly1305 AEAD, AES-ECB and ChaCha20 header-protection blocks, OS random bytes |
+| `packages/quic-tls` | OpenSSL (`-lssl -lcrypto`) | concrete IO TLS 1.3 handshake adapter over `sc-tls-lean` v0.8.0 `Tls.Handshake.Session` (`QuicTls.Adapter`/`adapter`), pure `QuicTls.Config`/mapping and `processNativeEvents` projection into `Quic.Tls`, and loopback exchanges against an independent OpenSSL C peer with runtime-generated temporary credentials |
 | `packages/quic-leanin` | LeanIn | datagram loop over `LeanIn.Net.Udp.PinnedClient`, timers on the runtime clock, connection demux, stream handles |
-| `sc-tls-lean` (external) | none | record-free TLS 1.3 handshake session (TLS phases, exported traffic secrets, opaque extension payload, ALPN, alerts) for QUIC (RFC 9001); handshake-session branch awaits merge, and the concrete adapter/driver is not yet built |
+| `sc-tls-lean` (external) | none | record-free TLS 1.3 handshake session (TLS phases, exported traffic secrets, opaque extension payload, ALPN, alerts) for QUIC (RFC 9001); v0.8.0 is pinned by `packages/quic-tls` |
 | `sc-http-lean` (consumer) | none | HTTP/3 framing and QPACK over the QUIC stream seam; its transport package drives a QUIC connection |
 
 The core keeps the same split `sc-http-lean` uses: the library defines values and decisions and
@@ -72,6 +80,7 @@ performs no I/O; an adapter owns the socket, timers, and executor. HTTP/3 stays 
 nix develop "path:$PWD" -c lake build
 nix develop "path:$PWD" -c lake exe quic-check
 nix develop "path:$PWD" -c bash -c 'cd packages/quic-crypto && lake build && lake exe quic-crypto-check'
+nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && lake exe quic-tls-check'
 ```
 
 `lake build` builds the pure `Quic` library, the only default target. `quic-check` is the
@@ -83,6 +92,19 @@ adapter library, and `quic-crypto-check` links OpenSSL (`-lcrypto`) and runs its
 behavior contracts (457 cases in 26 groups). The pure `Quic` library and root `lakefile.lean`
 remain FFI-free. The package's `packages/quic-crypto/tests/contract-package.sh` and
 `packages/quic-crypto/tests/contract-root-ffi-free.sh` verify its pinned manifest and offline
-bundle provisioning, and the FFI-free root boundary,
-respectively. The LeanIn carrier (`packages/quic-leanin`) remains planned. See `ROADMAP.md` for
-the planned layout and `AGENTS.md` for the repository's build and proof decisions.
+bundle provisioning, and the FFI-free root boundary, respectively.
+
+`packages/quic-tls` is a separate Lake package that requires the root `quic` package and pins
+`sc-tls-lean` v0.8.0 from `scidonia/sc-tls-lean` (manifest rev
+`766d720d0cc55416b634772b192f807265c2e6c2`); its `lake build` compiles the `QuicTls` library
+(`Config`, `Mapping`, `Adapter`), and `quic-tls-check` links OpenSSL (`-lssl -lcrypto`) and
+runs 310 pure vector and contract cases across 17 groups, then `tests/peer-exchange.sh`, which
+builds the independent OpenSSL QUIC-TLS C peer and drives 12 adapter and peer contract groups
+(34 cases) over loopback with credentials generated at run time under a temporary directory
+(no committed private keys, no public network). The package's
+`packages/quic-tls/tests/contract-package.sh` (PKG1) and
+`packages/quic-tls/tests/contract-root-ffi-free.sh` (FFI1) verify its pinned manifest and
+offline bundle provisioning, and the FFI-free, unchanged root `Quic` boundary with root `lake
+build` and `quic-check` green (241 groups, 8011 cases), respectively. The real loopback
+connection driver and LeanIn carrier (`packages/quic-leanin`) remain planned. See `ROADMAP.md`
+for the planned layout and `AGENTS.md` for the repository's build and proof decisions.

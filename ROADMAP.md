@@ -39,9 +39,15 @@ reads a clock, or opens a socket. The delivered crypto FFI adapter (`packages/qu
 pinned `sc-crypto-ffi` v0.2.0) supplies a concrete `Quic.CryptoPrimitives` plus raw HKDF, AEAD
 (AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and
 OS random bytes; AES-256-GCM is on the package raw surface only, while the core's
-`CryptoPrimitives` interface maps AES-128-GCM and ChaCha20-Poly1305. The concrete `sc-tls-lean`
-session adapter and driver, the LeanIn carrier (Q6, `packages/quic-leanin`) and HTTP/3 (in
-`sc-http-lean`) remain unbuilt and planned; Retry, pure-core AES-256-GCM and
+`CryptoPrimitives` interface maps AES-128-GCM and ChaCha20-Poly1305. The delivered TLS handshake
+adapter (`packages/quic-tls`, over pinned `sc-tls-lean` v0.8.0) supplies a concrete IO
+`QuicTls.Adapter`/`QuicTls.adapter` over `Tls.Handshake.Session` with phase-tagged handshake
+events, per-direction traffic secrets, the opaque `quic_transport_parameters` (0x39) slot,
+ALPN, mapped alerts, verification failures and `KeyUpdate`, and pure `QuicTls.Config`, mapping
+and `processNativeEvents` projection into `Quic.Tls` (no pure `Quic.Handshake` value); the pure
+`Quic` library stays FFI-free. The real loopback connection driver, the LeanIn carrier (Q6,
+`packages/quic-leanin`) and HTTP/3 (in `sc-http-lean`) remain unbuilt and planned; Retry,
+pure-core AES-256-GCM and
 `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and socket behavior
 remain deferred.
 The `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
@@ -56,7 +62,7 @@ Revisions this note was measured against:
   `LeanIn/Net/Udp.lean` exports the same public datagram operations as the checkout.
 - `sc-http-lean` checkout `main` at `cfdd9cf` (`v0.18.1-2-gcfdd9cf`), release tags through
   `v0.23.0`.
-- `sc-tls-lean` `v0.7.0` (`bc21224`).
+- `sc-tls-lean` `v0.8.0` (`766d720d0cc55416b634772b192f807265c2e6c2`).
 - `sc-crypto-lean` `v0.1.0`.
 - The locked nixpkgs input resolves OpenSSL `3.5.8`, which carries the external QUIC TLS
   interface (`SSL_set_quic_tls_cbs`).
@@ -73,11 +79,13 @@ ordinary data and transition functions. The risk is concentrated elsewhere:
 
 1. **TLS 1.3 at QUIC's message and secret seam.** QUIC does not carry a TLS record stream; the
    handshake rides in `CRYPTO` frames per encryption level, transport parameters travel inside
-   a TLS extension, and QUIC derives packet keys from TLS-exported secrets. `sc-tls-lean` today
-   exposes a memory-BIO TLS stream, not a record-free handshake session. The raw primitive
+   a TLS extension, and QUIC derives packet keys from TLS-exported secrets. `sc-tls-lean` v0.8.0
+   now exposes the record-free TLS 1.3 handshake session as `Tls.Handshake`. The raw primitive
    belongs there; the RFC 9001 binding (levels, transport parameters, QUIC key labels, alert
-   and key-update rules) belongs in `leanin-quic`. This is the largest unknown and deserves a
-   spike before the core is shaped around it.
+   and key-update rules) belongs in `leanin-quic`, whose IO adapter over
+   `Tls.Handshake.Session` is delivered as `packages/quic-tls` (with no pure `Quic.Handshake`
+   value). This was the largest unknown and was retired by the E0 spike before the core was
+   shaped around it.
 1. **Scope of "verified".** A clause-by-clause, refined model of all of RFC 9000/9001/9002 is a
    multi-month programme. The useful first target is an executable core with explicit theorem
    obligations per layer and a trusted interface around crypto and TLS, rather than promising a
@@ -91,11 +99,11 @@ ordinary data and transition functions. The risk is concentrated elsewhere:
    `scidonia/leanin#238` closed). Remaining LeanIn wants are packet metadata for ECN/path
    validation (`#239`) and batching/throughput (`#178`, `#240`, awaiting measured use).
    `sc-crypto-lean` v0.2.0 ships the HKDF/AEAD/header-protection/random primitives in
-   `sc-crypto-ffi`. `sc-tls-lean` implements the record-free TLS 1.3 handshake session as
-   `Tls.Handshake` on local branch `tls-handshake-session` (`bf55884`, contract tests
-   included); it is not yet merged or tagged (`scidonia/sc-tls-lean#19` is open and main is
-   still v0.7.0). `sc-http-lean` lacks HTTP/3 and QPACK. Section 5 separates what genuinely does
-   not exist from what exists but needs a spike or a doc.
+   `sc-crypto-ffi`. `sc-tls-lean` v0.8.0 ships the record-free TLS 1.3 handshake session as
+   `Tls.Handshake` with an independent OpenSSL peer contract (tag `v0.8.0`, rev
+   `766d720d0cc55416b634772b192f807265c2e6c2`), pinned by `packages/quic-tls`. `sc-http-lean`
+   lacks HTTP/3 and QPACK. Section 5 separates what genuinely does not exist from what exists
+   but needs a spike or a doc.
 1. **HTTP/3 is separate work.** QPACK's dynamic table and blocking unidirectional streams are a
    substantial codec in `sc-http-lean`, parallel to the existing HPACK work. leanin-quic should
    expose the stream seam H3 needs and stay free of HTTP.
@@ -415,15 +423,19 @@ session**, not a QUIC module (filed as `scidonia/sc-tls-lean#19`):
 The RFC 9001 mapping lives in `leanin-quic`: the delivered pure `Quic.Tls` mapping (over the
 `Quic.Handshake` seam) covers message-to-level and CRYPTO stream assignment, the transport
 parameters extension, QUIC key derivation, alerts to close codes, and key update; the adapter
-that drives `Tls.Handshake` remains planned. A thin `Tls.Quic` convenience over the raw session
-could live in either repository later; it is not the primitive.
+that drives `Tls.Handshake` is delivered as `packages/quic-tls` (`QuicTls.Adapter`/`adapter`
+over `Tls.Handshake.Session` with pure configuration and event/error mapping and
+`processNativeEvents` projection into `Quic.Tls`; it exposes no pure `Quic.Handshake` value). A
+thin `Tls.Quic` convenience over the raw session could live in either repository later; it is
+not the primitive.
 
-Implementation status: `sc-tls-lean` branch `tls-handshake-session` (`bf55884`) exports
-`Tls.Handshake` (`Phase` plaintext/early/handshake/application, `Role`, `Direction`,
-`CipherSuite`, `Secret`, `Complete`, `Event.output/secret/complete`, error taxonomy with
-`keyUpdate`, `Config` defaulting to the SHA-256 suites, `Session.new/feed/drive/drain/abort/free`)
-and an independent OpenSSL peer contract. The client and server roles are both in the branch,
-0-RTT early yields remain unimplemented as agreed, and the branch is awaiting merge/tag.
+Implementation status: `sc-tls-lean` v0.8.0 (tag `v0.8.0`, rev
+`766d720d0cc55416b634772b192f807265c2e6c2`) exports `Tls.Handshake` (`Phase`
+plaintext/early/handshake/application, `Role`, `Direction`, `CipherSuite`, `Secret`, `Complete`,
+`Event.output/secret/complete`, error taxonomy with `keyUpdate`, `Config` defaulting to the
+SHA-256 suites, `Session.new/feed/drive/drain/abort/free`) and an independent OpenSSL peer
+contract. Both client and server roles are present, 0-RTT early yields remain unimplemented as
+agreed, and `packages/quic-tls` pins this release.
 
 The boundary agreed with the `sc-tls-lean` side after checking OpenSSL 3.5:
 
@@ -617,8 +629,8 @@ independent core layers before the connection engine converges them:
   the QUIC key-update rules (1-RTT only, after handshake confirmation, after current-phase
   acknowledgment for subsequent updates; TLS `KeyUpdate` forbidden). It consumes the
   packet-protection interface from P2 and is checked with scripted fake-handshake cases,
-  behavior contracts and kernel-checked invariants; the concrete `sc-tls-lean` session
-  adapter/driver remains a later item.
+  behavior contracts and kernel-checked invariants; the concrete `sc-tls-lean` handshake
+  adapter is delivered as `packages/quic-tls`, while the runtime driver remains later work.
 
 Packet protection (P2), stream data (SD), recovery (RC), and connection support (CS) are
 independent and may land concurrently. TB depends on P2. The shared registry files
@@ -626,8 +638,8 @@ independent and may land concurrently. TB depends on P2. The shared registry fil
 `tests/QuicCheck/Contracts.lean`) and status documentation (`README.md`, `AGENTS.md`,
 `ROADMAP.md`) are advisory shared surfaces: items add separate imports, entries, and prose,
 which are merged and re-gated. The crypto FFI adapter is delivered as `packages/quic-crypto`
-(Milestone 4); the concrete `sc-tls-lean` adapter/driver, the LeanIn carrier (Q6), and HTTP/3
-remain later work.
+and the TLS handshake adapter as `packages/quic-tls` (Milestone 4); the real loopback
+connection driver, the LeanIn carrier (Q6), and HTTP/3 remain later work.
 
 ## 11. Milestone 3 connection engine
 
@@ -658,21 +670,21 @@ of this milestone.
 
 CE consumes the transport-parameter interface (`TP`) owned by PA, so the two items serialize:
 PA's codec repair is delivered, and the connection engine is the only pure item that could
-follow without the still-unreleased runtime adapters; it is now delivered.
+follow without the runtime adapters; it is now delivered.
 
-The crypto FFI adapter is delivered as `packages/quic-crypto`; the concrete `sc-tls-lean` session
-adapter/driver, LeanIn carrier (`packages/quic-leanin`) and HTTP/3 follow once their runtime
-prerequisites are in place; the carrier needs `sc-tls-lean#19` merged and tagged.
+The crypto FFI adapter is delivered as `packages/quic-crypto` and the TLS handshake adapter as
+`packages/quic-tls` (pinned to `sc-tls-lean` v0.8.0); the real loopback connection driver,
+LeanIn carrier (`packages/quic-leanin`) and HTTP/3 remain later work.
 
 ## 12. Milestone 4 runtime adapters and carrier
 
 Milestone 3 delivered the pure connection engine. Milestone 4 adds the runtime package
 boundaries while keeping the `Quic` library FFI-free: the concrete crypto primitive adapter
 (`packages/quic-crypto`), the LeanIn UDP carrier (`packages/quic-leanin`), and the concrete TLS
-adapter (`packages/quic-tls`). Each is a separate Lake package under `packages/` pinning a
-published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.26.0; `sc-tls-lean` v0.8.0). A real
-end-to-end loopback connection driver follows once the adapter packages land; HTTP/3 stays in
-`sc-http-lean`.
+handshake adapter (`packages/quic-tls`). Each is a separate Lake package under `packages/`
+pinning a published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.26.0; `sc-tls-lean`
+v0.8.0). The crypto and TLS adapter packages are delivered; a real end-to-end loopback
+connection driver and the LeanIn carrier remain later work, and HTTP/3 stays in `sc-http-lean`.
 
 - **CR — Crypto FFI adapter (delivered).** `packages/quic-crypto` requires the root `quic`
   package from `../..` and pins `sc-crypto-ffi` v0.2.0 (git
@@ -701,18 +713,35 @@ end-to-end loopback connection driver follows once the adapter packages land; HT
   `read`/`write`/`flush`/`close` plus finish/reset/stopSending. Loopback UDP checks will inject
   deterministic fake handshake and crypto seams and cover timer, close, and error behavior.
 
-- **TA — TLS adapter (planned).** `packages/quic-tls` is planned to expose a concrete
-  `Quic.Handshake` backed by `sc-tls-lean` v0.8.0's `Tls.Handshake`: phase-tagged handshake
-  message feed/drain, per-direction traffic secrets with negotiated cipher suite, the opaque
-  `quic_transport_parameters` (`0x39`) slot, alerts and verification failures mapped to
-  `Quic.Tls` binding errors and CRYPTO_ERROR close codes, `KeyUpdate` refusal, and the
-  SHA-256 suite allowlist. `quic-tls-check` will exercise it against the independent scripted
-  OpenSSL peer and pinned behavior contracts, with the pure `Quic` library remaining FFI-free.
+- **TA — TLS adapter (delivered).** `packages/quic-tls` requires the root `quic` package from
+  `../..` and pins `sc-tls-lean` v0.8.0 (git `https://github.com/scidonia/sc-tls-lean.git`,
+  manifest rev `766d720d0cc55416b634772b192f807265c2e6c2`). Its public `QuicTls` library
+  exposes `QuicTls.Config`, `handshakeConfig`, `checkOfferedCipherSuites`, `toNativeConfig`,
+  `Error` with `toTlsError`/`toHandshakeError`/`closeCode`, the phase, direction, suite, event
+  and error mappings, and `processNativeEvents`; `QuicTls.Adapter` and `QuicTls.adapter`
+  expose `start`/`feed`/`drain`/`abort`/`free` as IO operations over the upstream opaque
+  `Tls.Handshake.Session` (`QuicTls.Session`), freeing an opened native session on a refused
+  `start` and preserving upstream operation-naming `IO.Error` on lifecycle misuse. No pure
+  `Quic.Handshake` value is exposed. Configuration mapping enforces the SHA-256 suite
+  allowlist, encodes local transport parameters into the opaque `quic_transport_parameters`
+  (0x39) extension payload, and validates ALPN; native `KeyUpdate` and alert-carrying
+  refusals map to `Quic.Tls` binding errors and CRYPTO_ERROR close codes (`0x100 + alert`;
+  `KeyUpdate` → `0x010a`), while alert-less and server-identity refusals stay typed `.native`
+  with no fabricated close code. `quic-tls-check`, linked with `-lssl -lcrypto`, runs 310 pure
+  vector and contract cases in 17 groups, then `tests/peer-exchange.sh` builds the independent
+  OpenSSL QUIC-TLS C peer and drives 12 adapter and peer contract groups (34 cases) over
+  loopback with credentials generated at run time under a temporary directory (no committed
+  private keys, no public network). `packages/quic-tls/tests/contract-package.sh` (PKG1)
+  verifies the pinned manifest and offline fixture-bundle provisioning in a fresh package
+  build, and `contract-root-ffi-free.sh` (FFI1) verifies the root paths remain FFI-free and
+  unchanged with root `lake build` and `quic-check` green (241 groups, 8011 cases). The pure
+  `Quic` library remains FFI-free.
 
 CR, CA, and TA are independent: CA consumes the pure core's existing `Quic.CryptoPrimitives` and
 `Quic.Handshake` seams, not the CR package; TA consumes the pure `Quic.Handshake`/`Quic.Tls`
 seam and the published `sc-tls-lean` tag, not another item's package. They share only the status
-documentation. The real loopback connection driver follows once the adapter packages land.
+documentation. CR and TA are delivered; the real loopback connection driver and the LeanIn
+carrier remain later work.
 
 ```json
 {
@@ -775,7 +804,7 @@ documentation. The real loopback connection driver follows once the adapter pack
     {
       "id": "TA",
       "title": "TLS adapter",
-      "outcome": "The packages/quic-tls package exposes a concrete Quic.Handshake backed by sc-tls-lean v0.8.0's Tls.Handshake — phase-tagged handshake message feed/drain, per-direction traffic secrets with negotiated cipher suite, the opaque quic_transport_parameters (0x39) slot, alerts and verification failures mapped to Quic.Tls binding errors and CRYPTO_ERROR close codes, KeyUpdate refusal, and the SHA-256 suite allowlist — with quic-tls-check vectors, independent peer exchanges, and pinned behavior contracts green; the pure Quic library remains FFI-free.",
+      "outcome": "The packages/quic-tls package exposes a concrete IO QuicTls.Adapter over sc-tls-lean v0.8.0's Tls.Handshake.Session — phase-tagged handshake message feed/drain, per-direction traffic secrets with negotiated cipher suite, the opaque quic_transport_parameters (0x39) slot, alerts and verification failures mapped to Quic.Tls binding errors and CRYPTO_ERROR close codes, KeyUpdate refusal, and the SHA-256 suite allowlist, plus pure configuration and event/error mapping and processNativeEvents projection into Quic.Tls with no pure Quic.Handshake value — with quic-tls-check vectors, independent OpenSSL peer exchanges with runtime-generated temporary credentials, and pinned behavior contracts green; the pure Quic library remains FFI-free.",
       "dependsOn": [],
       "ownedPaths": [
         "packages/quic-tls/",
