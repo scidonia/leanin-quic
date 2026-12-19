@@ -307,10 +307,25 @@ run_group() {
     "QUIC_TLS_SERVER_KEY=$server_key"
     "QUIC_TLS_CLIENT_CERT=$client_cert"
     "QUIC_TLS_CLIENT_KEY=$client_key"
+    "QUIC_TLS_CLIENT_BAD_CERT=$client_bad_cert"
+    "QUIC_TLS_CLIENT_BAD_KEY=$client_bad_key"
+    "QUIC_TLS_SERVER_BAD_CERT=$server_bad_cert"
+    "QUIC_TLS_SERVER_BAD_KEY=$server_bad_key"
   )
   local status=0
   case $group in
   contract/tls-adp1 | contract/tls-adp2)
+    ;;
+  contract/tls-adp3)
+    local p_setup_control p_setup_affirmative
+    start_peer setup-control "${server_args[@]}" || return 1
+    p_setup_control=$last_peer_port
+    start_peer setup-affirmative "${server_args[@]}" --require-client-cert "$ca_cert" || return 1
+    p_setup_affirmative=$last_peer_port
+    driver_env+=(
+      "QUIC_TLS_PEER_PORT_SETUP_CONTROL=$p_setup_control"
+      "QUIC_TLS_PEER_PORT_SETUP_AFFIRMATIVE=$p_setup_affirmative"
+    )
     ;;
   contract/tls-peer1)
     start_peer peer1 "${server_args[@]}" || return 1
@@ -436,6 +451,7 @@ run_group() {
 all_groups=(
   contract/tls-adp1
   contract/tls-adp2
+  contract/tls-adp3
   contract/tls-peer1
   contract/tls-peer2
   contract/tls-peer3
