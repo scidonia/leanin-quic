@@ -433,6 +433,16 @@ inductive Action where
   | connectionClosed (info : CloseInfo)
   deriving Repr, DecidableEq, BEq
 
+/-- A datagram withheld because sending it would exceed the server anti-amplification limit
+before peer address validation. `cryptoLevel` and `cryptoLength` record a withheld CRYPTO chunk
+whose send offset advances only when the datagram is released. -/
+structure HeldSend where
+  space : PacketNumberSpace
+  frames : List Frame
+  cryptoLevel : Option EncryptionLevel := none
+  cryptoLength : Nat := 0
+  deriving Repr, DecidableEq, BEq
+
 /-- Complete pure connection state for a handshake session type `S`. -/
 structure State (S : Type) where
   config : Config
@@ -464,7 +474,14 @@ structure State (S : Type) where
   /-- Explicit time of the event currently being processed, used as the send timestamp when
   packets are assembled. Zero at construction. -/
   currentTime : Time := 0
+  /-- Datagrams withheld by the anti-amplification limit, in send order. -/
+  heldSends : List HeldSend := []
   closeInfo : Option CloseInfo := none
+  /-- Drain deadline while the connection is closing, set when a local close starts. -/
+  closingDeadline : Option Time := none
+  /-- Frame and packet-number space used for this endpoint's local close retransmission. -/
+  closeFrame : Option Frame := none
+  closePacketSpace : Option PacketNumberSpace := none
   keyUpdate : KeyUpdateState :=
     { confirmed := false, updatesInitiated := 0, currentPhaseAcknowledged := false }
   integrity : Option IntegrityState := none
@@ -513,14 +530,16 @@ def antiAmplificationBudget (st : State S) : Nat :=
 def ptoDeadline (st : State S) (space : PacketNumberSpace) : Option Time :=
   (st.packetSpace space).recovery.ptoDeadline
 
-/-- Earliest armed timer deadline across idle and per-space recovery timers. A closed connection
-has no armed timers. -/
+/-- Earliest armed timer deadline across idle and per-space recovery timers while open, or the
+closing drain deadline while closing. A closed connection has no armed timers. -/
 def nextDeadline (st : State S) : Option Time :=
-  if st.status = .closed then none
-  else
-    let d0 := minOption st.idleDeadline (st.initialSpace.nextDeadline)
-    let d1 := minOption d0 st.handshakeSpace.nextDeadline
-    minOption d1 st.applicationSpace.nextDeadline
+  match st.status with
+  | .closed => none
+  | .closing => st.closingDeadline
+  | _ =>
+      let d0 := minOption st.idleDeadline st.initialSpace.nextDeadline
+      let d1 := minOption d0 st.handshakeSpace.nextDeadline
+      minOption d1 st.applicationSpace.nextDeadline
 
 /-- Accepted peer streams waiting for the application. -/
 def acceptedStreams (st : State S) : List StreamId :=

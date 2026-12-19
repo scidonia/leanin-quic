@@ -100,6 +100,8 @@ private def cfgOf (role : Endpoint) : Config := baseConfig role
 
 private def clientState? : Option (State Unit) := createdState? (cfgOf .client)
 private def serverState? : Option (State Unit) := createdState? (cfgOf .server)
+private def validatedServerState? : Option (State Unit) :=
+  serverState?.map (fun st => { st with peerAddressValidated := true })
 
 private def fieldOf {α : Type} (o : Option (State Unit)) (f : State Unit → α) : Option α :=
   o.map f
@@ -615,6 +617,19 @@ def keysSpacesCases : List CheckCase :=
       match r with
       | .ok (st, actions) => if actions = [] then some st else none
       | .error _ => none)
+  let expectedLocalClose : CloseInfo :=
+    { errorCode := 0, frameType := none, reason := [], source := .local }
+  let closeResult? := stepFrom .server t0 (.close 0 [])
+  let closeState? :=
+    closeResult?.bind (fun r =>
+      match r with
+      | .ok (st, _) => some st
+      | .error _ => none)
+  let closeOk? :=
+    closeResult?.map (fun r =>
+      match r with
+      | .ok _ => true
+      | .error _ => false)
   [ checkEq "handshake/send-absent" (some (none : Option PacketSendState))
       (stateField .client (fun st => (st.keysAt .handshake).send))
   , checkEq "handshake/receive-absent" (some (none : Option PacketKeys))
@@ -702,8 +717,17 @@ def keysSpacesCases : List CheckCase :=
       (fieldOf acceptedAfter (fun st => st.initialSpace.sentFrames))
   , checkEq "open-event/open-stream-credit-refused" (some (.error (.stream .streamLimitExceeded)))
       (stepFrom .server t0 (.openStream .bidi))
-  , checkEq "open-event/close" (some (.error .unsupportedFeature))
-      (stepFrom .server t0 (.close 0 []))
+  , checkEq "open-event/close-ok" (some true) closeOk?
+  , checkEq "open-event/close-status" (some .closing)
+      (fieldOf closeState? (fun st => st.status))
+  , checkEq "open-event/close-info" (some (some expectedLocalClose))
+      (fieldOf closeState? (fun st => st.closeInfo))
+  , checkEq "open-event/close-actions" (some (.ok [.connectionClosed expectedLocalClose]))
+      (stepActionsFrom .server t0 (.close 0 []))
+  , checkEq "open-event/close-no-send-held" (some (0, 0))
+      (fieldOf closeState? (fun st => (st.bytesSent, st.initialSpace.nextPacketNumber)))
+  , checkEq "open-event/close-drain-deadline" (some (some 3_000_000_000))
+      (fieldOf closeState? (fun st => State.nextDeadline st))
   , checkEq "open-event/issue-cid"
       (expectedIssueState?.map (fun st =>
         (.ok (st, ([] : List Action)) : Except ConnectionError (State Unit × List Action))))
@@ -751,7 +775,10 @@ def assembleInitialCases : List CheckCase :=
     | some bs, some keys => parseLong? testPrimitives keys 0 bs
     | _, _ => none
   let frames2 := parsed2.bind (fun p => decodeAllFrames? p.plaintext)
-  let serverA1 := serverState?.bind (fun st => assembleStep st .initial [crypto0Hello])
+  let serverA1 :=
+    validatedServerState?.bind (fun st => assembleStep st .initial [crypto0Hello])
+  let serverUnvalidatedResult : Option (Except ConnectionError (State Unit × Bytes)) :=
+    serverState?.map (fun st => assembleResult st .initial [crypto0Hello])
   let serverD := serverA1.map (fun p => p.2)
   let serverParsed :=
     match serverD, initialKeysServer with
@@ -983,6 +1010,8 @@ def assembleInitialCases : List CheckCase :=
       (fieldOf (serverA1.map (fun p => p.1)) (fun st => st.bytesSent))
   , checkEq "server-initial/next-pn" (some 1)
       (fieldOf (serverA1.map (fun p => p.1)) (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "server-initial/unvalidated-refused" (some (.error .invalidState))
+      serverUnvalidatedResult
   , checkEq "handshake-control/assembled" true hsAssembled.isSome
   , checkEq "handshake-control/datagram-length-under-1200" (some true)
       (hsDatagram.map (fun bs => decide (bs.length < 1200)))
@@ -1112,7 +1141,10 @@ def stepReceiveCases : List CheckCase :=
     | _, _ => none
   let undersizedClientReturned := undersizedClientStep.bind stepOkState?
   let paddedServerInitial :=
-    (server0.bind (fun st => assembleStep st .initial [crypto0Hello])).map (fun p => p.2)
+    ((server0.map (fun st => { st with peerAddressValidated := true })).bind
+      (fun st => assembleStep st .initial [crypto0Hello])).map (fun p => p.2)
+  let paddedServerUnvalidated :=
+    server0.map (fun st => assembleResult st .initial [crypto0Hello])
   let clientControlStep :=
     match clientState?, paddedServerInitial with
     | some st, some bs => some (stepResult st t1 (.receiveDatagram bs))
@@ -1276,6 +1308,8 @@ def stepReceiveCases : List CheckCase :=
       (fieldOf clientControlAfter (fun st => st.initialSpace.nextPacketNumber))
   , checkEq "client-padded-control/bytes-sent" (some 1200)
       (fieldOf clientControlAfter (fun st => st.bytesSent))
+  , checkEq "client-padded-control/fixture-unvalidated-refused" (some (.error .invalidState))
+      paddedServerUnvalidated
   ]
 
 /-- Malformed and mismatched datagrams: empty and truncated wire input, corrupted payloads,
@@ -1297,7 +1331,9 @@ def malformedCases : List CheckCase :=
         (assembleStep st' .initial [crypto0Hello]).map (fun p => p.2)
     | _, _ => none
   let wrongDirPacket : Option Bytes :=
-    serverState?.bind (fun st => (assembleStep st .initial [crypto0Hello]).map (fun p => p.2))
+    validatedServerState?.bind (fun st => (assembleStep st .initial [crypto0Hello]).map (fun p => p.2))
+  let wrongDirUnvalidated : Option (Except ConnectionError (State Unit × Bytes)) :=
+    serverState?.map (fun st => assembleResult st .initial [crypto0Hello])
   let hsFrame := crypto0Hello
   let hsPacket :=
     assembledBytes? clientScid serverScid .handshake
@@ -1347,6 +1383,8 @@ def malformedCases : List CheckCase :=
       (match wrongDirPacket with
        | some bs => stepServer bs
        | none => none)
+  , checkEq "wrong-direction/fixture-unvalidated-refused" (some (.error .invalidState))
+      wrongDirUnvalidated
   , checkEq "short/unknown-cid" (some (.error (.connectionId .unknownSequence)))
       (stepServer shortUnknown)
   , checkEq "short/local-cid-no-key" (some (.error .keysUnavailable))
@@ -1586,8 +1624,8 @@ def coalescedCases : List CheckCase :=
 /-- Closed-state absorption and timer handling: timer expiry leaves open state unchanged;
 a closed connection absorbs datagrams and timers without state change or actions and refuses
 application events with `connectionClosed`; open-state stream open without peer credit is
-refused with `.stream .streamLimitExceeded`, open-state `.close` is refused with
-`unsupportedFeature`, and a valid datagram is accepted as the open-state control. -/
+refused with `.stream .streamLimitExceeded`, and a valid datagram is accepted as the
+open-state control. -/
 def closedTimerCases : List CheckCase :=
   let validInitial := validClientInitial?
   let openState := serverState?

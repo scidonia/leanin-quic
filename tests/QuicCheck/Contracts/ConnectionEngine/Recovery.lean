@@ -1508,8 +1508,27 @@ private def ptoTimerCases : List CheckCase :=
     { startReply :=
         (.ok [HandshakeEvent.output .plaintext sInit] :
           Except HandshakeError (List HandshakeEvent)) }
-  let resetServerSt0? := createState? serverConfig resetServerScript
-  let resetServerDue? := stepAt? resetServerSt0? resetServerScript deadline0 .timerExpired
+  let resetServerCreate := createResult serverConfig resetServerScript
+  let resetServerCreateSt? := resultState? resetServerCreate
+  let resetServerCreateActions? := resultActions? resetServerCreate
+  let resetServerBase? := createState? serverConfig emptyScript
+  let resetServerSt0? :=
+    resetServerBase?.bind (fun st =>
+      match State.assembleDatagram testPrimitives
+          { st with peerAddressValidated := true } .initial
+          [Frame.crypto off0 sInit] with
+      | .ok (st1, _) =>
+          some { st1 with
+            initialSpace := { st1.initialSpace with cryptoSendOffset := sInit.length } }
+      | .error _ => none)
+  let resetServerSeedOk :=
+    resetServerSt0?.map (fun st =>
+      st.initialSpace.recovery.sent ==
+          [{ packetNumber := 0, sentAt := 0, size := 1200, ackEliciting := true }]
+        && st.initialSpace.nextPacketNumber == 1
+        && st.initialSpace.cryptoSendOffset == sInit.length
+        && st.bytesSent == 1200)
+  let resetServerDue? := stepAt? resetServerSt0? emptyScript deadline0 .timerExpired
   let resetServerProbeSt? := resetServerDue?.bind resultState?
   let resetServerProbeActions? := resetServerDue?.bind resultActions?
   let resetServerProbe? := datagramAt? resetServerProbeActions? 0
@@ -1519,7 +1538,7 @@ private def ptoTimerCases : List CheckCase :=
   let nowReset := deadline0 + 1_000_000
   let rawResetAck? := rawInitial? initialClientKeys dcid clientScid 0
     [ackFrame 1 0 1 []]
-  let resetServerRes? := receiveAt? resetServerProbeSt? resetServerScript nowReset rawResetAck?
+  let resetServerRes? := receiveAt? resetServerProbeSt? emptyScript nowReset rawResetAck?
   let resetServerSt? := resetServerRes?.bind resultState?
   let resetServerExpected? :=
     match resetServerProbeSt? with
@@ -1632,6 +1651,15 @@ private def ptoTimerCases : List CheckCase :=
               == RecoveryState.sentBytes st.initialSpace.recovery.sent))
   , checkEq "due/second-next-deadline" (some (some next2))
       (fieldOfState? due2St? (fun st => State.nextDeadline st))
+  , checkEq "server-create/withheld-actions-empty" (some ([] : List Action))
+      resetServerCreateActions?
+  , checkEq "server-create/withheld-bytes-sent-zero" (some 0)
+      (fieldOfState? resetServerCreateSt? (fun st => st.bytesSent))
+  , checkEq "server-create/withheld-next-pn-zero" (some 0)
+      (fieldOfState? resetServerCreateSt? (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "server-create/withheld-send-offset-zero" (some 0)
+      (fieldOfState? resetServerCreateSt? (fun st => st.initialSpace.cryptoSendOffset))
+  , checkEq "server-reset/seed-ok" (some true) resetServerSeedOk
   , checkEq "server-reset/ok" (some true) (resetServerRes?.map okFlag)
   , checkEq "server-reset/probe-actions" true
       (probeAndArmOk resetServerProbeActions? (deadline0 + RttState.pto RttState.initial 25_000_000 1))

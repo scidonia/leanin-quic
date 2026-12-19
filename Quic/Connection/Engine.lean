@@ -1,4 +1,5 @@
 import Quic.Connection.Engine.Types
+import Quic.Connection.Engine.Close
 import Quic.Connection.Engine.Level
 import Quic.Connection.Engine.Recovery
 import Quic.Connection.Engine.Packet

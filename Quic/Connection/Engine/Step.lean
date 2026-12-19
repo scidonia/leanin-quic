@@ -1,3 +1,4 @@
+import Quic.Connection.Engine.Close
 import Quic.Connection.Engine.Packet
 import Quic.Connection.Engine.Handshake
 import Quic.Connection.Engine.Ids
@@ -51,8 +52,17 @@ requeued frames or a PING probe, and returns the next timer deadline as an `armT
 A datagram shorter than 1200 bytes that carries an Initial packet is discarded once it decodes
 successfully, for both client and server roles, per RFC 9000 §14.1; decode refusals take
 precedence over the discard. TLS, ALPN, and transport-parameter failures close the connection
-with their mapped QUIC close codes. A closed connection absorbs datagrams and timer expiries
-silently and refuses application requests with `connectionClosed`.
+with their mapped QUIC close codes. Before peer address validation, server datagrams that
+exceed the anti-amplification budget are withheld in send order and released as received bytes
+or a valid Handshake packet raise the limit; a received Handshake packet marks the server's
+peer address validated. Local transport and application close requests record `CloseInfo`,
+clear pending work, enter closing, and send or withhold the corresponding close frame; received
+close frames transition to closed with a `connectionClosed` action. While closing, explicit
+timers retransmit the close frame before the drain deadline and otherwise finish the close;
+closed connections absorb datagrams and timer expiries silently and refuse application requests
+with `connectionClosed`. The idle deadline restarts on successful packet receipt and
+ack-eliciting sends, and an explicit timer expiry past it closes the connection with
+`CloseSource.idleTimeout`.
 -/
 
 namespace Quic
@@ -105,6 +115,119 @@ def markPeerAddressValidated {S : Type} (st : State S) : State S :=
       initialSpace := upd st.initialSpace
       handshakeSpace := upd st.handshakeSpace
       applicationSpace := upd st.applicationSpace }
+
+/-- Release withheld datagrams in send order while the anti-amplification budget and
+congestion window admit them; the first blocked entry and everything after it stay queued. -/
+def releaseHeldList {S : Type} (prim : CryptoPrimitives) (now : Time) (st : State S)
+    (queue : List HeldSend) (actions : List Action) :
+    Except ConnectionError (State S × List Action) :=
+  match queue with
+  | [] => .ok ({ st with heldSends := [] }, actions)
+  | head :: rest =>
+      if st.status = .closed then
+        .ok ({ st with heldSends := [] }, actions)
+      else
+        let sp := st.packetSpace head.space
+        let lk := st.keys.get head.space.sendLevel
+        if sp.discarded || lk.discarded then
+          releaseHeldList prim now st rest actions
+        else
+          match lk.send with
+          | none => .ok ({ st with heldSends := head :: rest }, actions)
+          | some _ =>
+              match State.assembleDatagram prim
+                  { st with currentTime := now } head.space head.frames with
+              | .error .invalidState =>
+                  .ok ({ st with heldSends := head :: rest }, actions)
+              | .error e => .error e
+              | .ok (st', datagram) =>
+                  let st'' :=
+                    match head.cryptoLevel with
+                    | none => st'
+                    | some _ =>
+                        let sp' := st'.packetSpace head.space
+                        st'.withPacketSpace head.space
+                          { sp' with
+                              cryptoSendOffset := sp'.cryptoSendOffset + head.cryptoLength }
+                  releaseHeldList prim now st'' rest (actions ++ [.sendDatagram datagram])
+
+/-- Release withheld datagrams at explicit time `now`, stopping at the first datagram that
+still exceeds the anti-amplification budget or congestion window. -/
+def releaseHeldSends {S : Type} (prim : CryptoPrimitives) (now : Time) (st : State S)
+    (actions : List Action) : Except ConnectionError (State S × List Action) :=
+  match st.heldSends with
+  | [] => .ok (st, actions)
+  | queue => releaseHeldList prim now st queue actions
+
+/-- Requeue and send any pending retransmission frames of `space` at explicit time `now`.
+Discarded spaces drop their queued frames; a space without a send key keeps them queued; an
+in-flight send whose exact wire size does not fit the congestion window keeps them queued and
+leaves the state unchanged. Frames refused by the anti-amplification limit move into the
+withheld-send queue without consuming packet number, key, recovery, or sent-frame state. -/
+def flushRetransmitSpace {S : Type} (prim : CryptoPrimitives) (now : Time) (st : State S)
+    (space : PacketNumberSpace) (actions : List Action) :
+    Except ConnectionError (State S × List Action) :=
+  let sp := st.packetSpace space
+  if sp.retransmitFrames.isEmpty then
+    .ok (st, actions)
+  else if st.status = .closed then
+    .ok (st, actions)
+  else if !st.heldSends.isEmpty then
+    .ok (st, actions)
+  else if sp.discarded then
+    .ok (st.withPacketSpace space { sp with retransmitFrames := [] }, actions)
+  else
+    let level := space.sendLevel
+    let lk := st.keys.get level
+    if lk.discarded then
+      .ok (st.withPacketSpace space { sp with retransmitFrames := [] }, actions)
+    else
+      match lk.send with
+      | none => .ok (st, actions)
+      | some _ =>
+          let frames := sp.retransmitFrames
+          match State.assembleDatagramBlocked prim { st with currentTime := now } space frames with
+          | .error e => .error e
+          | .ok (.error .congestion) => .ok (st, actions)
+          | .ok (.error .antiAmplification) =>
+              let held : HeldSend := { space := space, frames := frames }
+              let stQ := st.withPacketSpace space { sp with retransmitFrames := [] }
+              .ok ({ stQ with heldSends := stQ.heldSends ++ [held] }, actions)
+          | .ok (.ok (st', datagram)) =>
+              let sp' := st'.packetSpace space
+              let st'' := st'.withPacketSpace space { sp' with retransmitFrames := [] }
+              .ok (st'', actions ++ [.sendDatagram datagram])
+
+/-- Flush pending retransmission frames across the three packet-number spaces in order. -/
+def flushAllRetransmits {S : Type} (prim : CryptoPrimitives) (now : Time) (st : State S)
+    (actions : List Action) : Except ConnectionError (State S × List Action) :=
+  match flushRetransmitSpace prim now st .initial actions with
+  | .error e => .error e
+  | .ok (st1, acts1) =>
+      match flushRetransmitSpace prim now st1 .handshake acts1 with
+      | .error e => .error e
+      | .ok (st2, acts2) => flushRetransmitSpace prim now st2 .application acts2
+
+/-- After a receive step, release withheld datagrams permitted by the new budget or peer
+address validation, then flush any queued CRYPTO or retransmission output that was waiting
+behind them. -/
+def drainAfterReceive {S : Type} (prim : CryptoPrimitives) (now : Time) (st : State S)
+    (actions : List Action) : Except ConnectionError (State S × List Action) :=
+  if st.status = .closed then
+    .ok (st, actions)
+  else
+    match releaseHeldSends prim now st actions with
+    | .error e => .error e
+    | .ok (st1, acts1) =>
+        if !st1.heldSends.isEmpty then
+          .ok (st1, acts1)
+        else
+          match flushCryptoQueue prim st1 st1.pendingCrypto acts1 with
+          | .error e => .error e
+          | .ok (st2, acts2) =>
+              match flushAllRetransmits prim now st2 acts2 with
+              | .error e => .error e
+              | .ok (st3, acts3) => releaseHeldSends prim now st3 acts3
 
 /-- Validate configuration connection-ID lengths and structural transport parameters, then build
 the initial connection state and start the handshake session. -/
@@ -189,7 +312,8 @@ def create {S : Type} (config : Config) (prim : CryptoPrimitives)
                     bytesSent := 0
                     peerAddressValidated := peerAddressValidated
                     lastActivity := 0
-                    idleDeadline := none
+                    idleDeadline :=
+                      (negotiatedIdleTimeoutNs config.localTransportParameters none)
                     closeInfo := none
                     keyUpdate :=
                       { confirmed := false
@@ -213,7 +337,10 @@ def create {S : Type} (config : Config) (prim : CryptoPrimitives)
                                 let st2r := refreshRecoveryForPeerParams st2
                                 match flushPendingCrypto prim st2r with
                                 | .error e => .error e
-                                | .ok result => .ok result
+                                | .ok (stFlushed, acts) =>
+                                    match flushAllRetransmits prim 0 stFlushed acts with
+                                    | .error e => .error e
+                                    | .ok result => .ok result
 
 /-- Process a received ACK frame's fields for `space`: decode with the peer's ACK delay
 exponent and run `PacketSpace.onAck` against the space's recovery state. -/
@@ -316,6 +443,22 @@ def applyReceivedFrameAt {S : Type} (now : Time) (state : State S)
       | .dataBlocked _ => applyStreamFrameToState state frame
       | .streamDataBlocked _ _ => applyStreamFrameToState state frame
       | .streamsBlocked _ _ => applyStreamFrameToState state frame
+      | .connectionClose errorCode frameType reason =>
+          let info : CloseInfo :=
+            { errorCode := errorCode.value
+              frameType := some frameType.value
+              reason := reason
+              source := .peer }
+          let closed := State.enterClosed state info
+          .ok { closed with pendingStreamActions := state.pendingStreamActions ++ [.connectionClosed info] }
+      | .connectionCloseApp errorCode reason =>
+          let info : CloseInfo :=
+            { errorCode := errorCode.value
+              frameType := none
+              reason := reason
+              source := .peer }
+          let closed := State.enterClosed state info
+          .ok { closed with pendingStreamActions := state.pendingStreamActions ++ [.connectionClosed info] }
       | _ => .error .unsupportedFeature
 
 /-- Apply one received frame using the state's recorded current time as the ACK processing
@@ -329,9 +472,12 @@ def applyReceivedFramesAt {S : Type} (now : Time) (state : State S) (space : Pac
     List Frame → Except ConnectionError (State S)
   | [] => .ok state
   | frame :: rest =>
-      match applyReceivedFrameAt now state space frame with
-      | .error e => .error e
-      | .ok next => applyReceivedFramesAt now next space rest
+      if state.status = .closed then
+        .ok state
+      else
+        match applyReceivedFrameAt now state space frame with
+        | .error e => .error e
+        | .ok next => applyReceivedFramesAt now next space rest
 
 /-- Apply a list of received frames in order using the state's recorded current time. -/
 def applyReceivedFrames {S : Type} (state : State S) (space : PacketNumberSpace) :
@@ -358,16 +504,22 @@ def applyDecodedPacket {S : Type} (state : State S) (now : Time) (pkt : DecodedP
   match applyReceivedFramesAt now state1 pkt.space pkt.frames with
   | .error e => .error e
   | .ok st' =>
-      if st'.config.role == .client &&
-          (pkt.space == .handshake || st'.handshakeConfirmed) then
-        .ok (markPeerAddressValidated st')
+      if st'.config.role == .client then
+        if pkt.space == .handshake || st'.handshakeConfirmed then
+          .ok (markPeerAddressValidated st')
+        else
+          .ok st'
+      else if pkt.space == .handshake then
+        let marked := markPeerAddressValidated st'
+        .ok { marked with peerAddressValidated := true }
       else
         .ok st'
 
 /-- Send `frames` in `space` at explicit time `now` through `State.assembleDatagram` when the
-connection is open, the space and level are not discarded, and send keys exist. An in-flight
-send whose exact wire size does not fit the congestion window is held: `State.assembleDatagram`
-refuses with `invalidState`, and this path returns the original state and actions unchanged. -/
+connection is open, the space and level are not discarded, and send keys exist. A send refused by
+the anti-amplification limit is appended to the withheld-send queue in order without consuming
+packet-number, key, recovery, or sent-frame state; an in-flight send whose exact wire size does
+not fit the congestion window leaves the state and actions unchanged. -/
 def sendFramesInSpace {S : Type} (prim : CryptoPrimitives) (now : Time) (st : State S)
     (space : PacketNumberSpace) (frames : List Frame) (actions : List Action) :
     Except ConnectionError (State S × List Action) :=
@@ -386,10 +538,19 @@ def sendFramesInSpace {S : Type} (prim : CryptoPrimitives) (now : Time) (st : St
         match lk.send with
         | none => .ok (st, actions)
         | some _ =>
-            match State.assembleDatagram prim { st with currentTime := now } space frames with
-            | .error .invalidState => .ok (st, actions)
-            | .error e => .error e
-            | .ok (st', datagram) => .ok (st', actions ++ [.sendDatagram datagram])
+            if !st.heldSends.isEmpty then
+              let held : HeldSend := { space := space, frames := frames }
+              .ok ({ st with heldSends := st.heldSends ++ [held] }, actions)
+            else
+              match State.assembleDatagramBlocked prim
+                  { st with currentTime := now } space frames with
+              | .error e => .error e
+              | .ok (.error .congestion) => .ok (st, actions)
+              | .ok (.error .antiAmplification) =>
+                  let held : HeldSend := { space := space, frames := frames }
+                  .ok ({ st with heldSends := st.heldSends ++ [held] }, actions)
+              | .ok (.ok (st', datagram)) =>
+                  .ok (st', actions ++ [.sendDatagram datagram])
 
 /-- Emit an ACK datagram in `space` when a frame can be built from the space's received-packet
 ranges at explicit time `now` and a send key is available. -/
@@ -437,47 +598,6 @@ def emitProbes {S : Type} (prim : CryptoPrimitives) (now : Time) (st : State S)
       | .error e => .error e
       | .ok (st', acts') => emitProbes prim now st' acts' rest
 
-/-- Requeue and send any pending retransmission frames of `space` at explicit time `now`.
-Discarded spaces drop their queued frames; a space without a send key keeps them queued; an
-in-flight send whose exact wire size does not fit the congestion window keeps them queued and
-leaves the state unchanged. -/
-def flushRetransmitSpace {S : Type} (prim : CryptoPrimitives) (now : Time) (st : State S)
-    (space : PacketNumberSpace) (actions : List Action) :
-    Except ConnectionError (State S × List Action) :=
-  let sp := st.packetSpace space
-  if sp.retransmitFrames.isEmpty then
-    .ok (st, actions)
-  else if st.status = .closed then
-    .ok (st, actions)
-  else if sp.discarded then
-    .ok (st.withPacketSpace space { sp with retransmitFrames := [] }, actions)
-  else
-    let level := space.sendLevel
-    let lk := st.keys.get level
-    if lk.discarded then
-      .ok (st.withPacketSpace space { sp with retransmitFrames := [] }, actions)
-    else
-      match lk.send with
-      | none => .ok (st, actions)
-      | some _ =>
-          let frames := sp.retransmitFrames
-          match State.assembleDatagram prim { st with currentTime := now } space frames with
-          | .error .invalidState => .ok (st, actions)
-          | .error e => .error e
-          | .ok (st', datagram) =>
-              let sp' := st'.packetSpace space
-              let st'' := st'.withPacketSpace space { sp' with retransmitFrames := [] }
-              .ok (st'', actions ++ [.sendDatagram datagram])
-
-/-- Flush pending retransmission frames across the three packet-number spaces in order. -/
-def flushAllRetransmits {S : Type} (prim : CryptoPrimitives) (now : Time) (st : State S)
-    (actions : List Action) : Except ConnectionError (State S × List Action) :=
-  match flushRetransmitSpace prim now st .initial actions with
-  | .error e => .error e
-  | .ok (st1, acts1) =>
-      match flushRetransmitSpace prim now st1 .handshake acts1 with
-      | .error e => .error e
-      | .ok (st2, acts2) => flushRetransmitSpace prim now st2 .application acts2
 
 /-- Apply one decoded packet, drive the handshake session over newly available CRYPTO bytes,
 flush queued CRYPTO output, refresh peer recovery parameters, and send any lost-frame
@@ -491,17 +611,20 @@ def applyOnePacket {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S
   | .ok stApplied =>
       let pending := stApplied.pendingStreamActions
       let stApplied0 := { stApplied with pendingStreamActions := [] }
-      match driveHandshakeLevels prim handshake tlsConfig stApplied0 with
-      | .error failure =>
-          .ok (closeOnHandshakeFailure handshake stApplied0 failure, [])
-      | .ok stFed =>
-          let stFedR := refreshRecoveryForPeerParams stFed
-          match flushPendingCrypto prim stFedR with
-          | .error e => .error e
-          | .ok (stFlushed, acts) =>
-              match flushAllRetransmits prim now stFlushed acts with
-              | .error e => .error e
-              | .ok (stEnd, datagramActs) => .ok (stEnd, pending ++ datagramActs)
+      if stApplied0.status = .closed then
+        .ok (abortHandshakeSession handshake stApplied0, pending)
+      else
+        match driveHandshakeLevels prim handshake tlsConfig stApplied0 with
+        | .error failure =>
+            .ok (closeOnHandshakeFailure handshake stApplied0 failure, [])
+        | .ok stFed =>
+            let stFedR := refreshRecoveryForPeerParams stFed
+            match flushPendingCrypto prim stFedR with
+            | .error e => .error e
+            | .ok (stFlushed, acts) =>
+                match flushAllRetransmits prim now stFlushed acts with
+                | .error e => .error e
+                | .ok (stEnd, datagramActs) => .ok (stEnd, pending ++ datagramActs)
 
 /-- Record that a received packet with ack-eliciting frames requires an ACK in its space. -/
 def noteAckSpace (spaces : List PacketNumberSpace) (pkt : DecodedPacket) :
@@ -574,21 +697,138 @@ def applySpaceTimeout {S : Type} (st : State S) (space : PacketNumberSpace) (now
 /-- Send `frames` in the application packet-number space at explicit time `now`, using the
 existing 1-RTT packet assembly, congestion admission, and retransmission bookkeeping. A
 connection without usable 1-RTT send keys refuses with `keysUnavailable`; a congestion-blocked
-in-flight send refuses with `invalidState`; both leave the state unchanged. -/
+in-flight send refuses with `invalidState`; both leave the state unchanged. A send refused by
+the anti-amplification limit is withheld in order without consuming state. -/
 def sendApplicationFrames {S : Type} (prim : CryptoPrimitives) (now : Time) (st : State S)
     (frames : List Frame) : Except ConnectionError (State S × List Action) :=
-  match State.assembleDatagram prim { st with currentTime := now } .application frames with
-  | .error e => .error e
-  | .ok (st', datagram) => .ok (st', [.sendDatagram datagram])
+  if !st.heldSends.isEmpty then
+    match State.assembleDatagramBlocked prim
+        { st with currentTime := now } .application frames with
+    | .error e => .error e
+    | .ok (.error .congestion) => .error .invalidState
+    | .ok (.ok _) =>
+        let held : HeldSend := { space := .application, frames := frames }
+        .ok ({ st with heldSends := st.heldSends ++ [held] }, [])
+    | .ok (.error .antiAmplification) =>
+        let held : HeldSend := { space := .application, frames := frames }
+        .ok ({ st with heldSends := st.heldSends ++ [held] }, [])
+  else
+    match State.assembleDatagramBlocked prim
+        { st with currentTime := now } .application frames with
+    | .error e => .error e
+    | .ok (.error .congestion) => .error .invalidState
+    | .ok (.error .antiAmplification) =>
+        let held : HeldSend := { space := .application, frames := frames }
+        .ok ({ st with heldSends := st.heldSends ++ [held] }, [])
+    | .ok (.ok (st', datagram)) => .ok (st', [.sendDatagram datagram])
+
+/-- First peer close frame in a packet's frame list, respecting packet-number space legality. -/
+def firstPeerCloseFrame (space : PacketNumberSpace) : List Frame → Option CloseInfo
+  | [] => none
+  | frame :: rest =>
+      match frameSpaceRefusal space frame with
+      | some _ => firstPeerCloseFrame space rest
+      | none =>
+          match peerCloseInfoFromFrame frame with
+          | some info => some info
+          | none => firstPeerCloseFrame space rest
+
+/-- Scan a datagram's packets in closing state for a peer close frame without applying other
+frames or transmitting acknowledgements. -/
+def scanClosingPackets (fuel : Nat) (prim : CryptoPrimitives) (state : State S)
+    (remaining : Bytes) : Except ConnectionError (Option CloseInfo) :=
+  match remaining with
+  | [] => .ok none
+  | _ :: _ =>
+      match fuel with
+      | 0 => .error (.codec .truncated)
+      | fuel + 1 =>
+          match decodeFirstPacket prim state remaining with
+          | .error e => .error e
+          | .ok (pkt, rest) =>
+              match firstPeerCloseFrame pkt.space pkt.frames with
+              | some info => .ok (some info)
+              | none => scanClosingPackets fuel prim state rest
+
+/-- Handle a datagram while closing: a peer close frame transitions to closed with the peer's
+close information and a `connectionClosed` action; otherwise the received bytes are recorded
+and any withheld close datagram admitted by the larger budget is released. -/
+def processClosingDatagram {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S)
+    (now : Time) (state : State S) (bytes : Bytes) :
+    Except ConnectionError (State S × List Action) :=
+  if bytes = [] then
+    .error (.codec .truncated)
+  else
+    let accepted : State S :=
+      { state with
+          bytesReceived := state.bytesReceived + bytes.length
+          lastActivity := now
+          currentTime := now }
+    match scanClosingPackets (bytes.length + 1) prim accepted bytes with
+    | .error e => .error e
+    | .ok (some info) =>
+        let closed := State.enterClosed (abortHandshakeSession handshake accepted) info
+        .ok (closed, [.connectionClosed info])
+    | .ok none => releaseHeldSends prim now accepted []
+
+/-- Retransmit the recorded local close frame during closing when no withheld datagram is
+already queued. -/
+def retransmitCloseFrame {S : Type} (prim : CryptoPrimitives) (now : Time) (st : State S) :
+    Except ConnectionError (State S × List Action) :=
+  if st.heldSends.isEmpty then
+    match st.closeFrame, st.closePacketSpace with
+    | some frame, some space =>
+        sendFramesInSpace prim now st space [frame] []
+    | _, _ => .ok (st, [])
+  else
+    .ok (st, [])
+
+/-- Handle a local transport or application close request at explicit time `now`: record the
+close information, clear pending work, enter closing, send or withhold the close frame, and
+emit the `connectionClosed` action. -/
+def handleLocalClose {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S)
+    (now : Time) (state : State S) (application : Bool) (code : Nat) (reason : Bytes) :
+    Except ConnectionError (State S × List Action) :=
+  let info := localCloseInfo code reason
+  let frame? :=
+    if application then applicationCloseFrame code reason
+    else transportCloseFrame code reason
+  let space? :=
+    if application then State.applicationCloseSpace state
+    else State.transportCloseSpace state
+  match frame? with
+  | none => .error (.codec .overflow)
+  | some frame =>
+      let base := State.clearTransient state
+      let stOpening : State S :=
+        { base with
+            status := .closing
+            closeInfo := some info
+            idleDeadline := none
+            closingDeadline := some (now + closingDrainTimeoutNs)
+            closeFrame := some frame
+            closePacketSpace := space? }
+      let stOpeningAborted := abortHandshakeSession handshake stOpening
+      match space? with
+      | none => .ok (stOpeningAborted, [.connectionClosed info])
+      | some space =>
+          match sendFramesInSpace prim now stOpeningAborted space [frame] [] with
+          | .error e => .error e
+          | .ok (stSent, acts) =>
+              .ok (stSent, acts ++ [.connectionClosed info])
 
 /-- Advance the connection state by one event at explicit time `now`. A closed connection
 absorbs datagrams and timer expiries without actions and refuses other events with
-`connectionClosed`. An open connection that successfully decodes a datagram shorter than 1200
-bytes containing any Initial packet discards it, returning the unchanged state and no actions;
-others are processed packet by packet with handshake feeding, key installation, CRYPTO output,
-loss retransmission, and ACK emission. A timer expiry runs recovery loss or PTO handling for
-elapsed space deadlines, sends retransmissions or PING probes, and arms the next deadline. Local
-connection-ID issue and retirement events update the local manager with typed refusals. -/
+`connectionClosed`. A closing connection handles peer close frames and its drain timer, and
+refuses other events with `connectionClosed`. An open connection that successfully decodes a
+datagram shorter than 1200 bytes containing any Initial packet discards it, returning the
+unchanged state and no actions; others are processed packet by packet with handshake feeding,
+key installation, CRYPTO output, loss retransmission, and ACK emission. An explicit timer
+expiry checks the idle deadline first and then runs recovery loss or PTO handling for elapsed
+space deadlines, sends retransmissions or PING probes, and arms the next deadline. Local
+connection-ID issue and retirement events update the local manager with typed refusals; local
+transport and application close requests record close information, enter closing, and send or
+withhold the close frame. -/
 def step {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S) (now : Time)
     (state : State S) (event : Event) : Except ConnectionError (State S × List Action) :=
   match state.status with
@@ -596,6 +836,27 @@ def step {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S) (now : T
       match event with
       | .receiveDatagram _ => .ok (state, [])
       | .timerExpired => .ok (state, [])
+      | _ => .error .connectionClosed
+  | .closing =>
+      match event with
+      | .receiveDatagram bytes => processClosingDatagram prim handshake now state bytes
+      | .timerExpired =>
+          let closingInfo :=
+            match state.closeInfo with
+            | some info => info
+            | none => { errorCode := 0, frameType := none, reason := [], source := .local }
+          match state.closingDeadline with
+          | none =>
+              let closedState := State.enterClosed state closingInfo
+              .ok (closedState, [])
+          | some deadline =>
+              if now < deadline then
+                match retransmitCloseFrame prim now state with
+                | .error e => .error e
+                | .ok (st1, acts1) => .ok (st1, acts1 ++ [.armTimer deadline])
+              else
+                let closedState := State.enterClosed state closingInfo
+                .ok (closedState, [])
       | _ => .error .connectionClosed
   | _ =>
       match event with
@@ -611,55 +872,71 @@ def step {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S) (now : T
                   if packets.any (fun pkt => pkt.space == .initial) then
                     .ok (state, [])
                   else
-                    let accepted :=
+                    let accepted0 : State S :=
                       { state with
                           bytesReceived := state.bytesReceived + bytes.length
-                          lastActivity := now
                           currentTime := now }
-                    processDecodedPacketList prim handshake tlsConfig now accepted [] [] packets
+                    let accepted := State.touchActivity accepted0 now
+                    match releaseHeldSends prim now accepted [] with
+                    | .error e => .error e
+                    | .ok (stRel, relActs) =>
+                        match processDecodedPacketList prim handshake tlsConfig now stRel
+                            relActs [] packets with
+                        | .error e => .error e
+                        | .ok (stP, actsP) => drainAfterReceive prim now stP actsP
             else
-              let accepted :=
+              let accepted0 : State S :=
                 { state with
                     bytesReceived := state.bytesReceived + bytes.length
-                    lastActivity := now
                     currentTime := now }
-              processIncrementalPackets (bytes.length + 1) prim handshake tlsConfig now bytes
-                accepted [] []
-      | .timerExpired =>
-          let spaces : List PacketNumberSpace := [.initial, .handshake, .application]
-          let due :=
-            spaces.filter (fun space =>
-              let sp := state.packetSpace space
-              !sp.discarded && spaceDue sp now)
-          match due with
-          | [] =>
-              match state.nextDeadline with
-              | some deadline => .ok (state, [.armTimer deadline])
-              | none => .ok (state, [])
-          | _ :: _ =>
-              let stTime := { state with currentTime := now }
-              let collectProbe (acc : State S × List PacketNumberSpace)
-                  (space : PacketNumberSpace) : State S × List PacketNumberSpace :=
-                let (st, probes) := acc
-                let result := applySpaceTimeout st space now
-                (result.1, if result.2 then probes ++ [space] else probes)
-              let folded := spaces.foldl collectProbe (stTime, [])
-              let st1 := folded.1
-              let probes := folded.2
-              match flushAllRetransmits prim now st1 [] with
+              let accepted := State.touchActivity accepted0 now
+              match releaseHeldSends prim now accepted [] with
               | .error e => .error e
-              | .ok (st2, acts2) =>
-                  let pingSpaces :=
-                    probes.filter (fun space =>
-                      (st1.packetSpace space).retransmitFrames.isEmpty)
-                  match emitProbes prim now st2 acts2 pingSpaces with
+              | .ok (stRel, relActs) =>
+                  match processIncrementalPackets (bytes.length + 1) prim handshake tlsConfig
+                      now bytes stRel relActs [] with
                   | .error e => .error e
-                  | .ok (st3, acts3) =>
-                      let acts :=
-                        match st3.nextDeadline with
-                        | some deadline => acts3 ++ [.armTimer deadline]
-                        | none => acts3
-                      .ok (st3, acts)
+                  | .ok (stP, actsP) => drainAfterReceive prim now stP actsP
+      | .timerExpired =>
+          if State.idleExpired state now then
+            let info := idleCloseInfo
+            let closed := State.enterClosed (abortHandshakeSession handshake state) info
+            .ok (closed, [.connectionClosed info])
+          else
+            let spaces : List PacketNumberSpace := [.initial, .handshake, .application]
+            let due :=
+              spaces.filter (fun space =>
+                let sp := state.packetSpace space
+                !sp.discarded && spaceDue sp now)
+            match due with
+            | [] =>
+                match state.nextDeadline with
+                | some deadline => .ok (state, [.armTimer deadline])
+                | none => .ok (state, [])
+            | _ :: _ =>
+                let stTime := { state with currentTime := now }
+                let collectProbe (acc : State S × List PacketNumberSpace)
+                    (space : PacketNumberSpace) : State S × List PacketNumberSpace :=
+                  let (st, probes) := acc
+                  let result := applySpaceTimeout st space now
+                  (result.1, if result.2 then probes ++ [space] else probes)
+                let folded := spaces.foldl collectProbe (stTime, [])
+                let st1 := folded.1
+                let probes := folded.2
+                match flushAllRetransmits prim now st1 [] with
+                | .error e => .error e
+                | .ok (st2, acts2) =>
+                    let pingSpaces :=
+                      probes.filter (fun space =>
+                        (st1.packetSpace space).retransmitFrames.isEmpty)
+                    match emitProbes prim now st2 acts2 pingSpaces with
+                    | .error e => .error e
+                    | .ok (st3, acts3) =>
+                        let acts :=
+                          match st3.nextDeadline with
+                          | some deadline => acts3 ++ [.armTimer deadline]
+                          | none => acts3
+                        .ok (st3, acts)
       | .issueConnectionId cid token =>
           match applyIssueConnectionId state cid token with
           | .error e => .error e
@@ -728,17 +1005,18 @@ def step {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S) (now : T
                   match StreamTable.replenishReadCredit streams' sid data.length with
                   | .error e => .error (.stream e)
                   | .ok (streams'', frames) =>
-                      match State.assembleDatagram prim
-                          { base with streams := streams'', currentTime := now } .application
-                          frames with
+                      let stCredit : State S := { base with streams := streams'' }
+                      match sendApplicationFrames prim now stCredit frames with
                       | .error .invalidState => .ok (base, [.streamData sid data fin])
                       | .error e => .error e
-                      | .ok (stSent, datagram) =>
-                          .ok (stSent, [.streamData sid data fin, .sendDatagram datagram])
+                      | .ok (stSent, actsSent) =>
+                          .ok (stSent, [.streamData sid data fin] ++ actsSent)
                 else
                   .ok (base, [.streamData sid data fin])
-      | .close _ _ => .error .unsupportedFeature
-      | .closeApplication _ _ => .error .unsupportedFeature
+      | .close code reason =>
+          handleLocalClose prim handshake now state false code reason
+      | .closeApplication code reason =>
+          handleLocalClose prim handshake now state true code reason
 
 end Engine
 end Connection

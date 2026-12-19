@@ -1069,7 +1069,7 @@ private def streamOpenAcceptCases : List CheckCase :=
     | _, _ => none
   let peerSt? := stateOf? peerOpenRes?
   let peerActs? := actionsOf? peerOpenRes?
-  let peerAckOk? := ackDatagramOk? peerSt? peerActs? (some appKeysServer) 0 clientScid t2
+  let peerAckOk? := ackDatagramOk? peerSt? peerActs? (some appKeysServer) 1 clientScid t2
   let rawPeerHigh? := rawShort appKeysClient serverScid 0
     [.stream sid8.toVarint off0 false ab]
   let peerHighRes? :=
@@ -1089,7 +1089,7 @@ private def streamOpenAcceptCases : List CheckCase :=
     | _, _ => none
   let peerUniSt? := stateOf? peerUniRes?
   let peerUniActs? := actionsOf? peerUniRes?
-  let peerUniAckOk? := ackDatagramOk? peerUniSt? peerUniActs? (some appKeysServer) 0 clientScid t2
+  let peerUniAckOk? := ackDatagramOk? peerUniSt? peerUniActs? (some appKeysServer) 1 clientScid t2
   let rawPeerUniHigh? := rawShort appKeysClient serverScid 0
     [.stream sid6.toVarint off0 false uByte]
   let peerUniHighRes? :=
@@ -1097,7 +1097,24 @@ private def streamOpenAcceptCases : List CheckCase :=
     | some st, some bs => some (runStep st t2 (.receiveDatagram bs))
     | _, _ => none
   let acceptUniRes? := peerUniSt?.map (fun st => runStep st t2 .acceptStream)
+  let expectedHandshakeDone? :=
+    rawShort (derivedKeys appSecretServer) clientScid 0 [Frame.handshakeDone]
+  let fixtureHandshakeDoneSentOk? :=
+    match expectedHandshakeDone?, stS? with
+    | some expected, some st =>
+        some (st.applicationSpace.recovery.sent.length == 1
+          && st.applicationSpace.recovery.sent ==
+              [{ packetNumber := 0, sentAt := t1, size := expected.length,
+                 ackEliciting := true }])
+    | _, _ => none
   [ checkEq "fixture/server-completed" (some true) serverReady?
+  , checkEq "fixture/server-handshake-done-next-pn" (some 1)
+      (fieldOfState? stS? (fun st => st.applicationSpace.nextPacketNumber))
+  , checkEq "fixture/server-handshake-done-sent-frames"
+      (some [{ packetNumber := 0, frames := [Frame.handshakeDone] }])
+      (fieldOfState? stS? (fun st => st.applicationSpace.sentFrames))
+  , checkEq "fixture/server-handshake-done-recovery-sent" (some true)
+      fixtureHandshakeDoneSentOk?
   , checkEq "fixture/server-stream-tp" (some true) serverTpApplied?
   , checkEq "fixture/client-completed" (some true) clientReady?
   , checkEq "fixture/client-stream-tp" (some true) clientTpApplied?
@@ -1537,19 +1554,24 @@ private def streamWriteCases : List CheckCase :=
     | some pre, some post =>
         some (post.applicationSpace.nextPacketNumber == pre.applicationSpace.nextPacketNumber + 1)
     | _, _ => none
+  let expectedHandshakeDone? :=
+    rawShort (derivedKeys appSecretServer) clientScid 0 [Frame.handshakeDone]
   let write1SentOk? :=
-    match stO?, stW1? with
-    | some pre, some post =>
+    match stO?, stW1?, write1D? with
+    | some _, some post, some bytes =>
         let expectedFrames : List Frame := [.stream sid1.toVarint off0 false abcd]
-        some (post.applicationSpace.sentFrames ==
-            [{ packetNumber := pre.applicationSpace.nextPacketNumber, frames := expectedFrames }]
-          && (match write1D? with
-              | some bytes =>
-                  post.applicationSpace.recovery.sent ==
-                    [{ packetNumber := pre.applicationSpace.nextPacketNumber,
-                       sentAt := t2, size := bytes.length, ackEliciting := true }]
-              | none => false))
-    | _, _ => none
+        match expectedHandshakeDone? with
+        | some expected =>
+            some (post.applicationSpace.sentFrames ==
+                [ { packetNumber := 0, frames := [Frame.handshakeDone] }
+                , { packetNumber := 1, frames := expectedFrames } ]
+              && post.applicationSpace.recovery.sent ==
+                [ { packetNumber := 0, sentAt := t1, size := expected.length,
+                    ackEliciting := true }
+                , { packetNumber := 1, sentAt := t2, size := bytes.length,
+                    ackEliciting := true } ])
+        | none => none
+    | _, _, _ => none
   let write1BytesOk? :=
     match stO?, stW1?, write1D? with
     | some pre, some post, some bytes =>
@@ -1647,7 +1669,7 @@ private def streamWriteCases : List CheckCase :=
   , checkEq "write/first-frame" (some true) write1Check?
   , checkEq "write/first-dcid-peer-active" (some true) write1DcidOk?
   , checkEq "write/first-pn-relation" (some true) write1PostPnOk?
-  , checkEq "write/first-pre-pn" (some 0) write1PrePn?
+  , checkEq "write/first-pre-pn" (some 1) write1PrePn?
   , checkEq "write/first-send-state" (some SendState.send)
       (sendField? stW1? sid1 (fun s => s.state))
   , checkEq "write/first-next-offset" (some 4)
@@ -2655,7 +2677,7 @@ private def framePacketSpaceLegalityCases : List CheckCase :=
     .newConnectionId (v 0 (by decide)) (v 0 (by decide)) cidA tokenA
   let retireCidFrame : Frame := .retireConnectionId (v 0 (by decide))
   let closeAppFrame : Frame := .connectionCloseApp (v 2 (by decide)) pB
-  let closeFrame : Frame := .connectionClose (v 2 (by decide)) (v 0 (by decide)) pB
+  let closeTransportFrame : Frame := .connectionClose (v 2 (by decide)) (v 0 (by decide)) pB
   let initRef? (frames : List Frame) :=
     stepBytes? stS? (rawInitial? initialClientKeys dcid clientScid 1 frames)
   let hsRef? (frames : List Frame) :=
@@ -2725,9 +2747,25 @@ private def framePacketSpaceLegalityCases : List CheckCase :=
   let appRetireCidRes? := appRef? [retireCidFrame]
   let appRetireCidPost? := stateOf? appRetireCidRes?
   let appCloseAppRes? := appRef? [closeAppFrame]
-  let appCloseRes? := appRef? [closeFrame]
-  let initCloseRes? := initRef? [closeFrame]
-  let hsCloseRes? := hsRef? [closeFrame]
+  let appCloseRes? := appRef? [closeTransportFrame]
+  let initCloseRes? := initRef? [closeTransportFrame]
+  let hsCloseRes? := hsRef? [closeTransportFrame]
+  let peerAppClose : CloseInfo :=
+    { errorCode := 2, frameType := none, reason := pB, source := .peer }
+  let peerTransportClose : CloseInfo :=
+    { errorCode := 2, frameType := some 0, reason := pB, source := .peer }
+  let sessionAborted? (st? : Option (State FakeSession)) : Option Bool :=
+    st?.bind (fun st => st.session.map (fun s => s.aborted))
+  let absorbRaw? := rawInitial? initialClientKeys dcid clientScid 1 [Frame.ping]
+  let closedAbsorbOk? (closedRes? : Option
+      (Except ConnectionError (State FakeSession × List Action))) : Option Bool :=
+    match stateOf? closedRes?, absorbRaw? with
+    | some closedSt, some bs =>
+        match stepBytes? (some closedSt) (some bs) with
+        | some (.ok (st', acts)) => some (st' == closedSt && acts == [])
+        | some (.error _) => some false
+        | none => none
+    | _, _ => none
   let initNewTokenRes? := initRef? [.newToken pB]
   let initPathChallengeRes? := initRef? [.pathChallenge pathData]
   let dataBlockedRespOk? :=
@@ -3049,14 +3087,48 @@ private def framePacketSpaceLegalityCases : List CheckCase :=
       , checkEq "app/retire-connection-id/manager" expectedRetire?
           (fieldOf? appRetireCidRes? (fun st => st.localConnectionIds))
       , checkEq "app/retire-connection-id/retired" (some true) retireStateOk?
-      , checkEq "app/connection-close-app/refused" (some true)
-          (refuseResult? appCloseAppRes? .unsupportedFeature)
-      , checkEq "app/connection-close/refused" (some true)
-          (refuseResult? appCloseRes? .unsupportedFeature)
-      , checkEq "control/initial/connection-close" (some true)
-          (refuseResult? initCloseRes? .unsupportedFeature)
-      , checkEq "control/handshake/connection-close" (some true)
-          (refuseResult? hsCloseRes? .unsupportedFeature)
+      , checkEq "app/connection-close-app/ok" (some true)
+          (appCloseAppRes?.map okFlag)
+      , checkEq "app/connection-close-app/status-closed" (some Status.closed)
+          (fieldOf? appCloseAppRes? (fun st => st.status))
+      , checkEq "app/connection-close-app/close-info" (some (some peerAppClose))
+          (fieldOf? appCloseAppRes? (fun st => st.closeInfo))
+      , checkEq "app/connection-close-app/actions"
+          (some [Action.connectionClosed peerAppClose])
+          (actionsOf? appCloseAppRes?)
+      , checkEq "app/connection-close-app/aborted" (some true)
+          (sessionAborted? (stateOf? appCloseAppRes?))
+      , checkEq "app/connection-close-app/closed-absorbs" (some true)
+          (closedAbsorbOk? appCloseAppRes?)
+      , checkEq "app/connection-close/ok" (some true)
+          (appCloseRes?.map okFlag)
+      , checkEq "app/connection-close/status-closed" (some Status.closed)
+          (fieldOf? appCloseRes? (fun st => st.status))
+      , checkEq "app/connection-close/close-info" (some (some peerTransportClose))
+          (fieldOf? appCloseRes? (fun st => st.closeInfo))
+      , checkEq "app/connection-close/actions"
+          (some [Action.connectionClosed peerTransportClose])
+          (actionsOf? appCloseRes?)
+      , checkEq "control/initial/connection-close-ok" (some true)
+          (initCloseRes?.map okFlag)
+      , checkEq "control/initial/connection-close/status-closed" (some Status.closed)
+          (fieldOf? initCloseRes? (fun st => st.status))
+      , checkEq "control/initial/connection-close/close-info"
+          (some (some peerTransportClose))
+          (fieldOf? initCloseRes? (fun st => st.closeInfo))
+      , checkEq "control/initial/connection-close/actions"
+          (some [Action.connectionClosed peerTransportClose])
+          (actionsOf? initCloseRes?)
+      , checkEq "control/handshake/connection-close-ok" (some true)
+          (hsCloseRes?.map okFlag)
+      , checkEq "control/handshake/connection-close/status-closed" (some Status.closed)
+          (fieldOf? hsCloseRes? (fun st => st.status))
+      , checkEq "control/handshake/connection-close/close-info"
+          (some (some peerTransportClose))
+          (fieldOf? hsCloseRes? (fun st => st.closeInfo))
+      , checkEq "control/handshake/connection-close/actions"
+          (some [Action.connectionClosed peerTransportClose])
+          (actionsOf? hsCloseRes?)
       , checkEq "control/initial/new-token" (some true)
           (refuseResult? initNewTokenRes? .unsupportedFeature)
       , checkEq "control/initial/path-challenge" (some true)

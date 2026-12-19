@@ -90,6 +90,9 @@ private def serverState? : Option (State Unit) :=
   | .ok (st, _) => some st
   | .error _ => none
 
+private def validatedServerState? : Option (State Unit) :=
+  serverState?.map (fun st => { st with peerAddressValidated := true })
+
 private def clientState? : Option (State Unit) :=
   match create (baseConfig .client) testPrimitives unitHandshake with
   | .ok (st, _) => some st
@@ -381,7 +384,9 @@ def packetRoundtripCases : List CheckCase :=
     | some bs, some keys => parseLong? testPrimitives keys 0 bs
     | _, _ => none
   let clientInitialFrames := clientInitialParsed.bind (fun p => decodeAllFrames? p.plaintext)
-  let serverInitialState := stateAssemble? serverState? .initial stateFrames
+  let serverInitialState := stateAssemble? validatedServerState? .initial stateFrames
+  let serverUnvalidatedResult : Option (Except ConnectionError (State Unit × Bytes)) :=
+    serverState?.map (fun st => State.assembleDatagram testPrimitives st .initial stateFrames)
   let serverInitialDatagram := serverInitialState.map (fun p => p.2)
   let serverInitialParsed :=
     match serverInitialDatagram, initialServerKeys with
@@ -621,6 +626,8 @@ def packetRoundtripCases : List CheckCase :=
       (serverInitialState.map (fun p => p.1.initialSpace.nextPacketNumber))
   , checkEq "state-initial/server-small-control-under-1200" (some true)
       (serverSmallControl.map (fun bs => decide (bs.length < 1200)))
+  , checkEq "state-initial/server-unvalidated-refused" (some (.error .invalidState))
+      serverUnvalidatedResult
   ]
 
 /-- Typed decode refusals for protected long headers and datagrams: empty and truncated wire

@@ -1,4 +1,5 @@
 import Quic.Connection.Engine.Types
+import Quic.Connection.Engine.Close
 import Quic.Connection.Engine.Packet
 import Quic.Connection.Engine.Streams
 
@@ -19,8 +20,10 @@ checked by `Tls.processEvents`. Accepted peer transport parameters also update t
 table's peer-granted send credit, per-stream send limits, and connection send limit.
 Transport-parameter, TLS, alert, and ALPN refusals map to QUIC close codes
 (`transportParameterCloseCode`, `Tls.closeErrorCode`) and close the connection state with
-`CloseSource.transportError`. The server also confirms the handshake on completion; the client
-confirms on receipt of `HANDSHAKE_DONE`.
+`CloseSource.transportError`. Accepted completion also refreshes the negotiated idle deadline
+from the peer transport parameters. The server confirms the handshake on completion and queues
+a `HANDSHAKE_DONE` frame in the application space when 1-RTT send keys are available; the
+client confirms on receipt of `HANDSHAKE_DONE`.
 -/
 
 namespace Quic
@@ -120,7 +123,7 @@ def foldHandshakeEvents {S : Type} (prim : CryptoPrimitives) (tlsConfig : TlsCon
                   | .client => st2.handshakeConfirmed
                 let status' :=
                   if st2.status == .handshaking then .established else st2.status
-                .ok
+                let stCompleted : State S :=
                   { st2 with
                       peerTransportParameters := some tp'
                       selectedAlpn := result.selectedAlpn
@@ -131,6 +134,18 @@ def foldHandshakeEvents {S : Type} (prim : CryptoPrimitives) (tlsConfig : TlsCon
                       keyUpdate :=
                         { st2.keyUpdate with
                             confirmed := st2.keyUpdate.confirmed || confirmed } }
+                let stWithIdle := State.refreshIdleDeadline stCompleted
+                let stWithDone : State S :=
+                  if st2.config.role == .server && !st2.handshakeComplete &&
+                      st2.keys.oneRtt.send.isSome &&
+                      !st2.applicationSpace.discarded then
+                    let sp := stWithIdle.applicationSpace
+                    { stWithIdle with
+                        applicationSpace :=
+                          { sp with
+                              retransmitFrames := sp.retransmitFrames ++ [.handshakeDone] } }
+                  else stWithIdle
+                .ok stWithDone
       else
         .ok st2
 
@@ -220,7 +235,9 @@ def spaceOfCryptoLevel : EncryptionLevel → Option PacketNumberSpace
 `State.assembleDatagram` at the space's CRYPTO send offset. A chunk whose level has no send key
 yet stops the flush and remains queued; chunks for discarded levels are dropped from the queue.
 A chunk whose in-flight send is blocked by the congestion window is held with the remaining queue
-retained and earlier flushed chunks kept in the result. -/
+retained and earlier flushed chunks kept in the result. A chunk refused by the anti-amplification
+limit is moved into the withheld-send queue without consuming its send offset, packet number, or
+key state; remaining queued chunks wait behind it. -/
 def flushCryptoQueue {S : Type} (prim : CryptoPrimitives) (st : State S)
     (queue : List (EncryptionLevel × Bytes)) (actions : List Action) :
     Except ConnectionError (State S × List Action) :=
@@ -234,17 +251,28 @@ def flushCryptoQueue {S : Type} (prim : CryptoPrimitives) (st : State S)
           let sp := st.packetSpace space
           if lk.discarded || sp.discarded then
             flushCryptoQueue prim st rest actions
+          else if !st.heldSends.isEmpty then
+            .ok ({ st with pendingCrypto := queue }, actions)
           else
             match lk.send with
             | none => .ok ({ st with pendingCrypto := queue }, actions)
             | some _ =>
                 if h : sp.cryptoSendOffset < 2 ^ 62 then
                   let frame : Frame := .crypto ⟨sp.cryptoSendOffset, h⟩ data
-                  match State.assembleDatagram prim st space [frame] with
-                  | .error .invalidState =>
-                      .ok ({ st with pendingCrypto := queue }, actions)
+                  match State.assembleDatagramBlocked prim st space [frame] with
                   | .error e => .error e
-                  | .ok (st', datagram) =>
+                  | .ok (.error .congestion) =>
+                      .ok ({ st with pendingCrypto := queue }, actions)
+                  | .ok (.error .antiAmplification) =>
+                      let held : HeldSend :=
+                        { space := space
+                          frames := [frame]
+                          cryptoLevel := some level
+                          cryptoLength := data.length }
+                      .ok ({ st with
+                              pendingCrypto := rest
+                              heldSends := st.heldSends ++ [held] }, actions)
+                  | .ok (.ok (st', datagram)) =>
                       let sp' := st'.packetSpace space
                       let st'' :=
                         st'.withPacketSpace space
@@ -281,12 +309,11 @@ def abortHandshakeSession {S : Type} (handshake : Handshake S) (st : State S) : 
 
 /-- Close a connection state with a mapped error code and transport-error source. -/
 def closeWithCode {S : Type} (st : State S) (code : Nat) : State S :=
-  { st with
-      status := .closed
-      closeInfo :=
-        some { errorCode := code, frameType := none, reason := [], source := .transportError }
-      pendingCrypto := []
-      pendingStreamActions := [] }
+  State.enterClosed st
+    { errorCode := code
+      frameType := none
+      reason := []
+      source := .transportError }
 
 /-- Abort the handshake session and close the connection with a handshake-processing failure's
 mapped close code. -/

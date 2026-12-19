@@ -1519,7 +1519,7 @@ private def streamFrameRoundtripCases : List CheckCase :=
   , checkEq "write/frame-binds-offset-data" (some true)
       (writeStepCheck? stO? write1Res? sid1 abcd false)
   , checkEq "write/header-and-pn" (some true) write1HeaderOk?
-  , checkEq "write/pre-pn" (some 0)
+  , checkEq "write/pre-pn" (some 1)
       (stO?.map (fun st => st.applicationSpace.nextPacketNumber))
   , checkEq "write/post-pn-relation" (some true) write1PnRel?
   , checkEq "write/dcid-peer-active" (some clientScid)
@@ -2018,7 +2018,13 @@ private def framePacketSpaceLegalityCases : List CheckCase :=
   let appNewCidPost? := stateOf? appNewCidRes?
   let appRetireCidRes? := appRef? [retireCidFrame]
   let appRetireCidPost? := stateOf? appRetireCidRes?
+  let closeTransportFrame : Frame := .connectionClose (v 2 (by decide)) (v 0 (by decide)) pB
+  let peerAppClose : CloseInfo :=
+    { errorCode := 2, frameType := none, reason := pB, source := .peer }
+  let peerTransportClose : CloseInfo :=
+    { errorCode := 2, frameType := some 0, reason := pB, source := .peer }
   let appCloseAppRes? := appRef? [closeAppFrame]
+  let appCloseRes? := appRef? [closeTransportFrame]
   let appServerDoneRes? := appRef? [Frame.handshakeDone]
   let appClientDoneRes? := receiveFromServer? stC? 0 [Frame.handshakeDone]
   let appClientDonePost? := stateOf? appClientDoneRes?
@@ -2287,8 +2293,24 @@ private def framePacketSpaceLegalityCases : List CheckCase :=
           (ackOnlyActionsOk? stS? appRetireCidPost? appRetireCidRes?)
       , checkEq "app/connection-close-app/never-invalid-frame" (some true)
           (neverInvalidFrame? appCloseAppRes?)
-      , checkEq "app/connection-close-app/unsupported" (some true)
-          (refuseResult? appCloseAppRes? .unsupportedFeature)
+      , checkEq "app/connection-close-app/ok" (some true)
+          (appCloseAppRes?.map okFlag)
+      , checkEq "app/connection-close-app/status-closed" (some Status.closed)
+          ((stateOf? appCloseAppRes?).map (fun st => st.status))
+      , checkEq "app/connection-close-app/close-info" (some (some peerAppClose))
+          ((stateOf? appCloseAppRes?).map (fun st => st.closeInfo))
+      , checkEq "app/connection-close-app/actions"
+          (some [Action.connectionClosed peerAppClose])
+          (actionsOf? appCloseAppRes?)
+      , checkEq "app/connection-close/ok" (some true)
+          (appCloseRes?.map okFlag)
+      , checkEq "app/connection-close/status-closed" (some Status.closed)
+          ((stateOf? appCloseRes?).map (fun st => st.status))
+      , checkEq "app/connection-close/close-info" (some (some peerTransportClose))
+          ((stateOf? appCloseRes?).map (fun st => st.closeInfo))
+      , checkEq "app/connection-close/actions"
+          (some [Action.connectionClosed peerTransportClose])
+          (actionsOf? appCloseRes?)
       , checkEq "app/server-handshake-done/never-invalid-frame" (some true)
           (neverInvalidFrame? appServerDoneRes?)
       , checkEq "app/server-handshake-done/invalid-state" (some true)

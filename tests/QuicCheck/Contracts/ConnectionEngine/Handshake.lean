@@ -739,8 +739,22 @@ private def handshakeCreateCases : List CheckCase :=
   let serverRes := createResult serverConfig serverScript
   let serverSt? := resultState? serverRes
   let serverActions? := resultActions? serverRes
-  let sd? := datagramAt? serverActions? 0
-  let sparsed := parseLongFrom? (initialKeys? .server) 0 sd?
+  let rawRelease? := rawInitial? initialClientKeys dcid clientScid 0 [Frame.padding]
+  let releaseRes? :=
+    match serverSt?, rawRelease? with
+    | some st, some bs =>
+        some (step testPrimitives (scriptedHandshake serverScript) t1 st
+          (.receiveDatagram bs))
+    | _, _ => none
+  let releaseSt? := releaseRes?.bind resultState?
+  let releaseActions? := releaseRes?.bind resultActions?
+  let releasedD? := datagramAt? releaseActions? 0
+  let releasedParsed := parseLongFrom? (initialKeys? .server) 0 releasedD?
+  let releaseSingleSendOk? :=
+    releaseRes?.map (fun r =>
+      match r with
+      | .ok (_, [.sendDatagram _]) => true
+      | _ => false)
   [ checkEq "create/client/ok" (some true) (some (okFlag res))
   , checkEq "create/client/actions-single-send"
       (some true)
@@ -836,19 +850,42 @@ private def handshakeCreateCases : List CheckCase :=
            st.bytesSent == d0.length + d1.length + d2.length
        | _, _, _, _ => false)
   , checkEq "server/ok" (some true) (some (okFlag serverRes))
-  , checkEq "server/actions-single-send" (some true)
-      (serverActions?.map (fun acts => acts.length == 1 && allSendDatagrams acts))
-  , checkEq "server/datagram-length" (some 1200) (sd?.map (fun bs => bs.length))
+  , checkEq "server/create-actions-empty" (some true)
+      (serverActions?.map (fun acts => acts == []))
+  , checkEq "server/create-bytes-sent-zero" (some 0)
+      (fieldOfState? serverSt? (fun st => st.bytesSent))
+  , checkEq "server/create-next-pn-zero" (some 0)
+      (fieldOfState? serverSt? (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "server/create-send-offset-zero" (some 0)
+      (fieldOfState? serverSt? (fun st => st.initialSpace.cryptoSendOffset))
+  , checkEq "server/release-actions-single-send" (some true)
+      releaseSingleSendOk?
+  , checkEq "server/datagram-length" (some 1200) (releasedD?.map (fun bs => bs.length))
   , checkEq "server/header-type" (some .initial)
-      (sparsed.map (fun p => p.header.headerType))
+      (releasedParsed.map (fun p => p.header.headerType))
   , checkEq "server/dcid" (some dcid)
-      (sparsed.map (fun p => p.header.dcid))
+      (releasedParsed.map (fun p => p.header.dcid))
   , checkEq "server/scid" (some serverScid)
-      (sparsed.map (fun p => p.header.scid))
+      (releasedParsed.map (fun p => p.header.scid))
+  , checkEq "server/full-pn" (some 0)
+      (releasedParsed.map (fun p => p.fullPn))
+  , checkEq "server/rest-empty" (some ([] : Bytes))
+      (releasedParsed.map (fun p => p.rest))
   , checkEq "server/frames" true
-      (match sparsed with
+      (match releasedParsed with
        | some p => paddingFramesOk p.frames p.plaintext [Frame.crypto off0 serverHello]
        | none => false)
+  , checkEq "server/release-bytes-sent" (some 1200)
+      (fieldOfState? releaseSt? (fun st => st.bytesSent))
+  , checkEq "server/release-next-pn" (some 1)
+      (fieldOfState? releaseSt? (fun st => st.initialSpace.nextPacketNumber))
+  , checkEq "server/release-send-offset" (some serverHello.length)
+      (fieldOfState? releaseSt? (fun st => st.initialSpace.cryptoSendOffset))
+  , checkEq "server/release-bytes-received"
+      (rawRelease?.map (fun bs => bs.length))
+      (fieldOfState? releaseSt? (fun st => st.bytesReceived))
+  , checkEq "server/release-last-activity" (some t1)
+      (fieldOfState? releaseSt? (fun st => st.lastActivity))
   , checkEq "server/session-started" (some true)
       (serverSt?.map (fun st => st.session.isSome))
   , checkEq "start-refuse/alert"
@@ -896,12 +933,16 @@ private def handshakeExchangeCases : List CheckCase :=
   let sd1? := datagramAt? serverActions? 1
   let sd2? := datagramAt? serverActions? 2
   let sd3? := datagramAt? serverActions? 3
+  let sd4? := datagramAt? serverActions? 4
   let sp0 := parseLongFrom? (initialKeys? .server) 0 sd0?
   let sp1 := parseLongFrom? (derivedKeys? .aes128Gcm hsSecretServer) 0 sd1?
   let sp2 := parseShortFrom? (derivedKeys? .aes128Gcm appSecretServer) clientScid.length 0 sd2?
-  let sp3 := parseLongFrom? (initialKeys? .server) 0 sd3?
+  let sp3 := parseShortFrom? (derivedKeys? .aes128Gcm appSecretServer) clientScid.length 0 sd3?
+  let sp4 := parseLongFrom? (initialKeys? .server) 1 sd4?
+  let expectedAction3? :=
+    rawShort (derivedKeys .aes128Gcm appSecretServer) clientScid 1 [Frame.handshakeDone]
   let serverAckActionOk :=
-    ackActionAtOk serverActions? 3 (initialKeys? .server) false serverSt1?
+    ackActionAtOk serverActions? 4 (initialKeys? .server) false serverSt1?
       .initial t1 1 clientScid serverScid
   let serverInitialSentOk :=
     match fieldOfState? serverSt1? (fun st => st.initialSpace.recovery.sent), sd0? with
@@ -930,12 +971,18 @@ private def handshakeExchangeCases : List CheckCase :=
     | _, _ => none
   let serverAppSentOk :=
     match fieldOfState? serverSt1? (fun st =>
-        (st.applicationSpace.recovery.sent, st.applicationSpace.sentFrames)), sd2? with
-    | some (sent, sf), some d2 =>
-        some (sent == [{ packetNumber := 0, sentAt := t1, size := d2.length,
-                         ackEliciting := true }]
-          && sf == [{ packetNumber := 0, frames := [Frame.crypto off0 sApp] }])
-    | _, _ => none
+        (st.applicationSpace.recovery.sent, st.applicationSpace.sentFrames)),
+        sd2?, sd3? with
+    | some (sent, sf), some d2, some d3 =>
+        some (sent ==
+              [{ packetNumber := 0, sentAt := t1, size := d2.length,
+                 ackEliciting := true },
+               { packetNumber := 1, sentAt := t1, size := d3.length,
+                 ackEliciting := true }]
+          && sf ==
+              [{ packetNumber := 0, frames := [Frame.crypto off0 sApp] },
+               { packetNumber := 1, frames := [Frame.handshakeDone] }])
+    | _, _, _ => none
   let serverTpOk :=
     match fieldOfState? serverSt1? (fun st => st.peerTransportParameters) with
     | some (some tp) => tp == validClientTp
@@ -1066,8 +1113,8 @@ private def handshakeExchangeCases : List CheckCase :=
     | _, _ => none
   let failSt1? := failRes?.bind resultState?
   [ checkEq "server/ok" (some true) (serverRes?.map okFlag)
-  , checkEq "server/actions-four-send" (some true)
-      (serverActions?.map (fun acts => acts.length == 4 && allSendDatagrams acts))
+  , checkEq "server/actions-five-send" (some true)
+      (serverActions?.map (fun acts => acts.length == 5 && allSendDatagrams acts))
   , checkEq "server/fed-log" (some [(.plaintext, clientHelloM)])
       (fedOfState? serverSt1?)
   , checkEq "server/peer-initial-scid" (some clientScid)
@@ -1140,18 +1187,31 @@ private def handshakeExchangeCases : List CheckCase :=
       (match sp2 with
        | some p => paddingFramesOk p.frames p.plaintext [Frame.crypto off0 sApp]
        | none => false)
-  , checkEq "server/action3-length" (some 1200) (sd3?.map (fun bs => bs.length))
-  , checkEq "server/action3-header" (some (LongHeaderType.initial, 1))
-      (sp3.map (fun p => (p.header.headerType, p.fullPn)))
+  , checkEq "server/action3-length" true
+      (match sd3?, expectedAction3? with
+       | some d3, some expected =>
+           decide (d3.length < 1200) && d3.length == expected.length
+       | _, _ => false)
   , checkEq "server/action3-dcid" (some clientScid)
       (sp3.map (fun p => p.header.dcid))
-  , checkEq "server/action3-scid" (some serverScid)
-      (sp3.map (fun p => p.header.scid))
+  , checkEq "server/action3-full-pn" (some 1)
+      (sp3.map (fun p => p.fullPn))
   , checkEq "server/action3-frames" true
-      (match serverSt1?, sp3 with
+      (match sp3 with
+       | some p => paddingFramesOk p.frames p.plaintext [Frame.handshakeDone]
+       | none => false)
+  , checkEq "server/action4-length" (some 1200) (sd4?.map (fun bs => bs.length))
+  , checkEq "server/action4-header" (some (LongHeaderType.initial, 1))
+      (sp4.map (fun p => (p.header.headerType, p.fullPn)))
+  , checkEq "server/action4-dcid" (some clientScid)
+      (sp4.map (fun p => p.header.dcid))
+  , checkEq "server/action4-scid" (some serverScid)
+      (sp4.map (fun p => p.header.scid))
+  , checkEq "server/action4-frames" true
+      (match serverSt1?, sp4 with
        | some st, some p => ackFramesMatch? st .initial t1 p.plaintext p.frames
        | _, _ => false)
-  , checkEq "server/action3-valid" true serverAckActionOk
+  , checkEq "server/action4-valid" true serverAckActionOk
   , checkEq "server/initial-send-offset" (some sInit.length)
       (fieldOfState? serverSt1? (fun st => st.initialSpace.cryptoSendOffset))
   , checkEq "server/handshake-send-offset" (some sHs.length)
@@ -1171,7 +1231,7 @@ private def handshakeExchangeCases : List CheckCase :=
   , checkEq "server/application-recovery-sent" (some true) serverAppSentOk
   , checkEq "server/handshake-next-pn" (some 1)
       (fieldOfState? serverSt1? (fun st => st.handshakeSpace.nextPacketNumber))
-  , checkEq "server/application-next-pn" (some 1)
+  , checkEq "server/application-next-pn" (some 2)
       (fieldOfState? serverSt1? (fun st => st.applicationSpace.nextPacketNumber))
   , checkEq "client/ok" (some true) (clientRes?.map okFlag)
   , checkEq "client/create-action-single" (some true)
