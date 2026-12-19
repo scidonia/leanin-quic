@@ -2,6 +2,7 @@ import Quic.Connection.Engine.Packet
 import Quic.Connection.Engine.Handshake
 import Quic.Connection.Engine.Ids
 import Quic.Connection.Engine.Recovery
+import Quic.Connection.Engine.Streams
 
 /-!
 # Connection-engine construction and step dispatch
@@ -17,12 +18,34 @@ start with peer address validation incomplete for recovery-PTO reset rules.
 `step` absorbs datagrams and timer expiries. Received datagrams are parsed packet by packet so a
 packet that installs new traffic keys makes the following coalesced packet decryptable; each
 packet updates ACK ranges, reassembles CRYPTO, applies CRYPTO, ACK, ACK_ECN, HANDSHAKE_DONE,
-NEW_CONNECTION_ID, and RETIRE_CONNECTION_ID frames, runs per-space recovery on received ACKs
-with the peer's ACK delay exponent, and then newly contiguous CRYPTO bytes are fed once per
-level to the handshake session with the matching TLS phase. Keys are installed, transport
-parameters and ALPN are validated on completion, peer ACK-delay parameters are applied to the
-spaces, and CRYPTO responses, requeued lost frames, and an ACK frame for each space that
-received an ack-eliciting packet are assembled into datagram actions for that explicit time.
+NEW_CONNECTION_ID, RETIRE_CONNECTION_ID, and stream and flow-control frames (STREAM,
+RESET_STREAM, STOP_SENDING, MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS, DATA_BLOCKED,
+STREAM_DATA_BLOCKED, STREAMS_BLOCKED), runs per-space recovery on received ACKs with the peer's
+ACK delay exponent, and then newly contiguous CRYPTO bytes are fed once per level to the
+handshake session with the matching TLS phase. Keys are installed, transport parameters and
+ALPN are validated on completion (applying the peer's stream and flow limits to the stream
+table), peer ACK-delay parameters are applied to the spaces, and CRYPTO responses, requeued
+lost frames, stream response frames, and an ACK frame for each space that received an
+ack-eliciting packet are assembled into datagram actions for that explicit time. Stream actions
+from received frames are delivered before those datagram actions.
+
+Before frame dispatch, each frame is checked against the RFC 9000 §12.4 packet-space table:
+application-space-only frames (STREAM, RESET_STREAM, STOP_SENDING, MAX_DATA, MAX_STREAM_DATA,
+MAX_STREAMS, DATA_BLOCKED, STREAM_DATA_BLOCKED, STREAMS_BLOCKED, NEW_CONNECTION_ID,
+RETIRE_CONNECTION_ID, CONNECTION_CLOSE with the application error code, and HANDSHAKE_DONE) are
+refused with `.codec .invalidFrame` when they arrive in an Initial or Handshake packet, leaving
+state and actions unchanged and running no handler. PADDING, PING, ACK, ACK_ECN, CRYPTO, and
+CONNECTION_CLOSE are permitted in all three spaces, so automatic ACK emission and CRYPTO
+handshake processing are unchanged for legal packets. Frame decode errors retain precedence
+over the space refusal, and the §14.1 short-Initial discard occurs before frame application.
+
+Stream events are handled in the application packet-number space: opening a local stream and
+accepting a queued peer stream yield a `streamAccepted` action; writes, finishes, resets, and
+stop-sending requests assemble STREAM, RESET_STREAM, or STOP_SENDING frames and refuse without
+changing state when 1-RTT send keys are unavailable or the congestion window blocks the send;
+reads deliver `streamData` actions and replenish receive flow credit with `MAX_STREAM_DATA` and
+`MAX_DATA` updates when application send keys are available. Stream events for absent streams
+refuse with `streamNotFound`; other stream and flow-control refusals map to `ConnectionError.stream`.
 A timer expiry runs loss or PTO handling for spaces whose recovery deadline elapsed, resends
 requeued frames or a PING probe, and returns the next timer deadline as an `armTimer` action.
 A datagram shorter than 1200 bytes that carries an Initial packet is discarded once it decodes
@@ -205,34 +228,95 @@ def applyReceivedAck {S : Type} (state : State S) (space : PacketNumberSpace) (n
       | .error e => .error (.recovery e)
       | .ok (sp', _outcome) => .ok (state.withPacketSpace space sp')
 
-/-- Apply one received frame at explicit time `now`. PADDING and PING are accepted, CRYPTO data
-is reassembled into the space's receive buffer, HANDSHAKE_DONE updates handshake confirmation,
-NEW_CONNECTION_ID and RETIRE_CONNECTION_ID update peer/local connection-ID state with typed
-refusals, ACK and ACK_ECN frames decode and advance per-space recovery, and frames without an
-implemented handler are refused with `unsupportedFeature`. -/
+/-- Apply one received stream or flow-control frame to the stream table, queue any response
+frames in the application packet-number space for sending, and append stream actions to the
+state's pending stream actions for delivery when the packet finishes. -/
+def applyStreamFrameToState {S : Type} (state : State S) (frame : Frame) :
+    Except ConnectionError (State S) :=
+  match StreamTable.receiveFrame state.streams frame with
+  | .error e => .error (.stream e)
+  | .ok (streams', outFrames, outActions) =>
+      let st1 := { state with streams := streams' }
+      let st2 :=
+        if outFrames.isEmpty then
+          st1
+        else
+          let sp := st1.applicationSpace
+          st1.withPacketSpace .application
+            { sp with retransmitFrames := sp.retransmitFrames ++ outFrames }
+      .ok { st2 with
+             pendingStreamActions := st2.pendingStreamActions ++ outActions }
+
+/-- Refuse frames that RFC 9000 §12.4 permits only in 1-RTT (application-space) packets when they
+appear in an Initial or Handshake packet, returning `.codec .invalidFrame` with no state or
+action change. PADDING, PING, ACK, ACK_ECN, CRYPTO, and CONNECTION_CLOSE (0x1c) are permitted in
+all three spaces, and the unhandled NEW_TOKEN, PATH_CHALLENGE, and PATH_RESPONSE frames keep
+their existing `unsupportedFeature` refusal in every space. -/
+private def frameSpaceRefusal (space : PacketNumberSpace) (frame : Frame) :
+    Option ConnectionError :=
+  match space with
+  | .application => none
+  | .initial | .handshake =>
+      match frame with
+      | .stream _ _ _ _ => some (.codec .invalidFrame)
+      | .resetStream _ _ _ => some (.codec .invalidFrame)
+      | .stopSending _ _ => some (.codec .invalidFrame)
+      | .maxData _ => some (.codec .invalidFrame)
+      | .maxStreamData _ _ => some (.codec .invalidFrame)
+      | .maxStreams _ _ => some (.codec .invalidFrame)
+      | .dataBlocked _ => some (.codec .invalidFrame)
+      | .streamDataBlocked _ _ => some (.codec .invalidFrame)
+      | .streamsBlocked _ _ => some (.codec .invalidFrame)
+      | .newConnectionId _ _ _ _ => some (.codec .invalidFrame)
+      | .retireConnectionId _ => some (.codec .invalidFrame)
+      | .connectionCloseApp _ _ => some (.codec .invalidFrame)
+      | .handshakeDone => some (.codec .invalidFrame)
+      | _ => none
+
+/-- Apply one received frame at explicit time `now`. Before dispatch, a frame is checked against
+the RFC 9000 §12.4 packet-space table: application-space-only frames in an Initial or Handshake
+packet are refused with `.codec .invalidFrame`, leaving the state unchanged and producing no
+actions. PADDING and PING are accepted, CRYPTO data is reassembled into the space's receive
+buffer, HANDSHAKE_DONE updates handshake confirmation, NEW_CONNECTION_ID and
+RETIRE_CONNECTION_ID update peer/local connection-ID state with typed refusals, ACK and ACK_ECN
+frames decode and advance per-space recovery, stream and flow-control frames update the stream
+table (queueing response frames in the application space and stream actions for delivery), and
+frames without an implemented handler are refused with `unsupportedFeature`. -/
 def applyReceivedFrameAt {S : Type} (now : Time) (state : State S)
     (space : PacketNumberSpace) (frame : Frame) : Except ConnectionError (State S) :=
-  match frame with
-  | .padding => .ok state
-  | .ping => .ok state
-  | .crypto offset data =>
-      let sp := state.packetSpace space
-      match sp.cryptoRecv.receiveData offset.value data false with
-      | .error e => .error (.stream e)
-      | .ok recv' =>
-          .ok (state.withPacketSpace space { sp with cryptoRecv := recv' })
-  | .handshakeDone => applyHandshakeDone state
-  | .newConnectionId sequenceNumber retirePriorTo cid resetToken =>
-      applyNewConnectionIdFrame state sequenceNumber.value retirePriorTo.value cid resetToken
-  | .retireConnectionId sequenceNumber =>
-      applyRetireConnectionIdFrame state sequenceNumber.value
-  | .ack largestAcked ackDelay firstAckRange ranges =>
-      applyReceivedAck state space now largestAcked.value ackDelay.value firstAckRange.value
-        (ranges.map (fun pair => (pair.1.value, pair.2.value)))
-  | .ackEcn largestAcked ackDelay firstAckRange ranges _ect0 _ect1 _ecnCe =>
-      applyReceivedAck state space now largestAcked.value ackDelay.value firstAckRange.value
-        (ranges.map (fun pair => (pair.1.value, pair.2.value)))
-  | _ => .error .unsupportedFeature
+  match frameSpaceRefusal space frame with
+  | some e => .error e
+  | none =>
+      match frame with
+      | .padding => .ok state
+      | .ping => .ok state
+      | .crypto offset data =>
+          let sp := state.packetSpace space
+          match sp.cryptoRecv.receiveData offset.value data false with
+          | .error e => .error (.stream e)
+          | .ok recv' =>
+              .ok (state.withPacketSpace space { sp with cryptoRecv := recv' })
+      | .handshakeDone => applyHandshakeDone state
+      | .newConnectionId sequenceNumber retirePriorTo cid resetToken =>
+          applyNewConnectionIdFrame state sequenceNumber.value retirePriorTo.value cid resetToken
+      | .retireConnectionId sequenceNumber =>
+          applyRetireConnectionIdFrame state sequenceNumber.value
+      | .ack largestAcked ackDelay firstAckRange ranges =>
+          applyReceivedAck state space now largestAcked.value ackDelay.value firstAckRange.value
+            (ranges.map (fun pair => (pair.1.value, pair.2.value)))
+      | .ackEcn largestAcked ackDelay firstAckRange ranges _ect0 _ect1 _ecnCe =>
+          applyReceivedAck state space now largestAcked.value ackDelay.value firstAckRange.value
+            (ranges.map (fun pair => (pair.1.value, pair.2.value)))
+      | .stream _ _ _ _ => applyStreamFrameToState state frame
+      | .resetStream _ _ _ => applyStreamFrameToState state frame
+      | .stopSending _ _ => applyStreamFrameToState state frame
+      | .maxData _ => applyStreamFrameToState state frame
+      | .maxStreamData _ _ => applyStreamFrameToState state frame
+      | .maxStreams _ _ => applyStreamFrameToState state frame
+      | .dataBlocked _ => applyStreamFrameToState state frame
+      | .streamDataBlocked _ _ => applyStreamFrameToState state frame
+      | .streamsBlocked _ _ => applyStreamFrameToState state frame
+      | _ => .error .unsupportedFeature
 
 /-- Apply one received frame using the state's recorded current time as the ACK processing
 time. -/
@@ -405,14 +489,19 @@ def applyOnePacket {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S
   match applyDecodedPacket state now pkt with
   | .error e => .error e
   | .ok stApplied =>
-      match driveHandshakeLevels prim handshake tlsConfig stApplied with
+      let pending := stApplied.pendingStreamActions
+      let stApplied0 := { stApplied with pendingStreamActions := [] }
+      match driveHandshakeLevels prim handshake tlsConfig stApplied0 with
       | .error failure =>
-          .ok (closeOnHandshakeFailure handshake stApplied failure, [])
+          .ok (closeOnHandshakeFailure handshake stApplied0 failure, [])
       | .ok stFed =>
           let stFedR := refreshRecoveryForPeerParams stFed
           match flushPendingCrypto prim stFedR with
           | .error e => .error e
-          | .ok (stFlushed, acts) => flushAllRetransmits prim now stFlushed acts
+          | .ok (stFlushed, acts) =>
+              match flushAllRetransmits prim now stFlushed acts with
+              | .error e => .error e
+              | .ok (stEnd, datagramActs) => .ok (stEnd, pending ++ datagramActs)
 
 /-- Record that a received packet with ack-eliciting frames requires an ACK in its space. -/
 def noteAckSpace (spaces : List PacketNumberSpace) (pkt : DecodedPacket) :
@@ -481,6 +570,16 @@ def applySpaceTimeout {S : Type} (st : State S) (space : PacketNumberSpace) (now
   else
     let (sp', outcome) := PacketSpace.onTimeout sp now
     (st.withPacketSpace space sp', outcome.probe)
+
+/-- Send `frames` in the application packet-number space at explicit time `now`, using the
+existing 1-RTT packet assembly, congestion admission, and retransmission bookkeeping. A
+connection without usable 1-RTT send keys refuses with `keysUnavailable`; a congestion-blocked
+in-flight send refuses with `invalidState`; both leave the state unchanged. -/
+def sendApplicationFrames {S : Type} (prim : CryptoPrimitives) (now : Time) (st : State S)
+    (frames : List Frame) : Except ConnectionError (State S × List Action) :=
+  match State.assembleDatagram prim { st with currentTime := now } .application frames with
+  | .error e => .error e
+  | .ok (st', datagram) => .ok (st', [.sendDatagram datagram])
 
 /-- Advance the connection state by one event at explicit time `now`. A closed connection
 absorbs datagrams and timer expiries without actions and refuses other events with
@@ -569,7 +668,77 @@ def step {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S) (now : T
           match applyRetireConnectionId state sequence with
           | .error e => .error e
           | .ok st' => .ok (st', [])
-      | _ => .error .unsupportedFeature
+      | .openStream kind =>
+          match StreamTable.openStream state.streams kind with
+          | .error e => .error (.stream e)
+          | .ok (sid, streams') =>
+              .ok ({ state with streams := streams' }, [.streamAccepted sid])
+      | .acceptStream =>
+          match state.streams.acceptQueue with
+          | [] => .ok (state, [])
+          | _ :: _ =>
+              match StreamTable.acceptStream state.streams with
+              | .error e => .error (.stream e)
+              | .ok (sid, streams') =>
+                  .ok ({ state with streams := streams' }, [.streamAccepted sid])
+      | .writeStream sid data fin =>
+          if !state.streams.hasStream sid then
+            .error .streamNotFound
+          else
+            match StreamTable.write state.streams sid data fin with
+            | .error e => .error (.stream e)
+            | .ok (streams', frames) =>
+                sendApplicationFrames prim now { state with streams := streams' } frames
+      | .finishStream sid =>
+          if !state.streams.hasStream sid then
+            .error .streamNotFound
+          else
+            match StreamTable.finish state.streams sid with
+            | .error e => .error (.stream e)
+            | .ok (streams', frames) =>
+                sendApplicationFrames prim now { state with streams := streams' } frames
+      | .resetStream sid code =>
+          if !state.streams.hasStream sid then
+            .error .streamNotFound
+          else
+            match StreamTable.reset state.streams sid code with
+            | .error e => .error (.stream e)
+            | .ok (streams', frames) =>
+                sendApplicationFrames prim now { state with streams := streams' } frames
+      | .stopSending sid code =>
+          if !state.streams.hasStream sid then
+            .error .streamNotFound
+          else
+            match StreamTable.stopSending state.streams sid code with
+            | .error e => .error (.stream e)
+            | .ok (streams', frames) =>
+                sendApplicationFrames prim now { state with streams := streams' } frames
+      | .readStream sid maxBytes =>
+          if !state.streams.hasStream sid then
+            .error .streamNotFound
+          else
+            match StreamTable.read state.streams sid maxBytes with
+            | .error e => .error (.stream e)
+            | .ok (data, fin, streams') =>
+                let base := { state with streams := streams' }
+                let appSendAvailable :=
+                  !base.applicationSpace.discarded && !base.keys.oneRtt.discarded
+                    && base.keys.oneRtt.send.isSome
+                if data.length > 0 && appSendAvailable then
+                  match StreamTable.replenishReadCredit streams' sid data.length with
+                  | .error e => .error (.stream e)
+                  | .ok (streams'', frames) =>
+                      match State.assembleDatagram prim
+                          { base with streams := streams'', currentTime := now } .application
+                          frames with
+                      | .error .invalidState => .ok (base, [.streamData sid data fin])
+                      | .error e => .error e
+                      | .ok (stSent, datagram) =>
+                          .ok (stSent, [.streamData sid data fin, .sendDatagram datagram])
+                else
+                  .ok (base, [.streamData sid data fin])
+      | .close _ _ => .error .unsupportedFeature
+      | .closeApplication _ _ => .error .unsupportedFeature
 
 end Engine
 end Connection

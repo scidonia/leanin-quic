@@ -1,5 +1,6 @@
 import Quic.Connection.Engine.Types
 import Quic.Connection.Engine.Packet
+import Quic.Connection.Engine.Streams
 
 /-!
 # Connection-engine handshake driving
@@ -14,10 +15,12 @@ TLS phase; 0-RTT phases remain refused by the binding.
 Completion data is validated with `decodePeerTransportParameters` (inside `Tls.processEvents`)
 and role-aware `validateTransportParameters` using the peer's Initial Source Connection ID,
 the client's original Destination Connection ID, and any Retry Source Connection ID, with ALPN
-checked by `Tls.processEvents`. Transport-parameter, TLS, alert, and ALPN refusals map to QUIC
-close codes (`transportParameterCloseCode`, `Tls.closeErrorCode`) and close the connection state
-with `CloseSource.transportError`. The server also confirms the handshake on completion; the
-client confirms on receipt of `HANDSHAKE_DONE`.
+checked by `Tls.processEvents`. Accepted peer transport parameters also update the stream
+table's peer-granted send credit, per-stream send limits, and connection send limit.
+Transport-parameter, TLS, alert, and ALPN refusals map to QUIC close codes
+(`transportParameterCloseCode`, `Tls.closeErrorCode`) and close the connection state with
+`CloseSource.transportError`. The server also confirms the handshake on completion; the client
+confirms on receipt of `HANDSHAKE_DONE`.
 -/
 
 namespace Quic
@@ -124,6 +127,7 @@ def foldHandshakeEvents {S : Type} (prim : CryptoPrimitives) (tlsConfig : TlsCon
                       handshakeComplete := true
                       handshakeConfirmed := confirmed
                       status := status'
+                      streams := StreamTable.applyPeerTransportParameters st2.streams tp'
                       keyUpdate :=
                         { st2.keyUpdate with
                             confirmed := st2.keyUpdate.confirmed || confirmed } }
@@ -281,7 +285,8 @@ def closeWithCode {S : Type} (st : State S) (code : Nat) : State S :=
       status := .closed
       closeInfo :=
         some { errorCode := code, frameType := none, reason := [], source := .transportError }
-      pendingCrypto := [] }
+      pendingCrypto := []
+      pendingStreamActions := [] }
 
 /-- Abort the handshake session and close the connection with a handshake-processing failure's
 mapped close code. -/

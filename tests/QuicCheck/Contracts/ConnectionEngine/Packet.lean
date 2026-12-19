@@ -700,7 +700,7 @@ def keysSpacesCases : List CheckCase :=
           RecoveryState.sentBytes st.initialSpace.recovery.sent)))
   , checkEq "initial/accepted-sent-frames" (some ([] : List SentPacketFrames))
       (fieldOf acceptedAfter (fun st => st.initialSpace.sentFrames))
-  , checkEq "open-event/open-stream" (some (.error .unsupportedFeature))
+  , checkEq "open-event/open-stream-credit-refused" (some (.error (.stream .streamLimitExceeded)))
       (stepFrom .server t0 (.openStream .bidi))
   , checkEq "open-event/close" (some (.error .unsupportedFeature))
       (stepFrom .server t0 (.close 0 []))
@@ -724,7 +724,7 @@ def keysSpacesCases : List CheckCase :=
         st.localConnectionIds.entries.filter (fun e => e.sequence == 0)))
       (issueState?.map (fun st =>
         st.localConnectionIds.entries.filter (fun e => e.sequence == 0)))
-  , checkEq "open-event/read-stream" (some (.error .unsupportedFeature))
+  , checkEq "open-event/read-absent-stream" (some (.error .streamNotFound))
       (stepFrom .server t1 (.readStream sid0 0))
   ]
 
@@ -1585,8 +1585,9 @@ def coalescedCases : List CheckCase :=
 
 /-- Closed-state absorption and timer handling: timer expiry leaves open state unchanged;
 a closed connection absorbs datagrams and timers without state change or actions and refuses
-application events with `connectionClosed`; open-state non-datagram events are refused with
-`unsupportedFeature` beside an accepted datagram control. -/
+application events with `connectionClosed`; open-state stream open without peer credit is
+refused with `.stream .streamLimitExceeded`, open-state `.close` is refused with
+`unsupportedFeature`, and a valid datagram is accepted as the open-state control. -/
 def closedTimerCases : List CheckCase :=
   let validInitial := validClientInitial?
   let openState := serverState?
@@ -1653,7 +1654,7 @@ def closedTimerCases : List CheckCase :=
       closedTimer
   , checkEq "closed/open-stream-refused" (some (.error .connectionClosed))
       closedOpenEvent
-  , checkEq "control/open/open-stream-unsupported" (some (.error .unsupportedFeature))
+  , checkEq "control/open/open-stream-credit-refused" (some (.error (.stream .streamLimitExceeded)))
       openOpenEvent
   , checkBool "control/open/datagram-accepted" openDatagramAfter.isSome
   , checkEq "control/open/initial-next-pn" (some 1)

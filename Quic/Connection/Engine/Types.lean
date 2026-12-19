@@ -233,6 +233,8 @@ structure StreamEntry where
   recv : RecvData
   readOffset : Nat := 0
   finSeen : Bool := false
+  /-- Whether the receive side's FIN was already delivered to the application by `read`. -/
+  finDelivered : Bool := false
   finalSize : Option Nat := none
   resetCode : Option Varint := none
   stopSendingCode : Option Varint := none
@@ -254,6 +256,13 @@ structure StreamTable where
   localBidiLocalLimit : Nat := 0
   localBidiRemoteLimit : Nat := 0
   localUniLimit : Nat := 0
+  /-- Peer-granted per-stream send limits applied from the peer's transport parameters:
+  `initial_max_stream_data_bidi_local` for peer-initiated bidirectional streams,
+  `initial_max_stream_data_bidi_remote` for locally initiated bidirectional streams, and
+  `initial_max_stream_data_uni` for locally initiated unidirectional streams. -/
+  peerBidiLocalDataLimit : Nat := 0
+  peerBidiRemoteDataLimit : Nat := 0
+  peerUniDataLimit : Nat := 0
   entries : List StreamEntry := []
   acceptQueue : List StreamId := []
   sendFlow : FlowTable
@@ -394,44 +403,6 @@ instance (m : ConnectionIds) : Decidable (connectionIdsStructuralWellFormed m) :
   unfold connectionIdsStructuralWellFormed
   infer_instance
 
-/-- Complete pure connection state for a handshake session type `S`. -/
-structure State (S : Type) where
-  config : Config
-  status : Status := .handshaking
-  localConnectionIds : ConnectionIds
-  peerConnectionIds : List ConnectionIdEntry := []
-  activeDcid : Bytes := []
-  originalDcid : Bytes := []
-  peerInitialScid : Bytes := []
-  retrySourceCid : Option Bytes := none
-  initialSpace : PacketSpace
-  handshakeSpace : PacketSpace
-  applicationSpace : PacketSpace
-  keys : KeyTable
-  session : Option S := none
-  peerTransportParameters : Option TransportParameters := none
-  selectedAlpn : Option Bytes := none
-  handshakeComplete : Bool := false
-  handshakeConfirmed : Bool := false
-  streams : StreamTable
-  bytesReceived : Nat := 0
-  bytesSent : Nat := 0
-  peerAddressValidated : Bool := true
-  lastActivity : Time := 0
-  idleDeadline : Option Time := none
-  /-- Explicit time of the event currently being processed, used as the send timestamp when
-  packets are assembled. Zero at construction. -/
-  currentTime : Time := 0
-  closeInfo : Option CloseInfo := none
-  keyUpdate : KeyUpdateState :=
-    { confirmed := false, updatesInitiated := 0, currentPhaseAcknowledged := false }
-  integrity : Option IntegrityState := none
-  initialCryptoFed : Nat := 0
-  handshakeCryptoFed : Nat := 0
-  applicationCryptoFed : Nat := 0
-  pendingCrypto : List (EncryptionLevel × Bytes) := []
-  deriving Repr, DecidableEq, BEq
-
 /-- Connection-engine events: received datagrams, timer expiries, application stream and
 connection-ID requests, and connection close requests. -/
 inductive Event where
@@ -460,6 +431,47 @@ inductive Action where
   | streamReset (sid : StreamId) (code : Varint)
   | streamStopped (sid : StreamId) (code : Varint)
   | connectionClosed (info : CloseInfo)
+  deriving Repr, DecidableEq, BEq
+
+/-- Complete pure connection state for a handshake session type `S`. -/
+structure State (S : Type) where
+  config : Config
+  status : Status := .handshaking
+  localConnectionIds : ConnectionIds
+  peerConnectionIds : List ConnectionIdEntry := []
+  activeDcid : Bytes := []
+  originalDcid : Bytes := []
+  peerInitialScid : Bytes := []
+  retrySourceCid : Option Bytes := none
+  initialSpace : PacketSpace
+  handshakeSpace : PacketSpace
+  applicationSpace : PacketSpace
+  keys : KeyTable
+  session : Option S := none
+  peerTransportParameters : Option TransportParameters := none
+  selectedAlpn : Option Bytes := none
+  handshakeComplete : Bool := false
+  handshakeConfirmed : Bool := false
+  streams : StreamTable
+  /-- Stream events produced while processing received frames, drained into the step's action
+  list when the packet finishes. -/
+  pendingStreamActions : List Action := []
+  bytesReceived : Nat := 0
+  bytesSent : Nat := 0
+  peerAddressValidated : Bool := true
+  lastActivity : Time := 0
+  idleDeadline : Option Time := none
+  /-- Explicit time of the event currently being processed, used as the send timestamp when
+  packets are assembled. Zero at construction. -/
+  currentTime : Time := 0
+  closeInfo : Option CloseInfo := none
+  keyUpdate : KeyUpdateState :=
+    { confirmed := false, updatesInitiated := 0, currentPhaseAcknowledged := false }
+  integrity : Option IntegrityState := none
+  initialCryptoFed : Nat := 0
+  handshakeCryptoFed : Nat := 0
+  applicationCryptoFed : Nat := 0
+  pendingCrypto : List (EncryptionLevel × Bytes) := []
   deriving Repr, DecidableEq, BEq
 
 /-- Earliest of two optional deadlines. -/
