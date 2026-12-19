@@ -666,13 +666,13 @@ prerequisites are in place; the carrier needs `sc-tls-lean#19` merged and tagged
 
 ## 12. Milestone 4 runtime adapters and carrier
 
-Milestone 3 delivered the pure connection engine. Milestone 4 adds the first runtime package
-boundary while keeping the `Quic` library FFI-free: the delivered concrete crypto primitive
-adapter (`packages/quic-crypto`) and the planned LeanIn UDP carrier (`packages/quic-leanin`).
-Each is designed as a separate Lake package under `packages/` pinning a published sibling
-release (`sc-crypto-ffi` v0.2.0; LeanIn at least v0.24.0, pinned to v0.26.0). The concrete TLS
-adapter and a real end-to-end loopback connection wait for `sc-tls-lean#19` to be merged and
-tagged; HTTP/3 stays in `sc-http-lean`.
+Milestone 3 delivered the pure connection engine. Milestone 4 adds the runtime package
+boundaries while keeping the `Quic` library FFI-free: the concrete crypto primitive adapter
+(`packages/quic-crypto`), the LeanIn UDP carrier (`packages/quic-leanin`), and the concrete TLS
+adapter (`packages/quic-tls`). Each is a separate Lake package under `packages/` pinning a
+published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.26.0; `sc-tls-lean` v0.8.0). A real
+end-to-end loopback connection driver follows once the adapter packages land; HTTP/3 stays in
+`sc-http-lean`.
 
 - **CR — Crypto FFI adapter (delivered).** `packages/quic-crypto` requires the root `quic`
   package from `../..` and pins `sc-crypto-ffi` v0.2.0 (git
@@ -694,16 +694,25 @@ tagged; HTTP/3 stays in `sc-http-lean`.
   (241 groups, 8011 cases). AES-256-GCM is on the package raw surface only; the pure `Quic`
   library remains FFI-free with AES-128-GCM and ChaCha20-Poly1305, and Retry (Appendix A.4)
   stays deferred.
+
 - **CA — LeanIn UDP carrier (planned, not yet built).** `packages/quic-leanin` is planned to
   run the pure connection engine over `Udp.PinnedClient` on a LeanIn carrier lane with explicit
   `Runtime.Clock` timers, datagram receive/send, connection demux, and stream handles exposing
   `read`/`write`/`flush`/`close` plus finish/reset/stopSending. Loopback UDP checks will inject
   deterministic fake handshake and crypto seams and cover timer, close, and error behavior.
 
-CR and CA are independent: CA consumes the pure core's existing `Quic.CryptoPrimitives` and
-`Quic.Handshake` seams, not the CR package. They share only the status documentation. The
-concrete TLS adapter and the real loopback connection driver follow once a `sc-tls-lean` release
-tag includes `Tls.Handshake`.
+- **TA — TLS adapter (planned).** `packages/quic-tls` is planned to expose a concrete
+  `Quic.Handshake` backed by `sc-tls-lean` v0.8.0's `Tls.Handshake`: phase-tagged handshake
+  message feed/drain, per-direction traffic secrets with negotiated cipher suite, the opaque
+  `quic_transport_parameters` (`0x39`) slot, alerts and verification failures mapped to
+  `Quic.Tls` binding errors and CRYPTO_ERROR close codes, `KeyUpdate` refusal, and the
+  SHA-256 suite allowlist. `quic-tls-check` will exercise it against the independent scripted
+  OpenSSL peer and pinned behavior contracts, with the pure `Quic` library remaining FFI-free.
+
+CR, CA, and TA are independent: CA consumes the pure core's existing `Quic.CryptoPrimitives` and
+`Quic.Handshake` seams, not the CR package; TA consumes the pure `Quic.Handshake`/`Quic.Tls`
+seam and the published `sc-tls-lean` tag, not another item's package. They share only the status
+documentation. The real loopback connection driver follows once the adapter packages land.
 
 ```json
 {
@@ -713,7 +722,7 @@ tag includes `Tls.Handshake`.
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
-  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && lake exe quic-check && (test ! -f packages/quic-crypto/lakefile.lean || (cd packages/quic-crypto && lake build && lake exe quic-crypto-check)) && (test ! -f packages/quic-leanin/lakefile.lean || (cd packages/quic-leanin && lake build && lake exe quic-leanin-check))'",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && lake exe quic-check && (test ! -f packages/quic-crypto/lakefile.lean || (cd packages/quic-crypto && lake build && lake exe quic-crypto-check)) && (test ! -f packages/quic-leanin/lakefile.lean || (cd packages/quic-leanin && lake build && lake exe quic-leanin-check)) && (test ! -f packages/quic-tls/lakefile.lean || (cd packages/quic-tls && lake build && lake exe quic-tls-check))'",
   "items": [
     {
       "id": "CR",
@@ -762,6 +771,30 @@ tag includes `Tls.Handshake`.
         "root lake build and quic-check remain green with no LeanIn import in the pure Quic library"
       ],
       "commit": "carrier: add LeanIn UDP carrier"
+    },
+    {
+      "id": "TA",
+      "title": "TLS adapter",
+      "outcome": "The packages/quic-tls package exposes a concrete Quic.Handshake backed by sc-tls-lean v0.8.0's Tls.Handshake — phase-tagged handshake message feed/drain, per-direction traffic secrets with negotiated cipher suite, the opaque quic_transport_parameters (0x39) slot, alerts and verification failures mapped to Quic.Tls binding errors and CRYPTO_ERROR close codes, KeyUpdate refusal, and the SHA-256 suite allowlist — with quic-tls-check vectors, independent peer exchanges, and pinned behavior contracts green; the pure Quic library remains FFI-free.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/quic-tls/",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "README.md, AGENTS.md and ROADMAP.md are shared with CR and CA; package directories are separate and prose regions are merged with three-way apply and re-gated.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/ta-tls-adapter",
+      "evidence": [
+        "quic-tls-check vectors and independent-peer handshake exchanges against sc-tls-lean v0.8.0",
+        "pinned behavior contracts for the Quic.Handshake adapter boundary including alerts, transport parameters, suites, and KeyUpdate refusal",
+        "clean package lake build and lake exe quic-tls-check",
+        "root lake build and quic-check remain green with no FFI import in the pure Quic library"
+      ],
+      "commit": "tls: add sc-tls-lean handshake adapter"
     }
   ]
 }
