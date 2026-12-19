@@ -240,3 +240,252 @@ package with the adapter package present.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && out=$(lake exe quic-tls-check) && printf "%s\n" "$out" && printf "%s\n" "$out" | grep -q "^ok   contract/tls-map4 "'
   ```
+
+### TADP1
+
+- **Actor**: package consumer driving `QuicTls.adapter` through the `quic-tls-check --group
+  contract/tls-adp1` executable group, started by the peer runner with `QUIC_TLS_CA` and no peer
+  connected.
+- **Boundary**: public `QuicTls.Adapter`/`QuicTls.adapter` operations `start`, `drain`, `feed`,
+  `abort`, and `free` with `QuicTls.Config`; observed through the executable exit status and the
+  `ok   contract/tls-adp1 (` output line.
+- **Observable outcome**: invalid configurations return `.error (.binding
+  .cipherSuiteNotAllowed)` for an empty suite offer or `[.aes256GcmSha384]` and
+  `.error (.binding .alpnNotNegotiated)` for an empty ALPN offer before any native session is
+  opened; a valid client configuration (`host = "localhost"`, `caFile = some (QUIC_TLS_CA)`,
+  ALPN `["h3"]`, default suites, nonempty local transport parameters) returns a session with a
+  nonempty initial event list where every event is `.output .plaintext bytes`, the concatenated
+  plaintext parses as TLSHandshake messages with declared lengths exactly consuming the bytes,
+  the first message type is 1 (ClientHello), the first byte is not the TLS record content byte
+  `0x16`, and no secret or complete event appears; a no-input `adapter.drain` returns `.ok []`;
+  feeding `.application` bytes on the fresh session returns `.error (.native (.refused
+  .handshake none))` with `closeCode = none` and `toTlsError = none` and leaves the session
+  usable for `abort` returning `.ok []` and `free`; a valid control start after the refusals
+  succeeds with the same ClientHello properties.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && bash tests/peer-exchange.sh --group contract/tls-adp1'
+  ```
+
+### TADP2
+
+- **Actor**: package consumer driving `QuicTls.adapter` through the `quic-tls-check --group
+  contract/tls-adp2` executable group, started by the peer runner with `QUIC_TLS_CA` and no
+  peer connected.
+- **Boundary**: public `QuicTls.adapter` lifecycle operations `start`, `abort`, `free`, `feed`,
+  and `drain` over the upstream `Tls.Handshake.Session` capability; observed through the
+  executable exit status and the `ok   contract/tls-adp2 (` output line.
+- **Observable outcome**: a same-run control session starts and yields nonempty ClientHello
+  events; an abort-target session starts, `adapter.abort` returns `.ok []`, a subsequent
+  `adapter.feed` and `adapter.drain` each throw an `IO.Error` naming the native feed/drive
+  operation and the aborted state, `adapter.free` twice succeeds without error, and
+  `adapter.drain` after free throws an `IO.Error` naming the native drive operation and the
+  freed state; eight fresh start/abort/free cycles complete without error; a fresh control
+  session starts and aborts cleanly after the free checks.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && bash tests/peer-exchange.sh --group contract/tls-adp2'
+  ```
+
+### TPEER1
+
+- **Actor**: package consumer driving `QuicTls.adapter` as a client through the
+  `quic-tls-check --group contract/tls-peer1` executable group against the independent OpenSSL
+  QUIC-TLS fixture server started by `tests/peer-exchange.sh` with runtime-generated credentials
+  under a temporary directory.
+- **Boundary**: public `QuicTls.adapter` `start`/`feed`/`drain`/`free` exchanging phase-tagged
+  handshake message bytes with the independent peer over loopback TCP framing; peer reports are
+  read over the same connection and bound through `QUIC_TLS_CA` and `QUIC_TLS_PEER_PORT`.
+- **Observable outcome**: the handshake completes with no refusal and exactly one `.complete`
+  event; `selectedAlpn` equals the exact UTF-8 bytes `"h3"` reported by the peer's selected ALPN
+  and present in its parsed ClientHello offer; `peerTransportParameters` equals the peer's
+  reported nonempty extension-0x39 payload; the peer reports the client extension-0x39 payload
+  present and equal to the encoded local transport parameters; every output chunk has no record
+  header (`0x15`/`0x16`) and concatenated per-phase outputs parse as TLSHandshake messages with
+  declared lengths exactly consuming the bytes; the driver's parsed `(phase,type,length)`
+  stream, per-phase output bytes, and `rx_frame_ok` equal the peer's independently parsed
+  received message stream; no `.complete` is emitted before the peer's Finished message has been
+  fed; `adapter.free` succeeds.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && bash tests/peer-exchange.sh --group contract/tls-peer1'
+  ```
+
+### TPEER2
+
+- **Actor**: package consumer driving `QuicTls.adapter` as a server through the
+  `quic-tls-check --group contract/tls-peer2` executable group against the independent OpenSSL
+  QUIC-TLS fixture client started by `tests/peer-exchange.sh` with runtime-generated credentials
+  under a temporary directory.
+- **Boundary**: public `QuicTls.adapter` server-role `start`/`feed`/`drain`/`free` with
+  `QuicTls.Config.binding.role = .server`, `serverCertFile`/`serverKeyFile` from
+  `QUIC_TLS_SERVER_CERT`/`QUIC_TLS_SERVER_KEY`, `caFile = QUIC_TLS_CA`, ALPN `["h3","h2"]`,
+  default suites, and nonempty local transport parameters; observed through
+  `QUIC_TLS_PEER_PORT`.
+- **Observable outcome**: the server handshake completes with exactly one `.complete` whose
+  `selectedAlpn` equals the server's first configured preference `"h3"` offered by the peer
+  client (which offers `["h2","h3"]` and reports `"h3"` selected) and whose
+  `peerTransportParameters` equals the peer client's reported nonempty extension-0x39 payload;
+  the fixture client reports its server certificate present and verified against the temporary
+  CA and its client certificate presented, and the server completes after verifying that client
+  certificate against `QUIC_TLS_CA`; phase-tagged server output chunks parse as TLSHandshake
+  messages with exact declared lengths and match the peer client's independently parsed
+  received message stream and per-phase bytes; no `.complete` is emitted before the peer's
+  Finished message has been fed; `adapter.free` succeeds.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && bash tests/peer-exchange.sh --group contract/tls-peer2'
+  ```
+
+### TPEER3
+
+- **Actor**: package consumer driving `QuicTls.adapter` as a client through the
+  `quic-tls-check --group contract/tls-peer3` executable group against an independent fixture
+  server that writes an OpenSSL keylog at `QUIC_TLS_KEYLOG`.
+- **Boundary**: public `QuicTls.adapter` drained `.secret` events and the peer keylog file for
+  the same handshake; observed through `QUIC_TLS_CA`, `QUIC_TLS_PEER_PORT`, and
+  `QUIC_TLS_KEYLOG`.
+- **Observable outcome**: drained secret events include handshake and application phases for
+  both directions (`clientToServer` maps to `.client`, `serverToClient` to `.server`); every
+  secret event carries the negotiated SHA-256 suite matching the peer's reported negotiated
+  suite and 32-byte secret length; each secret's raw bytes equal byte-for-byte the peer keylog
+  entry for the corresponding label (`CLIENT_HANDSHAKE_TRAFFIC_SECRET`,
+  `SERVER_HANDSHAKE_TRAFFIC_SECRET`, `CLIENT_TRAFFIC_SECRET_0`, `SERVER_TRAFFIC_SECRET_0`);
+  no secret from an unnegotiated suite is emitted; the same-run keylog control contains all
+  four labels with 32-byte entries.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && bash tests/peer-exchange.sh --group contract/tls-peer3'
+  ```
+
+### TPEER4
+
+- **Actor**: package consumer driving `QuicTls.adapter` as a client through the
+  `quic-tls-check --group contract/tls-peer4` executable group against independent fixture
+  servers reporting parsed ClientHello suite offers and negotiated suites.
+- **Boundary**: public `QuicTls.adapter` with default and explicit offered-suite
+  `QuicTls.Config`, observed through the peer's parsed ClientHello and negotiated suite and the
+  adapter's completion/secret events; local disallowed-suite refusal at `start`.
+- **Observable outcome**: the default-suite session presents exactly `[0x1301, 0x1303]`
+  (`TLS_AES_128_GCM_SHA256`, `TLS_CHACHA20_POLY1305_SHA256` in order), negotiates the peer's
+  reported `aes128GcmSha256`, and its drained secret events carry that suite; the explicit
+  `[.chacha20Poly1305Sha256]` session presents exactly `[0x1303]`, negotiates the peer's
+  `chacha20Poly1305Sha256`, and its drained secret events carry that suite; a config offering
+  `[.aes256GcmSha384]` returns `.error (.binding .cipherSuiteNotAllowed)` from `start` with the
+  control peer reporting no subject messages or bytes; a valid control session after the
+  refusal completes with the peer reporting its ClientHello.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && bash tests/peer-exchange.sh --group contract/tls-peer4'
+  ```
+
+### TPEER5
+
+- **Actor**: package consumer driving `QuicTls.adapter` as a client through the
+  `quic-tls-check --group contract/tls-peer5` executable group against three independent
+  fixture servers: nonempty extension-0x39 payload, present-empty payload, and stripped
+  extension 0x39 with a valid recomputed Finished.
+- **Boundary**: public `QuicTls.adapter` config local transport-parameters encoding, completion
+  `peerTransportParameters`, and `Quic.decodePeerTransportParameters`; fixture peer's parsed
+  client extension 0x39 and reported own payload.
+- **Observable outcome**: nonempty run: the peer reports the client extension 0x39 present with
+  exact nonempty payload bytes equal to the encoded local transport parameters and sends a
+  nonempty extension-0x39 payload; the adapter emits exactly one `.complete` with
+  `peerTransportParameters = some` equal to the peer's reported payload; present-empty run:
+  empty local transport parameters map to present-empty (`some []`), the peer reports both
+  extensions present with length 0, and completion carries
+  `peerTransportParameters = some []`; absent run: the peer reports `ext_present=0`, ALPN
+  present, and recomputed valid CertificateVerify/Finished; completion carries
+  `peerTransportParameters = none` and `Quic.decodePeerTransportParameters none` returns
+  `.error .missingTransportParametersExtension`; the three same-run runs distinguish absent,
+  present-empty, and nonempty payloads through the same client path.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && bash tests/peer-exchange.sh --group contract/tls-peer5'
+  ```
+
+### TVFY1
+
+- **Actor**: package consumer driving `QuicTls.adapter` as a client through the
+  `quic-tls-check --group contract/tls-vfy1` executable group against an untrusted-CA peer and
+  a trusted-CA control peer, with the runner's independent reference-client alert capture.
+- **Boundary**: public `QuicTls.adapter` refusal result, `QuicTls.Error.toTlsError`,
+  `toHandshakeError`, `closeCode`, drained events, and `QUIC_TLS_REF_ALERT_UNTRUSTED` from the
+  reference-client run against the same untrusted peer configuration.
+- **Observable outcome**: the untrusted run returns `.error (.binding (.handshake (.alert
+  a)))` where `a` equals the reference-client captured alert, with matching `toTlsError`,
+  `toHandshakeError`, and `closeCode = some (0x100 + a)`; no `.complete` is emitted; every
+  drained output chunk parses as TLSHandshake messages with no alert or record-header bytes; the
+  trusted control completes with exactly one `.complete`, nonempty valid output chunks, and
+  peer-reported received messages.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && bash tests/peer-exchange.sh --group contract/tls-vfy1'
+  ```
+
+### TVFY2
+
+- **Actor**: package consumer driving `QuicTls.adapter` as a client through the
+  `quic-tls-check --group contract/tls-vfy2` executable group against a localhost-SAN peer with
+  matching and mismatching host configurations, with the runner's independent reference-client
+  alert capture for the mismatch.
+- **Boundary**: public `QuicTls.adapter` refusal result and projections, drained events, and
+  `QUIC_TLS_REF_ALERT_HOSTNAME` from the reference-client run against the same peer.
+- **Observable outcome**: the matching-host run (`host = "localhost"`) completes with one
+  `.complete`, nonempty valid output chunks, and peer-reported received messages; the
+  mismatched-host run (`host = "other.example"`) returns `.error (.binding (.handshake (.alert
+  a)))` with `a` equal to the reference-client captured alert,
+  `toHandshakeError = some (.alert a)`, and `closeCode = some (0x100 + a)`; no completion event
+  is emitted; drained output parses as valid TLSHandshake messages only with no alert or
+  record-header bytes.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && bash tests/peer-exchange.sh --group contract/tls-vfy2'
+  ```
+
+### TVFY3
+
+- **Actor**: package consumer driving `QuicTls.adapter` as a client through the
+  `quic-tls-check --group contract/tls-vfy3` executable group against a TLS 1.2 downgrade
+  fixture peer and a TLS 1.3 control peer, with the runner's independent reference-client
+  observation for the downgrade peer.
+- **Boundary**: public `QuicTls.adapter` refusal result and projections, drained events, and
+  `QUIC_TLS_REF_ALERT_TLS12` (a decimal alert code or `none`) from the reference-client run
+  against the downgrade peer.
+- **Observable outcome**: the TLS 1.3 control completes with one `.complete` and nonempty valid
+  output chunks; the TLS 1.2 downgrade run is refused with no `.complete` event: an alert-carrying
+  refusal is `.error (.binding (.handshake (.alert a)))` with `closeCode = some (0x100 + a)` and
+  `a` matching the reference alert when the reference client captured one, while an alert-less
+  refusal remains `.error (.native (.refused .protocolVersion none))` with `toTlsError = none`,
+  `toHandshakeError = none`, and `closeCode = none`; drained output contains only valid
+  TLSHandshake messages with no alert or record-header bytes.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && bash tests/peer-exchange.sh --group contract/tls-vfy3'
+  ```
+
+### TKUPD1
+
+- **Actor**: package consumer driving `QuicTls.adapter` through the
+  `quic-tls-check --group contract/tls-kupd1` executable group after a completed client
+  handshake against independent fixture peers that inject post-handshake bytes on request.
+- **Boundary**: public `QuicTls.adapter.feed` at `.application` phase, returned `QuicTls.Error`
+  projections (`toHandshakeError`, `closeCode`), terminal session lifecycle, and peer-injected
+  raw TLS handshake message bytes; observed through `QUIC_TLS_PEER_PORT_KU_WHOLE`,
+  `QUIC_TLS_PEER_PORT_KU_SPLIT`, and `QUIC_TLS_PEER_PORT_KU_CONTROL`.
+- **Observable outcome**: for a fresh completed session and peer connection per split: the
+  whole, split-inside-header, and concatenated NewSessionTicket+KeyUpdate streams return
+  `.error (.binding (.handshake .keyUpdate))` with `toHandshakeError = some .keyUpdate`,
+  `toTlsError = some (.handshake .keyUpdate)`, and `closeCode = some 0x010a`, and the session is
+  terminal (`feed` and `drain` afterward throw operation-naming `IO.Error`); the header-body
+  split feeds the 4-byte header `[0x18,0x00,0x00,0x01]` first and returns `.error (.binding
+  (.handshake (.alert 10)))` with `toHandshakeError = some (.alert 10)`, `toTlsError = some
+  (.handshake (.alert 10))`, and `closeCode = some 0x010a`, the session is terminal, and the
+  following body feed throws an operation-naming `IO.Error`; no `.complete` is emitted again;
+  four non-KeyUpdate control sessions feed a type-4 NewSessionTicket whose body contains byte 24
+  at the same splits and never return `.keyUpdate` (clean processing or `.native` refusal),
+  with the injected message stream parsed to verify the observed bytes.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && bash tests/peer-exchange.sh --group contract/tls-kupd1'
+  ```
