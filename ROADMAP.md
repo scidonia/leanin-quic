@@ -646,107 +646,88 @@ The concrete `sc-tls-lean` session adapter/driver, crypto FFI adapter, LeanIn ca
 (`packages/quic-leanin`) and HTTP/3 follow once their runtime prerequisites are in place; the
 carrier needs `sc-tls-lean#19` merged and tagged.
 
+## 12. Milestone 4 runtime adapters and carrier
+
+Milestone 3 delivered the pure connection engine. Milestone 4 adds the first runtime package
+boundary while keeping the `Quic` library FFI-free: the concrete crypto primitive adapter and
+the LeanIn UDP carrier. Both are separate Lake packages under `packages/` and pin published
+sibling releases (`sc-crypto-ffi` v0.2.0; LeanIn at least v0.24.0, pinned to v0.26.0). The
+concrete TLS adapter and a real end-to-end loopback connection wait for `sc-tls-lean#19` to be
+merged and tagged; HTTP/3 stays in `sc-http-lean`.
+
+- **CR — Crypto FFI adapter.** `packages/quic-crypto` implements the core
+  `Quic.CryptoPrimitives` interface over `sc-crypto-ffi` v0.2.0: HKDF extract/expand and
+  labeled expansion, AES-128/256-GCM and ChaCha20-Poly1305 seal/open, AES-ECB and ChaCha20
+  header-protection blocks, and OS random bytes. RFC 9001 Appendix A, malformed-input, and
+  limit checks run through `quic-crypto-check`; the pure `Quic` library remains FFI-free.
+- **CA — LeanIn UDP carrier.** `packages/quic-leanin` runs the pure connection engine over
+  `Udp.PinnedClient` on a LeanIn carrier lane with explicit `Runtime.Clock` timers, datagram
+  receive/send, connection demux, and stream handles exposing `read`/`write`/`flush`/`close`
+  plus finish/reset/stopSending. Loopback UDP checks inject deterministic fake handshake and
+  crypto seams and cover timer, close, and error behavior.
+
+CR and CA are independent and can land concurrently: CA consumes the pure core's existing
+`Quic.CryptoPrimitives` and `Quic.Handshake` seams, not the CR package. They share only the
+status documentation. The concrete TLS adapter and the real loopback connection driver follow
+once a `sc-tls-lean` release tag includes `Tls.Handshake`.
+
 ```json
 {
   "version": 2,
-  "collector": "dag/m3-connection",
-  "base": "7885575498829d3efc42d99a74cc7d2c26cc80c6",
+  "collector": "dag/m4-runtime",
+  "base": "9c481357b0b7ecedd4cb01d60de9807d735a739a",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
-  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && lake exe quic-check'",
-  "interfaces": [
-    {
-      "id": "TP",
-      "name": "Transport-parameter model and validation",
-      "owner": "PA",
-      "surface": [
-        "Quic/TransportParams.lean",
-        "Quic/Connection/Params.lean",
-        "Quic/Proof/TransportParams.lean",
-        "Quic/Proof/ConnectionParams.lean"
-      ]
-    }
-  ],
-  "settlements": [
-    {
-      "interface": "TP",
-      "commit": "ec7643b17a52550a9f49d95e64648494a5bbcc8b"
-    }
-  ],
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && lake exe quic-check && (test ! -f packages/quic-crypto/lakefile.lean || (cd packages/quic-crypto && lake build && lake exe quic-crypto-check)) && (test ! -f packages/quic-leanin/lakefile.lean || (cd packages/quic-leanin && lake build && lake exe quic-leanin-check))'",
   "items": [
     {
-      "id": "PA",
-      "title": "PreferredAddress codec repair",
-      "outcome": "The transport-parameter model includes the RFC 9000 §18.2 16-byte stateless reset token in PreferredAddress, encodes it after the connection ID, decodes the required trailing 16 bytes exactly, and rejects malformed forms through typed errors; transport-parameter and connection-parameter vectors, behavior contracts, and kernel-checked invariants pass with allowed axioms.",
+      "id": "CR",
+      "title": "Crypto FFI adapter",
+      "outcome": "The packages/quic-crypto package exposes a concrete Quic.CryptoPrimitives backed by sc-crypto-ffi v0.2.0 — HKDF extract/expand and labeled expansion, AES-128/256-GCM and ChaCha20-Poly1305 seal/open, AES-ECB and ChaCha20 header-protection blocks, and OS random bytes — with RFC 9001 Appendix A, malformed-input, and limit checks green through its quic-crypto-check executable; the pure Quic library remains FFI-free.",
       "dependsOn": [],
       "ownedPaths": [
-        "Quic/TransportParams.lean",
-        "Quic/Connection/Params.lean",
-        "Quic/Proof/TransportParams.lean",
-        "Quic/Proof/ConnectionParams.lean",
-        "tests/QuicCheck/Vectors/TransportParams.lean",
-        "tests/QuicCheck/Vectors/ConnectionParams.lean",
-        "tests/QuicCheck/Contracts/TransportParams.lean",
-        "tests/QuicCheck/Contracts/ConnectionParams.lean",
-        "Quic/Error.lean",
+        "packages/quic-crypto/",
         "README.md",
         "AGENTS.md",
         "ROADMAP.md"
       ],
       "overlap": "advisory",
-      "overlapNote": "Quic/Error.lean, README.md, AGENTS.md and ROADMAP.md are shared with CE; error constructors and prose are separate regions merged with three-way apply and re-gated.",
+      "overlapNote": "README.md, AGENTS.md and ROADMAP.md are shared with CA; package directories are separate and prose regions are merged with three-way apply and re-gated.",
       "profile": "Assurance",
       "workflow": "build-first",
-      "branch": "wi/pa-preferred-address",
+      "branch": "wi/cr-crypto-adapter",
       "evidence": [
-        "RFC 9000 §18.2 preferred_address wire vectors through quic-check with truncated and malformed token cases paired with valid controls",
-        "pinned behavior contracts for preferred_address validation and round-trip through quic-check",
-        "kernel-checked PreferredAddress codec and validation invariants with omp-proof receipts and allowed-axiom reports",
-        "clean lake build and lake exe quic-check"
+        "quic-crypto-check vectors for RFC 9001 Appendix A, HKDF, AEAD, header-protection blocks, random bytes, and malformed/limit cases paired with valid controls",
+        "pinned behavior contracts for the CryptoPrimitives adapter boundary",
+        "clean package lake build and lake exe quic-crypto-check",
+        "root lake build and quic-check remain green with no FFI import in the pure Quic library"
       ],
-      "commit": "wire: complete preferred_address stateless reset token"
+      "commit": "crypto: add OpenSSL FFI adapter"
     },
     {
-      "id": "CE",
-      "title": "Pure connection engine",
-      "outcome": "The pure core provides a deterministic QUIC v1 event/action connection engine over explicit time and the delivered Quic.Handshake/Quic.Tls seam: per-level packet-number spaces and keys, packet assembly and parsing, CRYPTO handshake exchange, transport-parameter and connection-ID handling, ACK/recovery/PTO/NewReno integration, stream multiplexing over the stream core, anti-amplification, close and idle timeout; scripted client/server exchanges against an independent scripted peer pass and kernel-checked engine invariants hold with allowed axioms.",
-      "dependsOn": [
-        "PA"
-      ],
-      "consumes": [
-        "TP"
-      ],
+      "id": "CA",
+      "title": "LeanIn UDP carrier",
+      "outcome": "The packages/quic-leanin package drives the pure Quic.Connection.Engine over Udp.PinnedClient on a LeanIn carrier lane with explicit Runtime.Clock timers, datagram receive/send, connection demux, and stream handles exposing read/write/flush/close plus finish/reset/stopSending; loopback UDP checks with injectable deterministic fake handshake and crypto seams pass and timer, close, and error behavior is covered.",
+      "dependsOn": [],
       "ownedPaths": [
-        "Quic/Connection/Engine.lean",
-        "Quic/Connection/Engine/",
-        "Quic/Connection/Ids.lean",
-        "Quic/Proof/ConnectionEngine.lean",
-        "Quic/Proof/ConnectionEngine/",
-        "tests/QuicCheck/Vectors/ConnectionEngine.lean",
-        "tests/QuicCheck/Vectors/ConnectionEngine/",
-        "tests/QuicCheck/Contracts/ConnectionEngine.lean",
-        "tests/QuicCheck/Contracts/ConnectionEngine/",
-        "Quic.lean",
-        "Quic/Error.lean",
-        "tests/QuicCheck/Vectors.lean",
-        "tests/QuicCheck/Contracts.lean",
+        "packages/quic-leanin/",
         "README.md",
         "AGENTS.md",
         "ROADMAP.md"
       ],
       "overlap": "advisory",
-      "overlapNote": "Quic/Error.lean, README.md, AGENTS.md and ROADMAP.md are shared with PA; error constructors and prose are separate regions merged with three-way apply and re-gated.",
+      "overlapNote": "README.md, AGENTS.md and ROADMAP.md are shared with CR; package directories are separate and prose regions are merged with three-way apply and re-gated.",
       "profile": "Assurance",
       "workflow": "build-first",
-      "branch": "wi/ce-connection-engine",
+      "branch": "wi/ca-leanin-carrier",
       "evidence": [
-        "deterministic scripted client/server handshake and packet-exchange scenarios with explicit time and fake handshake/crypto controls through quic-check",
-        "stream open/accept/read/write/finish/reset/stop-sending, flow-control, ACK/loss/PTO, anti-amplification, close and idle-timeout behavior contracts through quic-check",
-        "kernel-checked connection-engine invariants with omp-proof receipts and allowed-axiom reports",
-        "clean lake build and lake exe quic-check"
+        "quic-leanin-check loopback UDP exchange over pinned LeanIn client with injectable fake handshake and crypto seams and explicit clock/timers",
+        "pinned behavior contracts for stream read/write/flush/close, finish/reset/stopSending, connection demux, close, and error behavior",
+        "clean package lake build and lake exe quic-leanin-check",
+        "root lake build and quic-check remain green with no LeanIn import in the pure Quic library"
       ],
-      "commit": "connection: add pure connection engine"
+      "commit": "carrier: add LeanIn UDP carrier"
     }
   ]
 }
