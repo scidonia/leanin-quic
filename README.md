@@ -42,7 +42,7 @@ supplies a concrete `Quic.CryptoPrimitives` plus raw HKDF, AEAD (AES-128-GCM, AE
 ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and OS random bytes; the pure
 `Quic` library stays FFI-free, and its `CryptoPrimitives` interface maps only AES-128-GCM and
 ChaCha20-Poly1305, with AES-256-GCM on the package raw surface. The LeanIn carrier (Q6,
-`packages/quic-leanin`) is delivered over LeanIn v0.26.0: a client and server carrier on
+`packages/quic-leanin`) is delivered over LeanIn v0.26.1: a client and server carrier on
 owner-pinned UDP endpoints with destination-CID demux, opaque connection and stream handles
 (`read`/`write`/`flush`/`close` plus `finish`/`reset`/`stopSending`), explicit clock timers,
 close, and typed errors, with injectable deterministic fake handshake and crypto seams and a
@@ -89,7 +89,7 @@ behavior contracts (457 cases in 26 groups). The pure `Quic` library and root `l
 remain FFI-free. The package's `packages/quic-crypto/tests/contract-package.sh` and
 `packages/quic-crypto/tests/contract-root-ffi-free.sh` verify its pinned manifest and offline
 bundle provisioning, and the FFI-free root boundary, respectively. The LeanIn carrier is the
-separate `packages/quic-leanin` package (LeanIn v0.26.0 pinned); the package command builds
+separate `packages/quic-leanin` package (LeanIn v0.26.1 pinned); the package command builds
 `QuicLeanin` and runs `quic-leanin-check`, which covers deterministic fake handshake and crypto
 seams plus a loopback UDP exchange. The concrete `sc-tls-lean` session adapter and driver
 (`packages/quic-tls`) and HTTP/3 remain unbuilt and have no package command. See `ROADMAP.md`

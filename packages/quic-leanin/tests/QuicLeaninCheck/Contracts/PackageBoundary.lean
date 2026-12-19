@@ -276,7 +276,7 @@ def packageBoundaryContractGroups : IO (List CheckGroup) := do
           line == "lean_lib Quic" || line.startsWith "lean_lib Quic "
       let rootHasNoLeaninRequirement := !hasLeaninRequirement rootLakefile
       let leaninRequirementControl :=
-        "lean_lib Quic\nrequire leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.26.0\"\n"
+        "lean_lib Quic\nrequire leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.26.1\"\n"
       let leaninRequirementDetectorPositive := hasLeaninRequirement leaninRequirementControl
       let toolchainOk :=
         pkgTool? == some "leanprover/lean4:v4.35.0" && pkgTool? == rootTool?
@@ -290,16 +290,16 @@ def packageBoundaryContractGroups : IO (List CheckGroup) := do
             (hasExactLine pkgLakefile "fixedToolchain := true"),
           checkBool "package lakefile requires quic from ../.."
             (hasExactLine pkgLakefile "require quic from \"../..\""),
-          checkBool "package lakefile requires leanin from git at v0.26.0"
+          checkBool "package lakefile requires leanin from git at v0.26.1"
             (hasExactLine pkgLakefile
-              "require leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.26.0\""),
+              "require leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.26.1\""),
           checkBool "package lakefile declares lean_exe «quic-leanin-check»"
             ((trimmedLinesOf pkgLakefile).any fun line =>
               line.startsWith "lean_exe «quic-leanin-check»"),
           checkBool "lake-manifest.json parses and contains exactly one leanin package entry"
             (manifestPackages?.isSome && leaninEntries.length == 1),
           checkEq "leanin manifest rev equals pinned revision"
-            (some "8e75510b78165c89c7d1f1207c4e1de42dc093f8") leaninRev?,
+            (some "9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87") leaninRev?,
           checkEq "leanin manifest inputRev equals lakefile required tag"
             leaninTag? leaninInputRev?,
           checkEq "quic manifest dir equals lakefile require path"

@@ -40,7 +40,7 @@ pinned `sc-crypto-ffi` v0.2.0) supplies a concrete `Quic.CryptoPrimitives` plus 
 (AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and
 OS random bytes; AES-256-GCM is on the package raw surface only, while the core's
 `CryptoPrimitives` interface maps AES-128-GCM and ChaCha20-Poly1305. The LeanIn carrier (Q6,
-`packages/quic-leanin`) is delivered over LeanIn v0.26.0: client and server carrier on
+`packages/quic-leanin`) is delivered over LeanIn v0.26.1: client and server carrier on
 owner-pinned UDP endpoints, destination-CID demux, opaque connection and stream handles,
 explicit clock timers, close, typed errors, deterministic fake handshake and crypto seams, and a
 loopback UDP check. The concrete `sc-tls-lean` session adapter and driver and HTTP/3 (in
@@ -674,7 +674,7 @@ Milestone 3 delivered the pure connection engine. Milestone 4 adds the runtime p
 boundaries while keeping the `Quic` library FFI-free: the concrete crypto primitive adapter
 (`packages/quic-crypto`), the LeanIn UDP carrier (`packages/quic-leanin`), and the concrete TLS
 adapter (`packages/quic-tls`). Each is a separate Lake package under `packages/` pinning a
-published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.26.0; `sc-tls-lean` v0.8.0). A real
+published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.26.1; `sc-tls-lean` v0.8.0). A real
 end-to-end loopback connection driver follows once the adapter packages land; HTTP/3 stays in
 `sc-http-lean`.
 
@@ -700,8 +700,8 @@ end-to-end loopback connection driver follows once the adapter packages land; HT
   stays deferred.
 
 - **CA — LeanIn UDP carrier (delivered).** `packages/quic-leanin` requires the root `quic`
-  package and pins LeanIn v0.26.0 (git `https://github.com/scidonia/leanin.git`, rev
-  `8e75510b78165c89c7d1f1207c4e1de42dc093f8`). Its `QuicLeanin` package runs the pure connection
+  package and pins LeanIn v0.26.1 (git `https://github.com/scidonia/leanin.git`, rev
+  `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`). Its `QuicLeanin` package runs the pure connection
   engine over `Udp.PinnedClient` on one owner lane with explicit `Runtime.Clock` timers,
   datagram receive/send, destination-CID demux, and opaque connection and stream handles
   exposing `read`/`write`/`flush`/`close` plus `finish`/`reset`/`stopSending`, close, and typed

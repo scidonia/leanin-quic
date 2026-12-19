@@ -31,7 +31,7 @@ which of the two ran.
   pinned manifest, offline fixture bundle, fresh package build and check) and
   `bash packages/quic-crypto/tests/contract-root-ffi-free.sh` (FFI1: root paths unchanged and
   free of FFI imports or `@[extern]`).
-- The LeanIn carrier is a separate package, `packages/quic-leanin` (LeanIn v0.26.0 pinned).
+- The LeanIn carrier is a separate package, `packages/quic-leanin` (LeanIn v0.26.1 pinned).
   Build and check it with
   `nix develop "path:$PWD" -c bash -c 'cd packages/quic-leanin && lake build && lake exe quic-leanin-check'`;
   the executable covers deterministic fake handshake and crypto seams plus a loopback UDP
@@ -81,7 +81,7 @@ which of the two ran.
   AES-ECB/ChaCha20 header-protection blocks and OS random bytes; AES-256-GCM is on the package
   raw surface only, while the core's `CryptoPrimitives` interface maps AES-128-GCM and
   ChaCha20-Poly1305. The LeanIn carrier (Q6, `packages/quic-leanin`) is delivered over LeanIn
-  v0.26.0: a client and server carrier on owner-pinned UDP endpoints with destination-CID demux,
+  v0.26.1: a client and server carrier on owner-pinned UDP endpoints with destination-CID demux,
   opaque connection and stream handles (`read`/`write`/`flush`/`close` plus
   `finish`/`reset`/`stopSending`), explicit clock timers, close, and typed errors, with
   injectable deterministic fake handshake and crypto seams and a loopback UDP check. The
@@ -109,7 +109,7 @@ which of the two ran.
 - `Quic` is the root module; `Quic/` holds the pure protocol core.
 - `packages/` holds separate runtime packages: `packages/quic-crypto` is the delivered crypto FFI
   adapter exposing `QuicCrypto`; `packages/quic-leanin/` is the delivered LeanIn carrier package
-  (LeanIn v0.26.0 pinned): a client and server carrier over `Udp.PinnedClient` on one owner
+  (LeanIn v0.26.1 pinned): a client and server carrier over `Udp.PinnedClient` on one owner
   lane, destination-CID demux, opaque connection and stream handles, explicit clock timers,
   close, and typed errors, with deterministic fake handshake and crypto seams and a loopback
   check under its `tests/`.
