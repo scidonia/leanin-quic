@@ -7,7 +7,7 @@ import Check
 
 Scenario-local hexadecimal decoding, byte-sequence helpers, and exact-value comparisons for
 the `quic-crypto` behavior groups under `check/Contracts/`. Kept independent of the
-vector-check support so the behavior assertions do not depend on coder-owned vector helpers.
+vector-check support so the behavior assertions do not depend on vector-check helpers.
 -/
 
 namespace QuicCryptoCheck
