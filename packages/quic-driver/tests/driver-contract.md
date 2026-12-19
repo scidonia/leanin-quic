@@ -312,6 +312,100 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-isolate1'
   ```
 
+### DRV8
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-refuse1`
+  under `tests/driver-check.sh` with the runtime-generated credential file paths exported in
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.localAddr`, `ServerHandle.acceptConnection`, `ServerHandle.close`,
+  `ConnectionHandle.localAddr`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.waitClosed`, `ConnectionHandle.observation`,
+  `ConnectionHandle.shutdown`, and `DriverError` (`invalidConfiguration`, `engine`,
+  `tls (.native (.refused .setup none))`, `engine .connectionClosed`,
+  `engine .invalidConfiguration`,
+  `engine (.transportParameter (.structurallyInvalid .invalidCidLength))`,
+  `handleClosed`), over real loopback UDP and real TLS 1.3 through `QuicTls.adapter` and
+  `QuicCrypto.primitives` with runtime-generated credentials.
+- **Observable outcome**: `contract/drv-refuse1` contains three cases.
+
+  *Configuration and credential refusals*: `Client.start` with
+  `engineConfig.role := .server` returns exactly
+  `.error (.invalidConfiguration "client engine config role must be .client")`;
+  `Server.start` with `engineConfig.role := .client` returns exactly
+  `.error (.invalidConfiguration "server engine config role must be .server")`;
+  `Client.start` and `Server.start` with `engineConfig.maxDatagramSize := 1199` each return
+  exactly `.error (.engine .invalidConfiguration)`; `Server.start` with
+  `localTransportParameters.maxUdpPayloadSize := some (varintOf 1000)` returns exactly
+  `.error (.engine .invalidConfiguration)`; `Server.start` with
+  `localTransportParameters.initialSourceConnectionId := some (List.replicate 21 0xaa)`
+  returns exactly
+  `.error (.engine (.transportParameter (.structurallyInvalid .invalidCidLength)))`; and
+  `Client.start` with credentials carrying the runtime client certificate and
+  `clientKeyFile := none` returns exactly
+  `.error (.tls (.native (.refused .setup none)))` with no fabricated alert or close code.
+  Each refusal is captured against the exact typed `DriverError`, and
+  `HarnessClock.pending == 0` after the refused calls.
+
+  *Mismatched-ALPN client*: the mismatched ALPN list `[0x68, 0x32]` differs from the server's
+  `[0x68, 0x33]`. A real client B is started against a real server with the mismatched ALPN;
+  `Client.start` resolves `.ok` with a handle whose `localAddr` is loopback, and B's
+  `waitEstablished` waiter is spawned. A matching client C with the server ALPN is started to
+  the same server address; `ServerHandle.acceptConnection` resolves `.ok`, both C endpoints'
+  `waitEstablished` resolve `.ok ()`, and C settles confirmed established. Before and after two
+  C `waitEstablished` command-turn barriers, B's observation snapshots are equal and satisfy
+  `status == .handshaking`, `handshakeComplete == false`, `handshakeConfirmed == false`,
+  `closeInfo == none`, `datagramsSent > 0`, `bytesSent > 0`, `datagramsReceived == 0`, and
+  `bytesReceived == 0` (B sent real traffic, received no close frame, and no close code,
+  source, or reason was fabricated). `ConnectionHandle.shutdown` on B resolves `.ok ()` and
+  the spawned B `waitEstablished` task resolves exactly `.error .handleClosed`. Teardown
+  shuts down C server connection and C client and closes the server, resolving `.ok ()` on
+  each, and leaves no harness timers.
+
+  *Peer-rejected handshake*: a client config based on the shared client config carries
+  `engineConfig.localTransportParameters.initialSourceConnectionId := some wrongCid` with
+  `wrongCid := [0xaa, 0xbb, 0xcc, 0xdd]`, distinct from `clientScid`. The server starts on
+  loopback, the client starts `.ok`, and `ServerHandle.acceptConnection` resolves `.ok` with
+  the accepted server connection. The server connection's `waitEstablished` resolves exactly
+  `.error (.engine .connectionClosed)`; its observation reports `status == .closed`,
+  `handshakeComplete == false`, `handshakeConfirmed == false`, and `closeInfo == some
+  { errorCode := 0x08, frameType := none, reason := [], source := .transportError }`
+  constructed with `closeInfoOf .transportError 0x08 []`; and `waitClosed` resolves
+  `.ok ()`. Teardown shuts down the server connection and client and closes the server,
+  resolving `.ok ()` on each, and leaves no harness timers.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-refuse1'
+  ```
+
+### DRV9
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-srvclose1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.localAddr`, `ServerHandle.acceptConnection`, `ServerHandle.close`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.waitClosed`,
+  `ConnectionHandle.shutdown`, and `DriverError.handleClosed`, over real loopback UDP and
+  real TLS 1.3 through `QuicTls.adapter` and `QuicCrypto.primitives` with runtime-generated
+  credentials.
+- **Observable outcome**: `contract/drv-srvclose1` contains one case on a real established
+  loopback client/server pair A. A pending `ServerHandle.acceptConnection` waiter is spawned
+  and made to wait on the server loop across two `ConnectionHandle.waitEstablished`
+  command-turn barriers on `pair.serverConn`; a pending `ConnectionHandle.waitClosed` waiter on
+  `pair.serverConn` is spawned and parked across two further `waitEstablished` command-turn
+  barriers. `ServerHandle.close` resolves `.ok ()`, the pending `acceptConnection` and pending
+  `waitClosed` tasks each resolve exactly `.error .handleClosed`, a later
+  `ServerHandle.acceptConnection` resolves exactly `.error .handleClosed`, a later
+  `ConnectionHandle.waitEstablished` on `pair.serverConn` resolves exactly
+  `.error .handleClosed`, and a second `ServerHandle.close` resolves exactly
+  `.error .handleClosed`. Shutting down client A resolves `.ok ()` and no harness timers
+  remain after teardown. No wall-clock sleep or elapsed-time assertion appears.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-srvclose1'
+  ```
+
 ### PKG1
 
 - **Actor**: repository verifier invoking `bash packages/quic-driver/tests/contract-package.sh`

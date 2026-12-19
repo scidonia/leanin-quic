@@ -6,6 +6,8 @@ import QuicDriverCheck.Contracts.Streams
 import QuicDriverCheck.Contracts.FlowControl
 import QuicDriverCheck.Contracts.ResetStop
 import QuicDriverCheck.Contracts.ServerIsolation
+import QuicDriverCheck.Contracts.Refusals
+import QuicDriverCheck.Contracts.ServerClose
 
 /-!
 # Public-API behavior groups
@@ -20,7 +22,7 @@ open QuicDriverCheck
 
 def groups : List CheckGroup :=
   [ Handshake.group, IdleTimeout.group, Close.group, Streams.group, FlowControl.group,
-    ResetStop.group, ServerIsolation.group ]
+    ResetStop.group, ServerIsolation.group, Refusals.group, ServerClose.group ]
 
 end Contracts
 end QuicDriverCheck
