@@ -1,0 +1,147 @@
+import Quic.Connection.Engine
+import QuicTls
+import LeanIn
+
+/-!
+# Driver public types
+
+Typed driver refusals, TLS credential paths, client and server configuration, connection
+observation, and the bounded-read result shape for the loopback connection driver. No handle
+representation is exposed here: connection and server handles are opaque wrappers declared beside
+their private implementations.
+-/
+
+namespace QuicDriver
+
+/-- Typed failures reported by the driver. Engine refusals preserve the pure engine's
+`Quic.ConnectionError`, transport failures preserve LeanIn's typed `LeanIn.Net.Error`, and TLS
+refusals preserve `QuicTls.Error`. No error carries a connection ID, token, or identity bytes. -/
+inductive DriverError where
+  | engine (cause : Quic.ConnectionError)
+  | transport (cause : LeanIn.Net.Error)
+  | tls (cause : QuicTls.Error)
+  | handleClosed
+  | streamClosed
+  | streamReset (code : Nat)
+  | streamStopped (code : Nat)
+  | invalidConfiguration (reason : String)
+  | endpoint (message : String)
+
+namespace DriverError
+
+private def netErrorText : LeanIn.Net.Error → String
+  | .connect message => s!"connect: {message}"
+  | .dns message => s!"dns: {message}"
+  | .deadline => "deadline"
+  | .cancelled => "cancelled"
+  | .busy => "busy"
+  | .closed => "closed"
+  | .io message => s!"io: {message}"
+
+private def netErrorSame : LeanIn.Net.Error → LeanIn.Net.Error → Bool
+  | .connect a, .connect b => a == b
+  | .dns a, .dns b => a == b
+  | .deadline, .deadline => true
+  | .cancelled, .cancelled => true
+  | .busy, .busy => true
+  | .closed, .closed => true
+  | .io a, .io b => a == b
+  | _, _ => false
+
+instance : BEq DriverError where
+  beq a b :=
+    match a, b with
+    | .engine x, .engine y => x == y
+    | .transport x, .transport y => netErrorSame x y
+    | .tls x, .tls y => x == y
+    | .handleClosed, .handleClosed => true
+    | .streamClosed, .streamClosed => true
+    | .streamReset x, .streamReset y => x == y
+    | .streamStopped x, .streamStopped y => x == y
+    | .invalidConfiguration x, .invalidConfiguration y => x == y
+    | .endpoint x, .endpoint y => x == y
+    | _, _ => false
+
+instance : Repr DriverError where
+  reprPrec e _ :=
+    match e with
+    | .engine cause => s!"DriverError.engine {reprStr cause}"
+    | .transport cause => s!"DriverError.transport ({netErrorText cause})"
+    | .tls cause => s!"DriverError.tls {reprStr cause}"
+    | .handleClosed => "DriverError.handleClosed"
+    | .streamClosed => "DriverError.streamClosed"
+    | .streamReset code => s!"DriverError.streamReset {code}"
+    | .streamStopped code => s!"DriverError.streamStopped {code}"
+    | .invalidConfiguration reason => s!"DriverError.invalidConfiguration {reprStr reason}"
+    | .endpoint message => s!"DriverError.endpoint {reprStr message}"
+
+end DriverError
+
+/-- Caller-selected TLS identity and verification material. `host` names the expected server
+identity for a client; the file fields name certificate and key files used by the native TLS
+handshake. -/
+structure TlsCredentials where
+  host : String := "localhost"
+  caFile : Option String := none
+  clientCertFile : Option String := none
+  clientKeyFile : Option String := none
+  serverCertFile : Option String := none
+  serverKeyFile : Option String := none
+  postHandshakeAuth : Bool := false
+  deriving Repr, DecidableEq, BEq
+
+/-- Configuration for one client connection: the pure engine configuration, the concrete
+cryptographic primitives, the TLS credential paths, the runtime clock used for engine deadlines,
+the remote peer address, and the local bind address used when the driver opens its endpoint. -/
+structure ClientConfig where
+  engineConfig : Quic.Connection.Engine.Config
+  crypto : Quic.CryptoPrimitives
+  credentials : TlsCredentials
+  clock : LeanIn.Runtime.Clock
+  remoteAddr : Std.Net.SocketAddress
+  bindAddr : Std.Net.SocketAddress := LeanIn.Runtime.loopback 0
+
+/-- Deterministic default connection-ID minting: a four-byte server prefix followed by the
+zero-based connection index as a big-endian 32-bit counter. -/
+def defaultMintConnectionId (index : Nat) : Quic.Bytes :=
+  let clamped := index % 4294967296
+  [ 0x73, 0x65, 0x72, 0x76,
+    UInt8.ofNat ((clamped / 16777216) % 256),
+    UInt8.ofNat ((clamped / 65536) % 256),
+    UInt8.ofNat ((clamped / 256) % 256),
+    UInt8.ofNat (clamped % 256) ]
+
+/-- Configuration for one server endpoint: the pure engine template for server connections (its
+role must be `.server`), the concrete cryptographic primitives, the TLS credential paths, the
+runtime clock used for engine deadlines, the local bind address used when the server opens its
+endpoint, and the connection-ID minting function receiving the zero-based server connection
+index. -/
+structure ServerConfig where
+  engineConfig : Quic.Connection.Engine.Config
+  crypto : Quic.CryptoPrimitives
+  credentials : TlsCredentials
+  clock : LeanIn.Runtime.Clock
+  mintConnectionId : Nat → Quic.Bytes := defaultMintConnectionId
+  bindAddr : Std.Net.SocketAddress := LeanIn.Runtime.loopback 0
+
+/-- Read-only observation of one connection's protocol status and driver counters. -/
+structure ConnectionObservation where
+  status : Quic.Connection.Engine.Status := .handshaking
+  handshakeComplete : Bool := false
+  handshakeConfirmed : Bool := false
+  closeInfo : Option Quic.Connection.Engine.CloseInfo := none
+  datagramsSent : Nat := 0
+  datagramsReceived : Nat := 0
+  bytesSent : Nat := 0
+  bytesReceived : Nat := 0
+  deriving Repr, DecidableEq, BEq
+
+/-- The outcome of a bounded stream read: data with an optional FIN marker, or a peer reset or
+stop-sending notification with its application error code. -/
+inductive ReadResult where
+  | data (bytes : Quic.Bytes) (fin : Bool)
+  | reset (code : Nat)
+  | stopped (code : Nat)
+  deriving Repr, DecidableEq, BEq
+
+end QuicDriver

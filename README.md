@@ -1,7 +1,9 @@
 # leanin-quic
 
 A Lean 4 QUIC stack: a runtime-free QUIC protocol core intended to be machine-checked, with a
-LeanIn carrier package at `packages/quic-leanin` that runs it on LeanIn's UDP datagram socket.
+LeanIn carrier package at `packages/quic-leanin` that runs it on LeanIn's UDP datagram socket
+and a loopback connection driver at `packages/quic-driver` that wires the core to the concrete
+crypto and TLS adapters over that carrier.
 
 Status: The pure, FFI-free core delivers the Q1 wire layer (varints, packet numbers, long and
 short packet headers, frames, transport parameters), the Q2 packet-protection layer (crypto
@@ -53,9 +55,37 @@ handshake events, per-direction traffic secrets, the opaque `quic_transport_para
 (0x39) slot, ALPN, and alerts, verification failures and `KeyUpdate` mapped to `Quic.Tls`
 binding errors and close codes; its pure `QuicTls.Config`, mapping, and
 `processNativeEvents` projection feed `Quic.Tls` without exposing a pure `Quic.Handshake`
-value, and the pure `Quic` library stays FFI-free. The real loopback connection driver and
-HTTP/3 (in
-`sc-http-lean`) remain unbuilt and planned; Retry, pure-core AES-256-GCM and
+value, and the pure `Quic` library stays FFI-free. The delivered loopback connection driver
+(`packages/quic-driver`) requires the root `quic` package and the three adapter packages by
+path (`../quic-crypto`, `../quic-leanin`, `../quic-tls`) and pins `sc-crypto-ffi` v0.2.0,
+LeanIn v0.26.1, and `sc-tls-lean` v0.8.0 through its manifest. Its public `QuicDriver` module
+exposes typed `DriverError` (engine, transport, TLS, handle/stream closed, stream reset/stop
+codes, invalid configuration, and endpoint failures), `TlsCredentials`, `ClientConfig`,
+`ServerConfig` (with `defaultMintConnectionId`), `ConnectionObservation`, `ReadResult`, the
+entry points `QuicDriver.Client.start` and `QuicDriver.Server.start`, and opaque
+`ConnectionHandle`, `ServerHandle`, and `StreamHandle` types. Each connection drives a real
+LeanIn owner-pinned UDP endpoint through the pure engine, `QuicCrypto.primitives`, real
+`QuicTls.adapter` TLS 1.3 sessions with caller-selected credentials, and explicit
+`LeanIn.Runtime.Clock` timers; connection handles provide `localAddr`, `observation`,
+`waitEstablished`, `openStream`, `acceptStream`, `close`, `closeApplication`, `waitClosed`,
+and `shutdown`, stream handles support `streamId`, `kind`, `closed`, bounded `read`,
+buffered `write` with `flush` and `finish`, `reset`, `stopSending`, and `close`, and the
+server handle provides destination-CID demultiplexed `acceptConnection`. `quic-driver-check`
+links OpenSSL and libuv (`-lssl -lcrypto -luv`) and runs nine real loopback behavior contract
+groups (22 cases, register `tests/driver-contract.md`) through `tests/driver-check.sh` with
+credentials generated at run time under
+a temporary directory (no committed private keys, no public network): a real loopback
+client/server handshake, idle timeout, connection close, concurrent bidirectional and
+unidirectional streams with bounded reads and FIN, flow control and backpressure, stream
+reset/stop-sending lifecycle, server refusal isolation, configuration and credential refusals
+including mismatched ALPN and a peer-rejected handshake, and closing the server with pending
+accept and close waiters. The package's `packages/quic-driver/tests/contract-package.sh`
+(PKG1) verifies its pinned manifest, tracked offline dependency fixture bundles, and a fresh
+offline loopback build and check, and
+`packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the unchanged,
+FFI-free root `Quic` boundary with root `lake build` and `quic-check` green. HTTP/3 (in
+`sc-http-lean`) and independent OpenSSL QUIC peer interop (`packages/quic-interop`) remain
+unbuilt and planned; Retry, pure-core AES-256-GCM and
 `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and pure-core socket
 behavior remain deferred. The
 `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
@@ -72,6 +102,7 @@ here, the proposed layering, the upstream support needed from `leanin`, `sc-tls-
 | `packages/quic-crypto` | OpenSSL (`-lcrypto`) | concrete `Quic.CryptoPrimitives` adapter over `sc-crypto-ffi` v0.2.0: HKDF-SHA256 extract/expand/labeled expansion, AES-128/256-GCM and ChaCha20-Poly1305 AEAD, AES-ECB and ChaCha20 header-protection blocks, OS random bytes |
 | `packages/quic-tls` | OpenSSL (`-lssl -lcrypto`) | concrete IO TLS 1.3 handshake adapter over `sc-tls-lean` v0.8.0 `Tls.Handshake.Session` (`QuicTls.Adapter`/`adapter`), pure `QuicTls.Config`/mapping and `processNativeEvents` projection into `Quic.Tls`, and loopback exchanges against an independent OpenSSL C peer with runtime-generated temporary credentials |
 | `packages/quic-leanin` | LeanIn | datagram loop over `LeanIn.Net.Udp.PinnedClient`, timers on the runtime clock, connection demux, stream handles |
+| `packages/quic-driver` | OpenSSL (`-lssl -lcrypto`) + LeanIn/libuv (`-luv`) | concrete loopback connection and stream driver (`QuicDriver`) over the pure engine, `QuicCrypto.primitives`, `QuicTls.adapter`, and LeanIn UDP carrier, with real TLS 1.3 loopback checks |
 | `sc-tls-lean` (external) | none | record-free TLS 1.3 handshake session (TLS phases, exported traffic secrets, opaque extension payload, ALPN, alerts) for QUIC (RFC 9001); v0.8.0 is pinned by `packages/quic-tls` |
 | `sc-http-lean` (consumer) | none | HTTP/3 framing and QPACK over the QUIC stream seam; its transport package drives a QUIC connection |
 
@@ -87,6 +118,7 @@ nix develop "path:$PWD" -c lake exe quic-check
 nix develop "path:$PWD" -c bash -c 'cd packages/quic-crypto && lake build && lake exe quic-crypto-check'
 nix develop "path:$PWD" -c bash -c 'cd packages/quic-leanin && lake build && lake exe quic-leanin-check'
 nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && lake exe quic-tls-check'
+nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && lake exe quic-driver-check'
 ```
 
 `lake build` builds the pure `Quic` library, the only default target. `quic-check` is the
@@ -114,6 +146,22 @@ builds the independent OpenSSL QUIC-TLS C peer and drives 12 adapter and peer co
 `packages/quic-tls/tests/contract-package.sh` (PKG1) and
 `packages/quic-tls/tests/contract-root-ffi-free.sh` (FFI1) verify its pinned manifest and
 offline bundle provisioning, and the FFI-free, unchanged root `Quic` boundary with root `lake
-build` and `quic-check` green (241 groups, 8011 cases), respectively. The real loopback
-connection driver and HTTP/3 remain planned. See `ROADMAP.md`
-for the planned layout and `AGENTS.md` for the repository's build and proof decisions.
+build` and `quic-check` green (241 groups, 8011 cases), respectively.
+
+`packages/quic-driver` is a separate Lake package that requires the root `quic` package and
+the three adapter packages by path (`../quic-crypto`, `../quic-leanin`, `../quic-tls`), pins
+`sc-crypto-ffi` v0.2.0, LeanIn v0.26.1, and `sc-tls-lean` v0.8.0 in its manifest, and ships
+three tracked offline dependency fixture bundles under `tests/fixtures/`. Its `lake build`
+compiles the `QuicDriver` library, and `quic-driver-check` links OpenSSL and libuv
+(`-lssl -lcrypto -luv`) and runs nine real loopback behavior contract groups (22 cases)
+through `tests/driver-check.sh` with credentials generated at run time under a temporary
+directory (no committed private keys, no public network): real handshake, idle timeout,
+connection close, concurrent streams, flow control, reset/stop-sending lifecycle, server
+refusal isolation, configuration/credential refusals, and server close with pending waiters.
+The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies its pinned
+manifest, fixture bundles, and a fresh offline package build and check, and
+`packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the unchanged,
+FFI-free root `Quic` boundary with root `lake build` and `quic-check` green. The pure `Quic`
+library and root `lakefile.lean` remain FFI-free. HTTP/3 and independent OpenSSL QUIC peer
+interop remain planned. See `ROADMAP.md` for the planned layout and `AGENTS.md` for the
+repository's build and proof decisions.
