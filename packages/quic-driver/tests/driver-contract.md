@@ -84,6 +84,103 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-close1'
   ```
 
+### DRV4
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-streams1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.observation`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.closeApplication`,
+  `ConnectionHandle.shutdown`, `ServerHandle.close`, `StreamHandle.streamId`,
+  `StreamHandle.kind`, `StreamHandle.closed`, `StreamHandle.write`, `StreamHandle.flush`,
+  `StreamHandle.finish`, `StreamHandle.read`, and `StreamHandle.close`, over real loopback
+  UDP endpoints and real TLS 1.3 through `QuicTls.adapter` and `QuicCrypto.primitives`.
+- **Observable outcome**: `contract/drv-streams1` contains two cases.
+
+  *Concurrent streams*: a client opens a bidirectional and a unidirectional stream and the
+  server opens a bidirectional and a unidirectional stream; each handle's `kind` equals the
+  requested `.bidi`/`.uni` and its `streamId.value % 4` equals the class bits for the
+  initiator and direction (client bidi 0, server bidi 1, client uni 2, server uni 3), with
+  `Quic.StreamId.initiator`/`kind` agreeing and all four identifiers distinct. A buffered
+  `write` leaves the opener's observation unchanged (`datagramsSent`, `bytesSent`, status
+  `.established`) across command turns; `flush` and `finish` deliver the payload, peer
+  `acceptStream` returns the matching `streamId` and expected `kind`, and bounded reads on
+  both bidirectional streams (interleaved) and both unidirectional streams yield `.data`
+  chunks of length at most the bound whose concatenation equals the exact sent payload with a
+  single FIN on the last chunk, followed by `.data [] false` on the next read. A second and
+  third client bidi open have increasing stream indices; local `close` on the second handle
+  resolves `.ok ()`, makes `closed == true`, refuses later `write`, `flush`, `finish`, and
+  `read` with `.error .handleClosed`, is idempotent on a second `close`, sends no additional
+  datagram or bytes, leaves the connection established, and leaves both the sibling stream
+  usable and the peer able to read the closed stream's previously flushed payload and FIN.
+  Teardown resolves `.ok ()` and no harness timers remain.
+
+  *Connection-close propagation*: after a real payload is flushed and read by the peer
+  without FIN, a parked server `read` and the client stream handles follow a client
+  `closeApplication` with exact peer close observation on the server (`status == .closed`,
+  close info `{ errorCode, frameType := none, reason, source := .peer }`); the parked read
+  resolves `.error (.engine .connectionClosed)`, both endpoints' stream handles report
+  `closed == true` and refuse `write`/`flush`/`finish`/`read` with
+  `.error (.engine .connectionClosed)`, and after the client closing drain deadline fires on
+  the harness clock both `waitClosed` waiters resolve `.ok ()`, shutdown and server close
+  resolve `.ok ()`, and no harness timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-streams1'
+  ```
+
+### DRV5
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-flow1` under
+  `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.Client.start` and `QuicDriver.Server.start` with server
+  transport parameters carrying small client-initiated send limits
+  (`initialMaxData`, `initialMaxStreamDataBidiRemote`, `initialMaxStreamsBidi >= 4`,
+  idle 2000 ms), `ServerHandle.acceptConnection`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.observation`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.shutdown`, `ServerHandle.close`,
+  and `StreamHandle.streamId`, `StreamHandle.kind`, `StreamHandle.write`,
+  `StreamHandle.flush`, `StreamHandle.finish`, `StreamHandle.read`, over real loopback UDP
+  endpoints and real TLS 1.3 through `QuicTls.adapter` and `QuicCrypto.primitives`.
+- **Observable outcome**: `contract/drv-flow1` contains two cases whose configured limits
+  are named constants bound into both the server configuration and the refusal assertions.
+
+  *Per-stream limit*: the server is configured with
+  `initialMaxStreamDataBidiRemote == 8` and `initialMaxData == 24`. A client bidi stream's
+  opened `kind` and client-bidi class bits hold; `write`/`flush` of exactly the 8-byte
+  prefix resolves `.ok ()` and the server accepts the matching stream. A further 1-byte
+  `write` followed by `flush` returns exactly `.error (.engine (.stream .flowControlExceeded))`,
+  sends no new datagram or bytes and leaves the connection established, with the attempted
+  length exceeding the configured per-stream limit while remaining within the configured
+  connection credit. The server then reads the exact accepted prefix bytes in bounded chunks;
+  a deterministic bounded command-turn barrier waits until the sender's observation shows at
+  least one newly received datagram and settles across consecutive turns, then a retried
+  `flush` without rewriting resolves `.ok ()` and `finish` sends FIN; the server's bounded
+  reads reconstruct the exact full 9-byte payload once in order with a single FIN on the
+  last chunk and `.data [] false` afterwards. Teardown resolves `.ok ()` and no harness
+  timers remain.
+
+  *Shared connection credit*: the server is configured with `initialMaxData == 12` and
+  `initialMaxStreamDataBidiRemote == 16`. Two client bidi streams have distinct `streamId`s
+  with increasing indices; flushing 8 bytes on S1 and 4 bytes on S2 both resolve `.ok ()`,
+  totalling exactly the configured connection credit while S2's attempted 5 bytes remain
+  below the configured per-stream limit. The server accepts both streams in first-STREAM
+  order and matches them by `streamId`. A further 1-byte `write` on S2 followed by `flush`
+  returns exactly `.error (.engine (.stream .flowControlExceeded))`, sends no new datagram
+  or bytes and leaves the connection established, with total accepted bytes across both
+  streams equal to the configured connection credit and the refused stream's attempted
+  offset below the configured per-stream limit. The server reads S1's exact 8-byte payload
+  in bounded chunks; the bounded command-turn barrier waits until the sender processes the
+  credit update and settles, then retried `flush` on S2 without rewriting resolves `.ok ()`
+  and both streams finish; the server reconstructs S2's exact 5-byte payload once in order
+  with a single FIN on the last chunk and S1's FIN once, each followed by
+  `.data [] false`. Teardown resolves `.ok ()` and no harness timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-flow1'
+  ```
+
 ### PKG1
 
 - **Actor**: repository verifier invoking `bash packages/quic-driver/tests/contract-package.sh`

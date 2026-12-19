@@ -162,6 +162,36 @@ def serverConfig (clock : LeanIn.Runtime.Clock) (files : CredentialFiles)
     clock := clock
     bindAddr := LeanIn.Runtime.loopback 0 }
 
+/-- Server transport parameters with caller-chosen connection and client-initiated stream send
+limits, idle timeout, and bidirectional stream count. The remaining limits stay generous so the
+reverse direction is not additionally constrained. -/
+def serverTransportParametersWithLimits (idleMs : Nat) (maxData : Nat)
+    (maxStreamDataBidiRemote : Nat) (maxStreamsBidi : Nat) :
+    Quic.TransportParameters :=
+  { initialSourceConnectionId := some serverScid
+    maxIdleTimeout := some (varintOf idleMs)
+    initialMaxData := some (varintOf maxData)
+    initialMaxStreamDataBidiLocal := some (varintOf 65536)
+    initialMaxStreamDataBidiRemote := some (varintOf maxStreamDataBidiRemote)
+    initialMaxStreamDataUni := some (varintOf 65536)
+    initialMaxStreamsBidi := some (varintOf maxStreamsBidi)
+    initialMaxStreamsUni := some (varintOf 4) }
+
+def serverEngineConfigWithLimits (idleMs : Nat) (maxData : Nat)
+    (maxStreamDataBidiRemote : Nat) (maxStreamsBidi : Nat) :
+    Quic.Connection.Engine.Config :=
+  { serverEngineConfig idleMs with
+      localTransportParameters :=
+        serverTransportParametersWithLimits idleMs maxData maxStreamDataBidiRemote
+          maxStreamsBidi }
+
+def serverConfigWithLimits (clock : LeanIn.Runtime.Clock) (files : CredentialFiles)
+    (idleMs : Nat) (maxData : Nat) (maxStreamDataBidiRemote : Nat)
+    (maxStreamsBidi : Nat) : ServerConfig :=
+  { serverConfig clock files idleMs with
+      engineConfig :=
+        serverEngineConfigWithLimits idleMs maxData maxStreamDataBidiRemote maxStreamsBidi }
+
 def addressIsLoopback (address : Std.Net.SocketAddress) : Bool :=
   match address with
   | .v4 v4 =>
@@ -191,6 +221,31 @@ def establishPair (hc : LeanIn.Runtime.HarnessClock) (files : CredentialFiles)
     (idleMs : Nat) : IOAsync Pair := do
   let clock := LeanIn.Runtime.HarnessClock.clock hc
   let server ← mustDriver "Server.start" (Server.start (serverConfig clock files idleMs))
+  let serverAddr ← liftIO (ServerHandle.localAddr server)
+  let config := clientConfig clock files serverAddr idleMs
+  liftIO (ensure "client configured remoteAddr is the server's bound address"
+    (decide (config.remoteAddr = serverAddr)))
+  let client ← mustDriver "Client.start" (Client.start config)
+  let clientAddr ← liftIO (ConnectionHandle.localAddr client)
+  let serverConn ← mustDriver "ServerHandle.acceptConnection"
+    (ServerHandle.acceptConnection server)
+  let _ ← mustDriver "client waitEstablished" (ConnectionHandle.waitEstablished client)
+  let _ ← mustDriver "server connection waitEstablished"
+    (ConnectionHandle.waitEstablished serverConn)
+  pure { server := server, client := client, serverConn := serverConn,
+         serverAddr := serverAddr, clientAddr := clientAddr }
+
+/-- Start a server configured with small send limits for client-initiated bidirectional
+streams, connect a client with default generous transport parameters, and wait for both
+endpoints to establish. -/
+def establishPairWithServerLimits (hc : LeanIn.Runtime.HarnessClock)
+    (files : CredentialFiles) (idleMs : Nat) (maxData : Nat)
+    (maxStreamDataBidiRemote : Nat) (maxStreamsBidi : Nat) : IOAsync Pair := do
+  let clock := LeanIn.Runtime.HarnessClock.clock hc
+  let server ← mustDriver "Server.start"
+    (Server.start
+      (serverConfigWithLimits clock files idleMs maxData maxStreamDataBidiRemote
+        maxStreamsBidi))
   let serverAddr ← liftIO (ServerHandle.localAddr server)
   let config := clientConfig clock files serverAddr idleMs
   liftIO (ensure "client configured remoteAddr is the server's bound address"
