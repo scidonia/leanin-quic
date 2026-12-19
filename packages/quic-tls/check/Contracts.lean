@@ -1,5 +1,6 @@
 import Check
 import Contracts.Config
+import Contracts.Mapping
 
 /-!
 # Public-API behavior groups
@@ -11,7 +12,7 @@ import Contracts.Config
 namespace QuicTlsCheck
 namespace Contracts
 
-def groups : List CheckGroup := Config.groups
+def groups : List CheckGroup := Config.groups ++ Mapping.groups
 
 def peerGroups : List CheckGroup := []
 
