@@ -5,10 +5,10 @@ packet-number encoding and reconstruction, long and short packet headers, frames
 parameters), the Q2 packet-protection layer (caller-supplied crypto primitive interface,
 initial-secret and TLS-secret key schedule, nonce construction, AEAD seal/open, header
 protection, key update, and key-phase and usage limits for AES-128-GCM and ChaCha20-Poly1305;
-AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry with its Appendix A.4
-integrity vectors is deferred), the Q3 stream/flow core (stream IDs, sending and receiving
-state machines, flow-control accounting, receive-side stream-data reassembly with final-size
-consistency across FIN and RESET_STREAM, STREAM frame consumption and production, and
+the core's AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry with its
+Appendix A.4 integrity vectors is deferred), the Q3 stream/flow core (stream IDs, sending and
+receiving state machines, flow-control accounting, receive-side stream-data reassembly with
+final-size consistency across FIN and RESET_STREAM, STREAM frame consumption and production, and
 `MAX_STREAMS` credit), the pure RFC 9001 TLS binding: the fakeable `Quic.Handshake` seam over a
 raw TLS 1.3 session and the `Quic.Tls` mapping of TLS phases to QUIC encryption levels and
 CRYPTO streams, the `quic_transport_parameters` extension (0x39), TLS alerts and binding errors
@@ -35,10 +35,15 @@ executable (241 groups, 8011 cases, including RFC 9001 Appendix A vectors, scrip
 fake-handshake cases, and packet-protection, TLS-binding, connection-support, recovery, and
 connection-engine behavior contracts) under `tests/`. The engine decides and returns actions
 (datagrams to send, timers to arm, stream events, and connection close); it never performs IO,
-reads a clock, or opens a socket. The concrete `sc-tls-lean` session adapter and driver, the
-crypto FFI adapter, the LeanIn carrier (Q6, `packages/quic-leanin`) and HTTP/3 (in
-`sc-http-lean`) remain unbuilt and planned; Retry, AES-256-GCM and `TLS_AES_256_GCM_SHA384`,
-0-RTT, connection migration and path validation, and socket behavior remain deferred.
+reads a clock, or opens a socket. The delivered crypto FFI adapter (`packages/quic-crypto`, over
+pinned `sc-crypto-ffi` v0.2.0) supplies a concrete `Quic.CryptoPrimitives` plus raw HKDF, AEAD
+(AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and
+OS random bytes; AES-256-GCM is on the package raw surface only, while the core's
+`CryptoPrimitives` interface maps AES-128-GCM and ChaCha20-Poly1305. The concrete `sc-tls-lean`
+session adapter and driver, the LeanIn carrier (Q6, `packages/quic-leanin`) and HTTP/3 (in
+`sc-http-lean`) remain unbuilt and planned; Retry, pure-core AES-256-GCM and
+`TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and socket behavior
+remain deferred.
 The `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
 reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 This note records what building leanin-quic takes: what QUIC requires, what "verified"
@@ -187,6 +192,9 @@ flowchart TB
       R["Quic.Ack / Quic.Recovery: ACK ranges, loss, PTO, congestion decisions"]
       PR["Quic.Proof: invariants"]
     end
+    subgraph cryptopkg["packages/quic-crypto"]
+      CF["QuicCrypto: Quic.CryptoPrimitives over sc-crypto-ffi"]
+    end
     subgraph carrier["packages/quic-leanin"]
       L["LeanIn.Net.Udp.PinnedClient loop, Runtime.Clock timers"]
       D["connection demux, TLS adapter, stream handles, wakeups"]
@@ -201,7 +209,8 @@ flowchart TB
 
   H3 --> S
   AD --> D
-  pure --> CRY
+  CF --> CRY
+  CF --> pure
   carrier --> LN
   carrier --> TLS
   carrier --> pure
@@ -209,8 +218,10 @@ flowchart TB
 
 ### 4.1 Pure core (`Quic`)
 
-The core imports neither `LeanIn` nor `Std.Async`, reads no clock and opens no socket. Modules,
-each arriving with its own vectors and theorems:
+The core imports neither `ScCrypto`, `LeanIn` nor `Std.Async`, reads no clock and opens no
+socket. The delivered `packages/quic-crypto` package supplies a concrete `Quic.CryptoPrimitives`
+over `sc-crypto-ffi` v0.2.0 without adding an FFI dependency to the core. Modules, each arriving
+with its own vectors and theorems:
 
 - `Quic.Error`: typed connection, stream, transport, crypto and codec refusals, each naming the
   layer that produced it.
@@ -453,9 +464,15 @@ The boundary agreed with the `sc-tls-lean` side after checking OpenSSL 3.5:
 ### 5.3 `sc-crypto-lean`
 
 The core depends on a small crypto interface. The primitives below were requested in
-`scidonia/sc-crypto-lean#1` and shipped in `sc-crypto-lean` v0.2.0 (`sc-crypto-ffi` only; the
-carrier/adapter will pin v0.2.0 and link `-lcrypto`, while the pure `Quic` core stays FFI-free).
-The TLS_AES_256_GCM_SHA384 suite also needs HKDF-SHA384, deferred with that suite:
+`scidonia/sc-crypto-lean#1` and shipped in `sc-crypto-lean` v0.2.0 (`sc-crypto-ffi` only). The
+delivered adapter package `packages/quic-crypto` pins v0.2.0 (git rev
+`8541e02454cc9202f4bc681607d2ef726efc6662`, subdir `packages/sc-crypto-ffi`) and links
+`-lcrypto`, while the pure `Quic` core stays FFI-free; its `QuicCrypto` module exposes
+`QuicCrypto.primitives : Quic.CryptoPrimitives` plus the raw primitives (`hkdfExtract`,
+`hkdfExpand`, `hkdfExpandLabel`, package `AeadAlgorithm` with AES-128-GCM, AES-256-GCM and
+ChaCha20-Poly1305, `aeadSeal`/`aeadOpen`, `aesEcbEncryptBlock`, `chacha20Block`, `randomBytes`
+and `RandomError`), and `quic-crypto-check` runs 457 cases in 26 groups. The
+TLS_AES_256_GCM_SHA384 suite also needs HKDF-SHA384, deferred with that suite:
 
 1. **HKDF** with SHA-256: extract and expand, plus (or letting the core construct) RFC 8446
    `HKDF-Expand-Label` with the `tls13 ` label prefix and `quic key`/`quic iv`/`quic hp`/
@@ -608,8 +625,9 @@ independent and may land concurrently. TB depends on P2. The shared registry fil
 (`Quic.lean`, `Quic/Error.lean`, `tests/QuicCheck/Vectors.lean`,
 `tests/QuicCheck/Contracts.lean`) and status documentation (`README.md`, `AGENTS.md`,
 `ROADMAP.md`) are advisory shared surfaces: items add separate imports, entries, and prose,
-which are merged and re-gated. The concrete `sc-tls-lean` adapter/driver, the crypto FFI
-adapters, the LeanIn carrier (Q6), and HTTP/3 remain later work.
+which are merged and re-gated. The crypto FFI adapter is delivered as `packages/quic-crypto`
+(Milestone 4); the concrete `sc-tls-lean` adapter/driver, the LeanIn carrier (Q6), and HTTP/3
+remain later work.
 
 ## 11. Milestone 3 connection engine
 
@@ -642,34 +660,50 @@ CE consumes the transport-parameter interface (`TP`) owned by PA, so the two ite
 PA's codec repair is delivered, and the connection engine is the only pure item that could
 follow without the still-unreleased runtime adapters; it is now delivered.
 
-The concrete `sc-tls-lean` session adapter/driver, crypto FFI adapter, LeanIn carrier
-(`packages/quic-leanin`) and HTTP/3 follow once their runtime prerequisites are in place; the
-carrier needs `sc-tls-lean#19` merged and tagged.
+The crypto FFI adapter is delivered as `packages/quic-crypto`; the concrete `sc-tls-lean` session
+adapter/driver, LeanIn carrier (`packages/quic-leanin`) and HTTP/3 follow once their runtime
+prerequisites are in place; the carrier needs `sc-tls-lean#19` merged and tagged.
 
 ## 12. Milestone 4 runtime adapters and carrier
 
 Milestone 3 delivered the pure connection engine. Milestone 4 adds the first runtime package
-boundary while keeping the `Quic` library FFI-free: the concrete crypto primitive adapter and
-the LeanIn UDP carrier. Both are separate Lake packages under `packages/` and pin published
-sibling releases (`sc-crypto-ffi` v0.2.0; LeanIn at least v0.24.0, pinned to v0.26.0). The
-concrete TLS adapter and a real end-to-end loopback connection wait for `sc-tls-lean#19` to be
-merged and tagged; HTTP/3 stays in `sc-http-lean`.
+boundary while keeping the `Quic` library FFI-free: the delivered concrete crypto primitive
+adapter (`packages/quic-crypto`) and the planned LeanIn UDP carrier (`packages/quic-leanin`).
+Each is designed as a separate Lake package under `packages/` pinning a published sibling
+release (`sc-crypto-ffi` v0.2.0; LeanIn at least v0.24.0, pinned to v0.26.0). The concrete TLS
+adapter and a real end-to-end loopback connection wait for `sc-tls-lean#19` to be merged and
+tagged; HTTP/3 stays in `sc-http-lean`.
 
-- **CR — Crypto FFI adapter.** `packages/quic-crypto` implements the core
-  `Quic.CryptoPrimitives` interface over `sc-crypto-ffi` v0.2.0: HKDF extract/expand and
-  labeled expansion, AES-128/256-GCM and ChaCha20-Poly1305 seal/open, AES-ECB and ChaCha20
-  header-protection blocks, and OS random bytes. RFC 9001 Appendix A, malformed-input, and
-  limit checks run through `quic-crypto-check`; the pure `Quic` library remains FFI-free.
-- **CA — LeanIn UDP carrier.** `packages/quic-leanin` runs the pure connection engine over
-  `Udp.PinnedClient` on a LeanIn carrier lane with explicit `Runtime.Clock` timers, datagram
-  receive/send, connection demux, and stream handles exposing `read`/`write`/`flush`/`close`
-  plus finish/reset/stopSending. Loopback UDP checks inject deterministic fake handshake and
-  crypto seams and cover timer, close, and error behavior.
+- **CR — Crypto FFI adapter (delivered).** `packages/quic-crypto` requires the root `quic`
+  package from `../..` and pins `sc-crypto-ffi` v0.2.0 (git
+  `https://github.com/scidonia/sc-crypto-lean.git`, subdir `packages/sc-crypto-ffi`, manifest
+  rev `8541e02454cc9202f4bc681607d2ef726efc6662`). Its public `QuicCrypto` module exposes
+  `QuicCrypto.primitives : Quic.CryptoPrimitives` (HKDF-SHA256 extract and empty-context labeled
+  expansion, AES-128-GCM and ChaCha20-Poly1305 seal/open, and the 5-byte header mask) plus the
+  raw primitives `hkdfExtract`, `hkdfExpand`, `hkdfExpandLabel`, package `AeadAlgorithm`
+  (`aes128Gcm`, `aes256Gcm`, `chacha20Poly1305`) with `aeadSeal`/`aeadOpen`,
+  `aesEcbEncryptBlock`, `chacha20Block`, `RandomError`, and `randomBytes`. `quic-crypto-check`,
+  linked with `-lcrypto`, runs 457 cases across 26 groups: known-answer vectors for HKDF, AEAD,
+  AES-ECB/ChaCha20 blocks and random bytes; RFC 9001 Appendix A.1/A.2/A.5 vectors and
+  malformed/limit inputs; and pinned behavior contracts `contract/hkdf1` (33 cases),
+  `contract/aead1` (76), `contract/hp1` (32), `contract/rng1` (5), `contract/adapt1` (22), and
+  `contract/adapt2` (76). `packages/quic-crypto/tests/contract-package.sh` (PKG1) verifies the
+  package files, toolchain, manifest pin and offline fixture-bundle provisioning in a fresh
+  package build, and `contract-root-ffi-free.sh` (FFI1) verifies the root paths remain
+  FFI-free and unchanged from the base revision with root `lake build` and `quic-check` green
+  (241 groups, 8011 cases). AES-256-GCM is on the package raw surface only; the pure `Quic`
+  library remains FFI-free with AES-128-GCM and ChaCha20-Poly1305, and Retry (Appendix A.4)
+  stays deferred.
+- **CA — LeanIn UDP carrier (planned, not yet built).** `packages/quic-leanin` is planned to
+  run the pure connection engine over `Udp.PinnedClient` on a LeanIn carrier lane with explicit
+  `Runtime.Clock` timers, datagram receive/send, connection demux, and stream handles exposing
+  `read`/`write`/`flush`/`close` plus finish/reset/stopSending. Loopback UDP checks will inject
+  deterministic fake handshake and crypto seams and cover timer, close, and error behavior.
 
-CR and CA are independent and can land concurrently: CA consumes the pure core's existing
-`Quic.CryptoPrimitives` and `Quic.Handshake` seams, not the CR package. They share only the
-status documentation. The concrete TLS adapter and the real loopback connection driver follow
-once a `sc-tls-lean` release tag includes `Tls.Handshake`.
+CR and CA are independent: CA consumes the pure core's existing `Quic.CryptoPrimitives` and
+`Quic.Handshake` seams, not the CR package. They share only the status documentation. The
+concrete TLS adapter and the real loopback connection driver follow once a `sc-tls-lean` release
+tag includes `Tls.Handshake`.
 
 ```json
 {
