@@ -10,9 +10,12 @@ close/reset/stop/connection-close/idle-timeout terminal causes, deterministic po
 pending-read withdrawal, the bounded FIFO for parked stream opens over peer `MAX_STREAMS`
 credit, and the stream-view backend seam.
 
-`StreamHandle` and the stream-local token are opaque values backed by private specs; no public
-field, constructor or eliminator exposes their mutable mutexes, buffers, waiters or backend
-callbacks.
+`StreamHandle`'s representation is opaque: its `Impl`/`Spec` are `private` and there are no
+public fields or projections of `Impl`. Construction and connection plumbing
+(`StreamHandle.mkInternal`, `StreamLocal`, `StreamCore` types and helpers, and the backend
+`make` functions) are package-internal seam declarations used only by `QuicDriver.Session` and
+`QuicDriver.Loop`, because Lean 4 exposes only file-local `private` visibility; they are not
+public API.
 -/
 
 namespace QuicDriver
@@ -67,8 +70,10 @@ private opaque spec : Spec := specImpl
 
 end StreamLocal
 
-/-- Opaque stream-local state shared by a stream handle and its owning connection. No public
-constructor, field or eliminator exposes its mutex, buffer, waiters or close flags. -/
+/-- Opaque stream-local state shared by a stream handle and its owning connection. Its
+representation is private (`Impl`/`Spec` and `StreamLocalState` are `private`), with no public
+field, projection or eliminator. The namespace helpers are package-internal seam for
+`QuicDriver.Session` and `QuicDriver.Loop`. -/
 def StreamLocal : Type := (StreamLocal.spec).ty
 
 namespace StreamLocal
@@ -444,13 +449,15 @@ private def streamBackendSpecImpl : StreamBackendSpec where
 
 private opaque streamBackendSpec : StreamBackendSpec := streamBackendSpecImpl
 
-/-- Opaque backend seam of one connection behind `StreamHandle`. -/
+/-- Opaque backend seam of one connection behind `StreamHandle`; package-internal to
+`QuicDriver.Session` and `QuicDriver.Loop`, not public API. -/
 def StreamBackend : Type := (streamBackendSpec).ty
 
+/-- Package-internal seam: `Loop.lean` constructs connection backends through this. -/
 def StreamBackend.make (ops : StreamBackendOps) : StreamBackend :=
   (streamBackendSpec).ofImpl { ops := ops }
 
-def StreamBackend.opsOf (backend : StreamBackend) : StreamBackendOps :=
+private def StreamBackend.opsOf (backend : StreamBackend) : StreamBackendOps :=
   ((streamBackendSpec).toImpl backend).ops
 
 /-- Connection-supplied operations behind parked and cancelable stream opens. -/
@@ -482,13 +489,15 @@ private def openBackendSpecImpl : OpenBackendSpec where
 
 private opaque openBackendSpec : OpenBackendSpec := openBackendSpecImpl
 
-/-- Opaque backend seam of one connection behind parked and cancelable stream opens. -/
+/-- Opaque backend seam of one connection behind parked and cancelable stream opens;
+package-internal to `QuicDriver.Session` and `QuicDriver.Loop`, not public API. -/
 def OpenBackend : Type := (openBackendSpec).ty
 
+/-- Package-internal seam: `Loop.lean` constructs connection backends through this. -/
 def OpenBackend.make (ops : OpenBackendOps) : OpenBackend :=
   (openBackendSpec).ofImpl { ops := ops }
 
-def OpenBackend.opsOf (backend : OpenBackend) : OpenBackendOps :=
+private def OpenBackend.opsOf (backend : OpenBackend) : OpenBackendOps :=
   ((openBackendSpec).toImpl backend).ops
 
 /-! ## Cancelable wait race -/
@@ -560,8 +569,10 @@ private opaque spec : Spec := specImpl
 
 end StreamHandle
 
-/-- Opaque owner-lane stream handle. Public operations are its only interface; no constructor,
-field, or eliminator exposes its internal state or the owning connection's identity tokens. -/
+/-- Opaque owner-lane stream handle. Its representation is opaque: `Impl` and `Spec` are
+`private`, with no public fields, projections or eliminator of `Impl`. The public operations are
+the consumer interface; `mkInternal` and the backend seam are package-internal declarations for
+`QuicDriver.Session` and `QuicDriver.Loop`, not public API. -/
 def StreamHandle : Type := (StreamHandle.spec).ty
 
 namespace StreamHandle
@@ -661,14 +672,17 @@ private def retireRead (id : Quic.StreamId) (streamLocal : StreamLocal)
   match ← streamLiftIO (LeanIn.Task.Join.value? reply) with
   | some result => finishReadResult streamLocal result
   | none =>
-      let _ ←
+      let withdrawal : Except DriverError Unit ←
         try
           ops.withdrawRead id token
-          pure true
-        catch _ => pure false
+          pure (.ok ())
+        catch error => pure (.error error)
       match ← streamLiftIO (LeanIn.Task.Join.value? reply) with
       | some result => finishReadResult streamLocal result
-      | none => throw cause
+      | none =>
+          match withdrawal with
+          | .error error => throw error
+          | .ok () => throw cause
 
 /-- Read up to `maxBytes` contiguous bytes from this stream. Waits while no data, FIN, reset, or
 stop-sending outcome is available; a zero-byte bound returns the current engine read result
@@ -759,17 +773,20 @@ private def retireOpen (ops : OpenBackendOps) (token : Nat)
       | .ok sid => pure sid
       | .error error => throw error
   | none =>
-      let _ ←
+      let withdrawal : Except DriverError Unit ←
         try
           ops.withdrawOpen token
-          pure true
-        catch _ => pure false
+          pure (.ok ())
+        catch error => pure (.error error)
       match ← streamLiftIO (LeanIn.Task.Join.value? reply) with
       | some result =>
           match result with
           | .ok sid => pure sid
           | .error error => throw error
-      | none => throw cause
+      | none =>
+          match withdrawal with
+          | .error error => throw error
+          | .ok () => throw cause
 
 /-- Cancelable, deadline-bounded stream open. A winning stop throws `DriverError.cancelled`; a
 winning deadline throws `DriverError.deadline`; both withdraw the parked FIFO entry without
