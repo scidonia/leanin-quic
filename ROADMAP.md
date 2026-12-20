@@ -40,7 +40,7 @@ pinned `sc-crypto-ffi` v0.2.0) supplies a concrete `Quic.CryptoPrimitives` plus 
 (AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and
 OS random bytes; AES-256-GCM is on the package raw surface only, while the core's
 `CryptoPrimitives` interface maps AES-128-GCM and ChaCha20-Poly1305. The LeanIn carrier (Q6,
-`packages/quic-leanin`) is delivered over LeanIn v0.26.1: client and server carrier on
+`packages/quic-leanin`) is delivered over LeanIn v0.27.0: client and server carrier on
 owner-pinned UDP endpoints, destination-CID demux, opaque connection and stream handles,
 explicit clock timers, close, typed errors, deterministic fake handshake and crypto seams, and a
 loopback UDP check. The delivered TLS handshake adapter (`packages/quic-tls`, over pinned
@@ -48,10 +48,19 @@ loopback UDP check. The delivered TLS handshake adapter (`packages/quic-tls`, ov
 `Tls.Handshake.Session` with phase-tagged handshake events, per-direction traffic secrets, the
 opaque `quic_transport_parameters` (0x39) slot, ALPN, mapped alerts, verification failures and
 `KeyUpdate`, and pure `QuicTls.Config`, mapping and `processNativeEvents` projection into
-`Quic.Tls` (no pure `Quic.Handshake` value); the pure `Quic` library stays FFI-free. The real
-loopback connection driver and HTTP/3 (in `sc-http-lean`) remain unbuilt and planned; Retry,
-pure-core AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path
-validation, and pure-core socket behavior remain deferred.
+`Quic.Tls` (no pure `Quic.Handshake` value); the pure `Quic` library stays FFI-free. The
+delivered loopback connection driver (`packages/quic-driver`) wires the pure engine,
+`QuicCrypto` primitives, real `QuicTls.adapter` TLS 1.3 sessions, and the LeanIn UDP carrier
+together over loopback endpoints with explicit clock timers, exposing opaque connection,
+server, and stream handles and a real loopback check (nine behavior contract groups, 22
+cases). The delivered independent OpenSSL QUIC peer interop package (`packages/quic-interop`)
+drives the delivered server driver against OpenSSL 3.5.8's independent `openssl s_client
+-quic` client over loopback with runtime-generated temporary EC P-256 mTLS credentials and
+per-run payloads, verifies the live server observation evidence and exact bidirectional
+stream bytes, and runs as the last conditional leg of the roadmap gate; its behavior contract
+pins `IX1`–`IX6`. HTTP/3 (in `sc-http-lean`) remains planned; Retry, pure-core AES-256-GCM
+and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and pure-core
+socket behavior remain deferred.
 The `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
 reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 This note records what building leanin-quic takes: what QUIC requires, what "verified"
@@ -632,7 +641,8 @@ independent core layers before the connection engine converges them:
   acknowledgment for subsequent updates; TLS `KeyUpdate` forbidden). It consumes the
   packet-protection interface from P2 and is checked with scripted fake-handshake cases,
   behavior contracts and kernel-checked invariants; the concrete `sc-tls-lean` handshake
-  adapter is delivered as `packages/quic-tls`, while the runtime driver remains later work.
+  adapter is delivered as `packages/quic-tls`, and the loopback connection driver is
+  delivered as `packages/quic-driver` in Milestone 5.
 
 Packet protection (P2), stream data (SD), recovery (RC), and connection support (CS) are
 independent and may land concurrently. TB depends on P2. The shared registry files
@@ -641,7 +651,8 @@ independent and may land concurrently. TB depends on P2. The shared registry fil
 `ROADMAP.md`) are advisory shared surfaces: items add separate imports, entries, and prose,
 which are merged and re-gated. The crypto FFI adapter (`packages/quic-crypto`), the LeanIn
 carrier (`packages/quic-leanin`), and the TLS handshake adapter (`packages/quic-tls`) are
-delivered in Milestone 4; the real loopback connection driver and HTTP/3 remain later work.
+delivered in Milestone 4; the loopback connection driver is delivered in Milestone 5 as
+`packages/quic-driver`, while HTTP/3 stays in `sc-http-lean`.
 
 ## 11. Milestone 3 connection engine
 
@@ -676,8 +687,8 @@ follow without the runtime adapters; it is now delivered.
 
 The crypto FFI adapter (`packages/quic-crypto`), LeanIn carrier (`packages/quic-leanin`), and TLS
 handshake adapter (`packages/quic-tls`, pinned to `sc-tls-lean` v0.8.0) are delivered with
-injectable fake handshake and crypto seams; the real loopback connection driver and HTTP/3
-remain later work.
+injectable fake handshake and crypto seams; the loopback connection driver is delivered as
+`packages/quic-driver` in Milestone 5, while HTTP/3 remains in `sc-http-lean`.
 
 ## 12. Milestone 4 runtime adapters and carrier
 
@@ -685,9 +696,9 @@ Milestone 3 delivered the pure connection engine. Milestone 4 adds the runtime p
 boundaries while keeping the `Quic` library FFI-free: the concrete crypto primitive adapter
 (`packages/quic-crypto`), the LeanIn UDP carrier (`packages/quic-leanin`), and the concrete TLS
 adapter (`packages/quic-tls`). Each is a separate Lake package under `packages/` pinning a
-published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.26.1; `sc-tls-lean` v0.8.0). All
-three adapter packages are delivered; a real end-to-end loopback connection driver follows, and
-HTTP/3 stays in `sc-http-lean`.
+published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.27.0; `sc-tls-lean` v0.8.0). All
+three adapter packages are delivered; the loopback connection driver (`packages/quic-driver`) is
+delivered in Milestone 5 over them, and HTTP/3 stays in `sc-http-lean`.
 
 - **CR — Crypto FFI adapter (delivered).** `packages/quic-crypto` requires the root `quic`
   package from `../..` and pins `sc-crypto-ffi` v0.2.0 (git
@@ -711,8 +722,8 @@ HTTP/3 stays in `sc-http-lean`.
   stays deferred.
 
 - **CA — LeanIn UDP carrier (delivered).** `packages/quic-leanin` requires the root `quic`
-  package and pins LeanIn v0.26.1 (git `https://github.com/scidonia/leanin.git`, rev
-  `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`). Its `QuicLeanin` package runs the pure connection
+  package and pins LeanIn v0.27.0 (git `https://github.com/scidonia/leanin.git`, rev
+  `f6d09dae536d347972850f9231f586212bb702a4`). Its `QuicLeanin` package runs the pure connection
   engine over `Udp.PinnedClient` on one owner lane with explicit `Runtime.Clock` timers,
   datagram receive/send, destination-CID demux, and opaque connection and stream handles
   exposing `read`/`write`/`flush`/`close` plus `finish`/`reset`/`stopSending`, close, and typed
@@ -748,90 +759,137 @@ HTTP/3 stays in `sc-http-lean`.
 CR, CA, and TA are independent: CA consumes the pure core's existing `Quic.CryptoPrimitives` and
 `Quic.Handshake` seams, not the CR package; TA consumes the pure `Quic.Handshake`/`Quic.Tls`
 seam and the published `sc-tls-lean` tag, not another item's package. They share only the status
-documentation. CR and TA are delivered; the real loopback connection driver and the LeanIn
-carrier remain later work.
+documentation. CR, CA, and TA are delivered; the loopback connection driver is delivered over
+them as `packages/quic-driver`.
+
+## 13. Milestone 5 loopback connection driver and independent peer
+
+Milestone 4 delivered the runtime adapters in isolation. Milestone 5 wires them into a concrete
+connection driver and verifies that a real handshake, packet protection, carrier loop, timers,
+and stream operations work together over loopback UDP, then checks the server implementation
+against an independent QUIC peer.
+
+- **E2E — Loopback connection driver (delivered, package `packages/quic-driver`).** The
+  package requires the root `quic` core and the three delivered adapter packages by path
+  (`../quic-crypto`, `../quic-leanin`, `../quic-tls`) and pins `sc-crypto-ffi` v0.2.0, LeanIn
+  v0.27.0, and `sc-tls-lean` v0.8.0 in its manifest, with three tracked offline dependency
+  fixture bundles. Its `QuicDriver` library exposes typed `DriverError`, `TlsCredentials`,
+  `ClientConfig`, `ServerConfig` (with deterministic `defaultMintConnectionId`),
+  `ConnectionObservation`, `ReadResult`, the entry points `QuicDriver.Client.start` and
+  `QuicDriver.Server.start`, and opaque `ConnectionHandle`, `ServerHandle`, and `StreamHandle`
+  types. Each connection drives the pure engine over one owner-pinned LeanIn UDP endpoint
+  with real `QuicCrypto.primitives`, real `QuicTls.adapter` TLS 1.3 sessions with
+  caller-selected certificate and trust files, and explicit `LeanIn.Runtime.Clock` timers;
+  connection handles provide `localAddr`, `observation`, `waitEstablished`, `openStream`,
+  `acceptStream`, `close`, `closeApplication`, `waitClosed`, and `shutdown`, stream handles
+  provide `streamId`, `kind`, `closed`, bounded `read`, buffered `write` with `flush` and
+  `finish`, `reset`, `stopSending`, and `close`, and the server handle provides `localAddr`,
+  destination-CID demultiplexed `acceptConnection`, and `close`. `quic-driver-check`, linked
+  with `-lssl -lcrypto -luv`, runs nine real loopback behavior contract groups (22 cases)
+  through `tests/driver-check.sh` with runtime-generated temporary credentials: `DRV1`–`DRV9`
+  pin the TLS 1.3 handshake, idle timeout, connection close, concurrent bidirectional and
+  unidirectional streams with bounded reads and FIN, flow control and backpressure,
+  reset/stop-sending lifecycle, server refusal isolation, configuration and credential
+  refusals including mismatched ALPN and a peer-rejected handshake, and closing the server
+  with pending accept and close waiters; the register `tests/driver-contract.md` names the
+  groups `contract/drv-hs1` (1 case), `contract/drv-idle1` (1), `contract/drv-close1` (2),
+  `contract/drv-streams1` (2), `contract/drv-flow1` (2), `contract/drv-reset1` (9),
+  `contract/drv-isolate1` (1), `contract/drv-refuse1` (3), and `contract/drv-srvclose1` (1).
+  `contract-package.sh` (`PKG1`) verifies the pinned
+  manifest, offline fixture bundles, and a fresh offline package build and check;
+  `contract-root-ffi-free.sh` (`FFI1`) verifies the unchanged, FFI-free root `Quic` boundary
+  with root `lake build` and `quic-check` green. The pure `Quic` library and root package
+  remain FFI-free and green.
+- **IX — Independent OpenSSL QUIC peer interop (delivered, package `packages/quic-interop`).**
+  The package requires the root `quic` package and `packages/quic-driver` by path (`../..`,
+  `../quic-driver`), inherits the driver's pinned `sc-crypto-ffi` v0.2.0, LeanIn v0.27.0, and
+  `sc-tls-lean` v0.8.0 manifest pins, and carries no separate `PKG1`/`FFI1` scripts or offline
+  dependency fixture bundles. Its `quic-interop-server` executable (`-lssl -lcrypto -luv`)
+  drives the delivered `QuicDriver.Server.start` with `QuicCrypto.primitives`, real
+  `QuicTls.adapter`, live `LeanIn.Runtime.Clock.live`, ALPN `h3`, and environment-configured
+  CA, server certificate/key, and client payload/reply on loopback `127.0.0.1:0`; it accepts
+  one connection and stream, validates the exact awaited client payload without relying on
+  client FIN, writes the exact reply and finishes the stream, closes the connection cleanly,
+  and prints structured evidence from the live driver observation. Its executable `interop.sh`
+  generates temporary EC P-256 CA, `localhost` server, and clientAuth credentials and per-run
+  payloads under `mktemp -d` (no committed private keys, no public network), builds and starts
+  the server, and drives it with OpenSSL 3.5.8's independent QUIC client
+  `openssl s_client -quic -connect 127.0.0.1:<port> -alpn h3 -ciphersuites
+  TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256 -CAfile <ca> -servername localhost
+  -verify_hostname localhost -verify_return_error -cert <client> -key <client> -brief
+  -ign_eof`; it proves the handshake through the server's live `established` observation
+  (`handshakeComplete=true` and positive datagram/byte counters) and the client's
+  `CONNECTION ESTABLISHED`, `Protocol version: QUICv1`, `Verification: OK`, and
+  `Verified peername: localhost` lines, compares the received/replied payload bytes exactly
+  in both directions, prints `interop: ok client->server=<n> bytes server->client=<n> bytes`
+  only after all checks pass, and exits nonzero with stage-specific stderr diagnostics on
+  failure. SIGINT exits 130 with `interop: signal: interrupted by SIGINT`, SIGTERM exits 143
+  with `interop: signal: interrupted by SIGTERM`, and the exit trap kills and waits for the
+  server process and removes the temporary directory. The behavior contract
+  `tests/interop-contract.md` pins `IX1`–`IX6` (success and positive control, missing
+  OpenSSL, untrusted CA, tampered reply, combined root purity/coexistence and exact roadmap
+  gate legs, and SIGTERM/143 and SIGINT/130 signal diagnostics with live server-process
+  cleanup) through `tests/interop-contract.sh --scenario IX1..IX6`. `interop.sh` is the last
+  conditional clause of the roadmap gate. The pure `Quic` library and root `lakefile.lean`
+  remain FFI-free and unchanged, and root `quic-check` (241 groups, 8011 cases) and
+  `quic-driver-check` (nine groups, 22 cases) remain green. Retry, 0-RTT, session resumption,
+  connection migration, key update policy, and HTTP/3 remain later work.
 
 ```json
 {
   "version": 2,
-  "collector": "dag/m4-runtime",
-  "base": "9c481357b0b7ecedd4cb01d60de9807d735a739a",
+  "collector": "dag/m5-e2e",
+  "base": "aad0c4d7d2a1436b506b50afd9c1d9f7b5c0b255",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
-  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && lake exe quic-check && (test ! -f packages/quic-crypto/lakefile.lean || (cd packages/quic-crypto && lake build && lake exe quic-crypto-check)) && (test ! -f packages/quic-leanin/lakefile.lean || (cd packages/quic-leanin && lake build && lake exe quic-leanin-check)) && (test ! -f packages/quic-tls/lakefile.lean || (cd packages/quic-tls && lake build && lake exe quic-tls-check))'",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && lake exe quic-check && (test ! -f packages/quic-crypto/lakefile.lean || (cd packages/quic-crypto && lake build && lake exe quic-crypto-check)) && (test ! -f packages/quic-leanin/lakefile.lean || (cd packages/quic-leanin && lake build && lake exe quic-leanin-check)) && (test ! -f packages/quic-tls/lakefile.lean || (cd packages/quic-tls && lake build && lake exe quic-tls-check)) && (test ! -f packages/quic-driver/lakefile.lean || (cd packages/quic-driver && lake build && lake exe quic-driver-check)) && (test ! -x packages/quic-interop/interop.sh || packages/quic-interop/interop.sh)'",
   "items": [
     {
-      "id": "CR",
-      "title": "Crypto FFI adapter",
-      "outcome": "The packages/quic-crypto package exposes a concrete Quic.CryptoPrimitives backed by sc-crypto-ffi v0.2.0 — HKDF extract/expand and labeled expansion, AES-128/256-GCM and ChaCha20-Poly1305 seal/open, AES-ECB and ChaCha20 header-protection blocks, and OS random bytes — with RFC 9001 Appendix A, malformed-input, and limit checks green through its quic-crypto-check executable; the pure Quic library remains FFI-free.",
+      "id": "E2E",
+      "title": "Loopback connection driver",
+      "outcome": "The new packages/quic-driver package exposes a concrete connection and stream driver over the pure Quic connection engine, QuicCrypto.primitives, QuicTls.adapter, and the LeanIn UDP carrier, and quic-driver-check proves a real loopback client/server handshake with runtime-generated credentials, multiple concurrent bidirectional and unidirectional streams, read/write/flush/finish/reset/stopSending/close, flow control and backpressure, idle timeout, and connection close over real UDP and real TLS 1.3 packet protection; the pure Quic library remains FFI-free and green.",
       "dependsOn": [],
       "ownedPaths": [
-        "packages/quic-crypto/",
+        "packages/quic-driver/",
         "README.md",
         "AGENTS.md",
         "ROADMAP.md"
       ],
       "overlap": "advisory",
-      "overlapNote": "README.md, AGENTS.md and ROADMAP.md are shared with CA; package directories are separate and prose regions are merged with three-way apply and re-gated.",
+      "overlapNote": "README.md, AGENTS.md and ROADMAP.md are shared with IX; package directories are separate and prose regions are merged with three-way apply and re-gated.",
       "profile": "Assurance",
       "workflow": "build-first",
-      "branch": "wi/cr-crypto-adapter",
+      "branch": "wi/e2e-loopback-driver",
       "evidence": [
-        "quic-crypto-check vectors for RFC 9001 Appendix A, HKDF, AEAD, header-protection blocks, random bytes, and malformed/limit cases paired with valid controls",
-        "pinned behavior contracts for the CryptoPrimitives adapter boundary",
-        "clean package lake build and lake exe quic-crypto-check",
-        "root lake build and quic-check remain green with no FFI import in the pure Quic library"
+        "clean package lake build and lake exe quic-driver-check with real loopback client/server handshake and stream operations",
+        "pinned behavior contracts for real connection handshake, stream read/write/flush/finish/reset/stopSending/close, flow control, idle timeout, and connection close",
+        "root lake build and quic-check remain green with no FFI or LeanIn import in the pure Quic library"
       ],
-      "commit": "crypto: add OpenSSL FFI adapter"
+      "commit": "driver: add real loopback QUIC connection driver"
     },
     {
-      "id": "CA",
-      "title": "LeanIn UDP carrier",
-      "outcome": "The packages/quic-leanin package drives the pure Quic.Connection.Engine over Udp.PinnedClient on a LeanIn carrier lane with explicit Runtime.Clock timers, datagram receive/send, connection demux, and stream handles exposing read/write/flush/close plus finish/reset/stopSending; loopback UDP checks with injectable deterministic fake handshake and crypto seams pass and timer, close, and error behavior is covered.",
-      "dependsOn": [],
+      "id": "IX",
+      "title": "Independent OpenSSL QUIC peer interop",
+      "outcome": "The packages/quic-interop check drives the delivered server driver against OpenSSL 3.5.8's independent QUIC client (openssl s_client -quic) over loopback with runtime-generated temporary credentials, completing a real QUIC handshake and exchanging stream bytes in both directions with a positive control, while all root and package gates remain green.",
+      "dependsOn": ["E2E"],
       "ownedPaths": [
-        "packages/quic-leanin/",
+        "packages/quic-interop/",
         "README.md",
         "AGENTS.md",
         "ROADMAP.md"
       ],
       "overlap": "advisory",
-      "overlapNote": "README.md, AGENTS.md and ROADMAP.md are shared with CR; package directories are separate and prose regions are merged with three-way apply and re-gated.",
+      "overlapNote": "README.md, AGENTS.md and ROADMAP.md are shared with E2E; packages/quic-interop/ is separate and prose regions are merged with three-way apply and re-gated.",
       "profile": "Assurance",
       "workflow": "build-first",
-      "branch": "wi/ca-leanin-carrier",
+      "branch": "wi/ix-openssl-interop",
       "evidence": [
-        "quic-leanin-check loopback UDP exchange over pinned LeanIn client with injectable fake handshake and crypto seams and explicit clock/timers",
-        "pinned behavior contracts for stream read/write/flush/close, finish/reset/stopSending, connection demux, close, and error behavior",
-        "clean package lake build and lake exe quic-leanin-check",
-        "root lake build and quic-check remain green with no LeanIn import in the pure Quic library"
+        "packages/quic-interop/interop.sh completes a QUIC handshake and bidirectional stream exchange against OpenSSL 3.5.8's independent QUIC client with a positive control",
+        "pinned behavior contract for the independent peer interop result and failure diagnostics",
+        "root lake build and quic-check remain green with no FFI or LeanIn import in the pure Quic library"
       ],
-      "commit": "carrier: add LeanIn UDP carrier"
-    },
-    {
-      "id": "TA",
-      "title": "TLS adapter",
-      "outcome": "The packages/quic-tls package exposes a concrete IO QuicTls.Adapter over sc-tls-lean v0.8.0's Tls.Handshake.Session — phase-tagged handshake message feed/drain, per-direction traffic secrets with negotiated cipher suite, the opaque quic_transport_parameters (0x39) slot, alerts and verification failures mapped to Quic.Tls binding errors and CRYPTO_ERROR close codes, KeyUpdate refusal, and the SHA-256 suite allowlist, plus pure configuration and event/error mapping and processNativeEvents projection into Quic.Tls with no pure Quic.Handshake value — with quic-tls-check vectors, independent OpenSSL peer exchanges with runtime-generated temporary credentials, and pinned behavior contracts green; the pure Quic library remains FFI-free.",
-      "dependsOn": [],
-      "ownedPaths": [
-        "packages/quic-tls/",
-        "README.md",
-        "AGENTS.md",
-        "ROADMAP.md"
-      ],
-      "overlap": "advisory",
-      "overlapNote": "README.md, AGENTS.md and ROADMAP.md are shared with CR and CA; package directories are separate and prose regions are merged with three-way apply and re-gated.",
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "branch": "wi/ta-tls-adapter",
-      "evidence": [
-        "quic-tls-check vectors and independent-peer handshake exchanges against sc-tls-lean v0.8.0",
-        "pinned behavior contracts for the Quic.Handshake adapter boundary including alerts, transport parameters, suites, and KeyUpdate refusal",
-        "clean package lake build and lake exe quic-tls-check",
-        "root lake build and quic-check remain green with no FFI import in the pure Quic library"
-      ],
-      "commit": "tls: add sc-tls-lean handshake adapter"
+      "commit": "interop: add OpenSSL QUIC peer check"
     }
   ]
 }
