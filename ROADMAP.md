@@ -965,7 +965,12 @@ them and replaces the SD wake module and the ST write-view `close` mapping. The 
       ]
     }
   ],
-  "settlements": [],
+  "settlements": [
+    {
+      "interface": "PKG",
+      "commit": "a94e50bf955bdbd13669935c35ae13255e4e21e5"
+    }
+  ],
   "items": [
     {
       "id": "RN",
