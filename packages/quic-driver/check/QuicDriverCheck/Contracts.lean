@@ -9,6 +9,11 @@ import QuicDriverCheck.Contracts.ServerIsolation
 import QuicDriverCheck.Contracts.Refusals
 import QuicDriverCheck.Contracts.ServerClose
 import QuicDriverCheck.Contracts.Retry
+import QuicDriverCheck.Contracts.Turn
+import QuicDriverCheck.Contracts.Session
+import QuicDriverCheck.Contracts.Owner
+import QuicDriverCheck.Contracts.OwnershipBase
+import QuicDriverCheck.Contracts.OwnershipSurface
 
 /-!
 # Public-API behavior groups
@@ -21,9 +26,14 @@ namespace Contracts
 
 open QuicDriverCheck
 
+def ownbaseGroup : CheckGroup :=
+  { OwnershipBase.group with
+      ioCases := OwnershipBase.group.ioCases ++ OwnershipSurface.ioCases }
+
 def groups : List CheckGroup :=
   [ Handshake.group, IdleTimeout.group, Close.group, Streams.group, FlowControl.group,
-    ResetStop.group, ServerIsolation.group, Refusals.group, ServerClose.group, Retry.group ]
+    ResetStop.group, ServerIsolation.group, Refusals.group, ServerClose.group, Retry.group,
+    Turn.group, Session.group, Owner.group, ownbaseGroup ]
 
 end Contracts
 end QuicDriverCheck

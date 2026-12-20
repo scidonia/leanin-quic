@@ -1,4 +1,5 @@
 import QuicDriver.Loop
+import QuicDriver.Turn
 
 /-!
 # Public driver entry points
@@ -16,6 +17,12 @@ namespace Client
 the calling owner lane. -/
 def start (config : ClientConfig) : LeanIn.Task.EAsync DriverError ConnectionHandle :=
   startClientCarrier config
+
+/-- Open a pinned client endpoint at `config.bindAddr` and start a single-connection owner-lane
+session with the given turn hook, per-turn bounds, and optional strict owner wake. -/
+def startWithOptions (config : ClientConfig) (options : SessionOptions) :
+    LeanIn.Task.EAsync DriverError ConnectionHandle :=
+  startClientCarrierWithOptions config options
 
 end Client
 
