@@ -40,7 +40,7 @@ pinned `sc-crypto-ffi` v0.2.0) supplies a concrete `Quic.CryptoPrimitives` plus 
 (AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and
 OS random bytes; AES-256-GCM is on the package raw surface only, while the core's
 `CryptoPrimitives` interface maps AES-128-GCM and ChaCha20-Poly1305. The LeanIn carrier (Q6,
-`packages/quic-leanin`) is delivered over LeanIn v0.26.1: client and server carrier on
+`packages/quic-leanin`) is delivered over LeanIn v0.27.0: client and server carrier on
 owner-pinned UDP endpoints, destination-CID demux, opaque connection and stream handles,
 explicit clock timers, close, typed errors, deterministic fake handshake and crypto seams, and a
 loopback UDP check. The delivered TLS handshake adapter (`packages/quic-tls`, over pinned
@@ -696,7 +696,7 @@ Milestone 3 delivered the pure connection engine. Milestone 4 adds the runtime p
 boundaries while keeping the `Quic` library FFI-free: the concrete crypto primitive adapter
 (`packages/quic-crypto`), the LeanIn UDP carrier (`packages/quic-leanin`), and the concrete TLS
 adapter (`packages/quic-tls`). Each is a separate Lake package under `packages/` pinning a
-published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.26.1; `sc-tls-lean` v0.8.0). All
+published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.27.0; `sc-tls-lean` v0.8.0). All
 three adapter packages are delivered; the loopback connection driver (`packages/quic-driver`) is
 delivered in Milestone 5 over them, and HTTP/3 stays in `sc-http-lean`.
 
@@ -722,8 +722,8 @@ delivered in Milestone 5 over them, and HTTP/3 stays in `sc-http-lean`.
   stays deferred.
 
 - **CA — LeanIn UDP carrier (delivered).** `packages/quic-leanin` requires the root `quic`
-  package and pins LeanIn v0.26.1 (git `https://github.com/scidonia/leanin.git`, rev
-  `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`). Its `QuicLeanin` package runs the pure connection
+  package and pins LeanIn v0.27.0 (git `https://github.com/scidonia/leanin.git`, rev
+  `f6d09dae536d347972850f9231f586212bb702a4`). Its `QuicLeanin` package runs the pure connection
   engine over `Udp.PinnedClient` on one owner lane with explicit `Runtime.Clock` timers,
   datagram receive/send, destination-CID demux, and opaque connection and stream handles
   exposing `read`/`write`/`flush`/`close` plus `finish`/`reset`/`stopSending`, close, and typed
@@ -772,7 +772,7 @@ against an independent QUIC peer.
 - **E2E — Loopback connection driver (delivered, package `packages/quic-driver`).** The
   package requires the root `quic` core and the three delivered adapter packages by path
   (`../quic-crypto`, `../quic-leanin`, `../quic-tls`) and pins `sc-crypto-ffi` v0.2.0, LeanIn
-  v0.26.1, and `sc-tls-lean` v0.8.0 in its manifest, with three tracked offline dependency
+  v0.27.0, and `sc-tls-lean` v0.8.0 in its manifest, with three tracked offline dependency
   fixture bundles. Its `QuicDriver` library exposes typed `DriverError`, `TlsCredentials`,
   `ClientConfig`, `ServerConfig` (with deterministic `defaultMintConnectionId`),
   `ConnectionObservation`, `ReadResult`, the entry points `QuicDriver.Client.start` and
@@ -802,7 +802,7 @@ against an independent QUIC peer.
   remain FFI-free and green.
 - **IX — Independent OpenSSL QUIC peer interop (delivered, package `packages/quic-interop`).**
   The package requires the root `quic` package and `packages/quic-driver` by path (`../..`,
-  `../quic-driver`), inherits the driver's pinned `sc-crypto-ffi` v0.2.0, LeanIn v0.26.1, and
+  `../quic-driver`), inherits the driver's pinned `sc-crypto-ffi` v0.2.0, LeanIn v0.27.0, and
   `sc-tls-lean` v0.8.0 manifest pins, and carries no separate `PKG1`/`FFI1` scripts or offline
   dependency fixture bundles. Its `quic-interop-server` executable (`-lssl -lcrypto -luv`)
   drives the delivered `QuicDriver.Server.start` with `QuicCrypto.primitives`, real

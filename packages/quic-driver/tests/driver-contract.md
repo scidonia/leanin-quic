@@ -439,8 +439,8 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   `packages/sc-crypto-ffi`, `v0.2.0`, `8541e02454cc9202f4bc681607d2ef726efc6662`), `tls`
   (`https://github.com/scidonia/sc-tls-lean.git`, `v0.8.0`,
   `766d720d0cc55416b634772b192f807265c2e6c2`), and `leanin`
-  (`https://github.com/scidonia/leanin.git`, `v0.26.1`,
-  `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`); each fixture bundle exists and is non-empty,
+  (`https://github.com/scidonia/leanin.git`, `v0.27.0`,
+  `f6d09dae536d347972850f9231f586212bb702a4`); each fixture bundle exists and is non-empty,
   `git bundle verify` passes, and the bundle tags peel to those exact pinned commits; a
   fresh temporary copy of the worktree excludes `.git` and `.lake` at every depth and is
   byte-identical to the worktree files (excluding `.git`/`.lake`); three bare repositories

@@ -46,7 +46,7 @@ for path in \
   "$pkg/tests/contract-root-ffi-free.sh" \
   "$fixtures/sc-crypto-lean-v0.2.0.bundle" \
   "$fixtures/sc-tls-lean-v0.8.0.bundle" \
-  "$fixtures/leanin-v0.26.1.bundle"; do
+  "$fixtures/leanin-v0.27.0.bundle"; do
   [[ -f "$path" ]] || fail "$path is missing"
 done
 
@@ -137,8 +137,8 @@ git_expected = {
     "leanin": {
         "url": "https://github.com/scidonia/leanin.git",
         "subDir": None,
-        "inputRev": "v0.26.1",
-        "rev": "9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87",
+        "inputRev": "v0.27.0",
+        "rev": "f6d09dae536d347972850f9231f586212bb702a4",
     },
 }
 
@@ -192,7 +192,7 @@ PY
 for bundle in \
   "$fixtures/sc-crypto-lean-v0.2.0.bundle" \
   "$fixtures/sc-tls-lean-v0.8.0.bundle" \
-  "$fixtures/leanin-v0.26.1.bundle"; do
+  "$fixtures/leanin-v0.27.0.bundle"; do
   [[ -s "$bundle" ]] || fail "fixture bundle $bundle is missing or empty"
 done
 
@@ -238,8 +238,8 @@ prepare_bare "$bare_crypto" "$root/$fixtures/sc-crypto-lean-v0.2.0.bundle" "v0.2
   "8541e02454cc9202f4bc681607d2ef726efc6662"
 prepare_bare "$bare_tls" "$root/$fixtures/sc-tls-lean-v0.8.0.bundle" "v0.8.0" \
   "766d720d0cc55416b634772b192f807265c2e6c2"
-prepare_bare "$bare_leanin" "$root/$fixtures/leanin-v0.26.1.bundle" "v0.26.1" \
-  "9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87"
+prepare_bare "$bare_leanin" "$root/$fixtures/leanin-v0.27.0.bundle" "v0.27.0" \
+  "f6d09dae536d347972850f9231f586212bb702a4"
 
 mkdir -p "$tree" || fail "could not create temporary worktree copy"
 ( cd "$root" && tar --exclude='.git' --exclude='.lake' -cf - . ) | tar -xf - -C "$tree" ||
@@ -252,8 +252,8 @@ cmp -s "$root/$fixtures/sc-crypto-lean-v0.2.0.bundle" \
 cmp -s "$root/$fixtures/sc-tls-lean-v0.8.0.bundle" \
   "$tree/$fixtures/sc-tls-lean-v0.8.0.bundle" ||
   fail "temporary worktree copy does not contain an identical sc-tls bundle"
-cmp -s "$root/$fixtures/leanin-v0.26.1.bundle" \
-  "$tree/$fixtures/leanin-v0.26.1.bundle" ||
+cmp -s "$root/$fixtures/leanin-v0.27.0.bundle" \
+  "$tree/$fixtures/leanin-v0.27.0.bundle" ||
   fail "temporary worktree copy does not contain an identical leanin bundle"
 cmp -s "$root/$pkg/tests/contract-package.sh" "$tree/$pkg/tests/contract-package.sh" ||
   fail "temporary worktree copy does not contain an identical contract-package.sh"
@@ -290,7 +290,7 @@ control_urls=(
 control_revs=(
   "8541e02454cc9202f4bc681607d2ef726efc6662"
   "766d720d0cc55416b634772b192f807265c2e6c2"
-  "9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87"
+  "f6d09dae536d347972850f9231f586212bb702a4"
 )
 for index in 0 1 2; do
   url="${control_urls[$index]}"
@@ -333,7 +333,7 @@ printf '%s\n' "$build_output" | grep -E '^all checks passed \(' >/dev/null ||
 
 for dep_spec in \
   "sc-crypto-ffi:8541e02454cc9202f4bc681607d2ef726efc6662" \
-  "leanin:9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87" \
+  "leanin:f6d09dae536d347972850f9231f586212bb702a4" \
   "tls:766d720d0cc55416b634772b192f807265c2e6c2"; do
   dep_name="${dep_spec%%:*}"
   dep_pin="${dep_spec#*:}"
