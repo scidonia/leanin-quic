@@ -631,9 +631,9 @@ def packetRoundtripCases : List CheckCase :=
   ]
 
 /-- Typed decode refusals for protected long headers and datagrams: empty and truncated wire
-input, fixed bit and unsupported version, 0-RTT and Retry first-byte types, unknown short-header
-connection IDs, and a local short-header connection ID without 1-RTT receive keys, each paired
-with accepted controls in the same group. -/
+input, fixed bit and unsupported version, 0-RTT unsupported type and truncated Retry long
+header, unknown short-header connection IDs, and a local short-header connection ID without
+1-RTT receive keys, each paired with accepted controls in the same group. -/
 def decodeRefusalCases : List CheckCase :=
   let cryptoData := cryptoFrame off0 payload
   let validInitial :=
@@ -658,7 +658,7 @@ def decodeRefusalCases : List CheckCase :=
       (decodeErrorOf serverState? [0xC0, 0x00, 0x00, 0x00, 0x02])
   , checkEq "zero-rtt/type-unsupported" (some .unsupportedFeature)
       (decodeErrorOf serverState? [0xD0, 0x00, 0x00, 0x00, 0x01])
-  , checkEq "retry/type-unsupported" (some .unsupportedFeature)
+  , checkEq "retry/type-unsupported" (some (.codec .truncated))
       (decodeErrorOf serverState? [0xF0, 0x00, 0x00, 0x00, 0x01])
   , checkEq "truncated/long-header" (some (.codec .truncated))
       (decodeErrorOf serverState? [0xC0, 0x00, 0x00])

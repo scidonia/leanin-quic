@@ -4,6 +4,7 @@ import Quic.Connection.Engine.Handshake
 import Quic.Connection.Engine.Ids
 import Quic.Connection.Engine.Recovery
 import Quic.Connection.Engine.Streams
+import Quic.Connection.Engine.Retry
 
 /-!
 # Connection-engine construction and step dispatch
@@ -18,8 +19,12 @@ events through `Tls.processEvents`, and flushes queued CRYPTO output into protec
 start with peer address validation incomplete for recovery-PTO reset rules.
 
 `step` absorbs datagrams and timer expiries. Received datagrams are parsed packet by packet so a
-packet that installs new traffic keys makes the following coalesced packet decryptable; each
-packet updates ACK ranges, reassembles CRYPTO, applies CRYPTO, ACK, ACK_ECN, HANDSHAKE_DONE,
+packet that installs new traffic keys makes the following coalesced packet decryptable; a
+decoded Retry packet for a client Initial is dispatched before regular packet application,
+verifying its Retry Integrity Tag against the original destination connection ID, adopting the
+Retry connection ID and token, re-deriving Initial keys, resetting the Initial space, and
+resending the Initial CRYPTO bytes with the token; each other packet updates ACK ranges,
+reassembles CRYPTO, applies CRYPTO, ACK, ACK_ECN, HANDSHAKE_DONE,
 NEW_CONNECTION_ID, RETIRE_CONNECTION_ID, and stream and flow-control frames (STREAM,
 RESET_STREAM, STOP_SENDING, MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS, DATA_BLOCKED,
 STREAM_DATA_BLOCKED, STREAMS_BLOCKED), runs per-space recovery on received ACKs with the peer's
@@ -264,34 +269,9 @@ def create {S : Type} (config : Config) (prim : CryptoPrimitives)
             match KeyTable.withInitialKeys prim config.initialDcid config.role with
             | .error e => .error e
             | .ok keys =>
-                let maxAckDelayMs :=
-                  match config.localTransportParameters.maxAckDelay with
-                  | some v => v.value
-                  | none => 25
-                let maxAckDelay := maxAckDelayMs * 1_000_000
-                let ackDelayExponent :=
-                  match config.localTransportParameters.ackDelayExponent with
-                  | some v => v.value
-                  | none => 3
-                let spaceForRole (sp : PacketSpace) : PacketSpace :=
-                  match config.role with
-                  | .client =>
-                      { sp with
-                          recovery :=
-                            { sp.recovery with peerCompletedAddressValidation := false } }
-                  | .server => sp
-                let initialSpace :=
-                  spaceForRole
-                    (PacketSpace.empty .initial config.maxDatagramSize maxAckDelay
-                      ackDelayExponent)
-                let handshakeSpace :=
-                  spaceForRole
-                    (PacketSpace.empty .handshake config.maxDatagramSize maxAckDelay
-                      ackDelayExponent)
-                let applicationSpace :=
-                  spaceForRole
-                    (PacketSpace.empty .application config.maxDatagramSize maxAckDelay
-                      ackDelayExponent)
+                let initialSpace := PacketSpace.forConfig config .initial
+                let handshakeSpace := PacketSpace.forConfig config .handshake
+                let applicationSpace := PacketSpace.forConfig config .application
                 let streams := StreamTable.empty config.role config.localTransportParameters
                 let peerAddressValidated :=
                   match config.role with
@@ -493,35 +473,40 @@ def applyReceivedFrames {S : Type} (state : State S) (space : PacketNumberSpace)
   applyReceivedFramesAt state.currentTime state space
 
 /-- Record a decoded packet's reception: first-Initial peer connection-ID tracking, packet-number
-ACK ranges, frame processing, and client peer-address-validation tracking for recovery. -/
+ACK ranges, frame processing, and client peer-address-validation tracking for recovery. A decoded
+Retry packet is refused with `.invalidState`; engine and driver paths dispatch Retry before this
+function. -/
 def applyDecodedPacket {S : Type} (state : State S) (now : Time) (pkt : DecodedPacket) :
     Except ConnectionError (State S) :=
-  let state0 :=
-    match pkt.headerType with
-    | some .initial =>
-        if state.peerInitialScid = [] then
-          { state with
-            peerInitialScid := pkt.scid
-            activeDcid := pkt.scid }
-        else
-          state
-    | _ => state
-  let sp := state0.packetSpace pkt.space
-  let spAck := { sp with ack := AckRanges.receive sp.ack pkt.packetNumber now }
-  let state1 := state0.withPacketSpace pkt.space spAck
-  match applyReceivedFramesAt now state1 pkt.space pkt.frames with
-  | .error e => .error e
-  | .ok st' =>
-      if st'.config.role == .client then
-        if pkt.space == .handshake || st'.handshakeConfirmed then
-          .ok (markPeerAddressValidated st')
+  if pkt.headerType == some .retry then
+    .error .invalidState
+  else
+    let state0 :=
+      match pkt.headerType with
+      | some .initial =>
+          if state.peerInitialScid = [] then
+            { state with
+              peerInitialScid := pkt.scid
+              activeDcid := pkt.scid }
+          else
+            state
+      | _ => state
+    let sp := state0.packetSpace pkt.space
+    let spAck := { sp with ack := AckRanges.receive sp.ack pkt.packetNumber now }
+    let state1 := state0.withPacketSpace pkt.space spAck
+    match applyReceivedFramesAt now state1 pkt.space pkt.frames with
+    | .error e => .error e
+    | .ok st' =>
+        if st'.config.role == .client then
+          if pkt.space == .handshake || st'.handshakeConfirmed then
+            .ok (markPeerAddressValidated st')
+          else
+            .ok st'
+        else if pkt.space == .handshake then
+          let marked := markPeerAddressValidated st'
+          .ok { marked with peerAddressValidated := true }
         else
           .ok st'
-      else if pkt.space == .handshake then
-        let marked := markPeerAddressValidated st'
-        .ok { marked with peerAddressValidated := true }
-      else
-        .ok st'
 
 /-- Send `frames` in `space` at explicit time `now` through `State.assembleDatagram` when the
 connection is open, the space and level are not discarded, and send keys exist. A send refused by
@@ -614,27 +599,30 @@ and emits no datagram. -/
 def applyOnePacket {S : Type} (prim : CryptoPrimitives) (handshake : Handshake S)
     (tlsConfig : TlsConfig) (now : Time) (state : State S) (pkt : DecodedPacket) :
     Except ConnectionError (State S × List Action) :=
-  match applyDecodedPacket state now pkt with
-  | .error e => .error e
-  | .ok stApplied =>
-      let pending := stApplied.pendingStreamActions
-      let stApplied0 := { stApplied with pendingStreamActions := [] }
-      if stApplied0.status = .closed then
-        match abortHandshakeSession handshake stApplied0 with
-        | .error e => .error e
-        | .ok stAborted => .ok (stAborted, pending)
-      else
-        match driveHandshakeLevels prim handshake tlsConfig stApplied0 with
-        | .error failure =>
-            .ok (closeOnHandshakeFailure handshake stApplied0 failure, [])
-        | .ok stFed =>
-            let stFedR := refreshRecoveryForPeerParams stFed
-            match flushPendingCrypto prim stFedR with
+  match pkt.retryHeader with
+  | some _ => applyRetryPacket prim state pkt
+  | none =>
+      match applyDecodedPacket state now pkt with
+      | .error e => .error e
+      | .ok stApplied =>
+          let pending := stApplied.pendingStreamActions
+          let stApplied0 := { stApplied with pendingStreamActions := [] }
+          if stApplied0.status = .closed then
+            match abortHandshakeSession handshake stApplied0 with
             | .error e => .error e
-            | .ok (stFlushed, acts) =>
-                match flushAllRetransmits prim now stFlushed acts with
+            | .ok stAborted => .ok (stAborted, pending)
+          else
+            match driveHandshakeLevels prim handshake tlsConfig stApplied0 with
+            | .error failure =>
+                .ok (closeOnHandshakeFailure handshake stApplied0 failure, [])
+            | .ok stFed =>
+                let stFedR := refreshRecoveryForPeerParams stFed
+                match flushPendingCrypto prim stFedR with
                 | .error e => .error e
-                | .ok (stEnd, datagramActs) => .ok (stEnd, pending ++ datagramActs)
+                | .ok (stFlushed, acts) =>
+                    match flushAllRetransmits prim now stFlushed acts with
+                    | .error e => .error e
+                    | .ok (stEnd, datagramActs) => .ok (stEnd, pending ++ datagramActs)
 
 /-- Record that a received packet with ack-eliciting frames requires an ACK in its space. -/
 def noteAckSpace (spaces : List PacketNumberSpace) (pkt : DecodedPacket) :

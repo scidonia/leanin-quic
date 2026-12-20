@@ -5,11 +5,11 @@ packet-number encoding and reconstruction, long and short packet headers, frames
 parameters), the Q2 packet-protection layer (caller-supplied crypto primitive interface,
 initial-secret and TLS-secret key schedule, nonce construction, AEAD seal/open, header
 protection, key update, and key-phase and usage limits for AES-128-GCM and ChaCha20-Poly1305;
-the core's AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry with its
-Appendix A.4 integrity vectors is deferred), the Q3 stream/flow core (stream IDs, sending and
-receiving state machines, flow-control accounting, receive-side stream-data reassembly with
-final-size consistency across FIN and RESET_STREAM, STREAM frame consumption and production, and
-`MAX_STREAMS` credit), the pure RFC 9001 TLS binding: the fakeable `Quic.Handshake` seam over a
+the core's AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384), the Q3 stream/flow
+core (stream IDs, sending and receiving state machines, flow-control accounting, receive-side
+stream-data reassembly with final-size consistency across FIN and RESET_STREAM, STREAM frame
+consumption and production, and `MAX_STREAMS` credit), the pure RFC 9001 TLS binding: the
+fakeable `Quic.Handshake` seam over a
 raw TLS 1.3 session and the `Quic.Tls` mapping of TLS phases to QUIC encryption levels and
 CRYPTO streams, the `quic_transport_parameters` extension (0x39), TLS alerts and binding errors
 to CRYPTO_ERROR close codes, the cipher-suite allowlist and key mapping, and the QUIC key-update
@@ -25,13 +25,17 @@ congestion decisions, and bytes-in-flight accounting over explicit caller `Time`
 the pure Q4 connection engine (`Quic/Connection/Engine.lean` and `Quic/Connection/Engine/`):
 a deterministic QUIC v1 event/action engine over explicit `Quic.Time` and the
 `Quic.Handshake`/`Quic.Tls` seam, with per-level packet-number spaces and keys, packet
-assembly and parsing, CRYPTO handshake exchange,
-transport-parameter and connection-ID handling, ACK/recovery/PTO/NewReno integration, stream
+assembly and parsing, client-side Retry handling (Retry Integrity Tag verification against the
+original destination CID, Retry connection-ID and token adoption, Initial key re-derivation,
+token-carrying Initial resend with the original destination CID preserved for
+transport-parameter validation, at most one Retry, and typed refusals for malformed, duplicate,
+or unexpected Retry), CRYPTO handshake exchange, transport-parameter and connection-ID
+handling, ACK/recovery/PTO/NewReno integration, stream
 multiplexing and flow control over the stream core, anti-amplification, close and idle timeout,
 scripted client/server exchanges against an independent scripted peer (including loss, reorder,
 duplication, and delay), and kernel-checked engine invariants, with 23 proof modules and 75
 kernel-checked theorem declarations under `Quic/Proof/` plus the runnable `quic-check`
-executable (241 groups, 8011 cases, including RFC 9001 Appendix A vectors, scripted
+executable (249 groups, 8124 cases, including RFC 9001 Appendix A vectors, scripted
 fake-handshake cases, and packet-protection, TLS-binding, connection-support, recovery, and
 connection-engine behavior contracts) under `tests/`. The engine decides and returns actions
 (datagrams to send, timers to arm, stream events, and connection close); it never performs IO,
@@ -52,15 +56,16 @@ opaque `quic_transport_parameters` (0x39) slot, ALPN, mapped alerts, verificatio
 delivered loopback connection driver (`packages/quic-driver`) wires the pure engine,
 `QuicCrypto` primitives, real `QuicTls.adapter` TLS 1.3 sessions, and the LeanIn UDP carrier
 together over loopback endpoints with explicit clock timers, exposing opaque connection,
-server, and stream handles and a real loopback check (nine behavior contract groups, 22
-cases). The delivered independent OpenSSL QUIC peer interop package (`packages/quic-interop`)
-drives the delivered server driver against OpenSSL 3.5.8's independent `openssl s_client
--quic` client over loopback with runtime-generated temporary EC P-256 mTLS credentials and
+server, and stream handles and a real loopback check (ten behavior contract groups, 23 cases,
+including a client Retry handshake over a Retry-issuing peer). The delivered independent
+OpenSSL QUIC peer interop package (`packages/quic-interop`) drives the delivered server driver
+against OpenSSL 3.5.8's independent `openssl s_client -quic` client over loopback with
+runtime-generated temporary EC P-256 mTLS credentials and
 per-run payloads, verifies the live server observation evidence and exact bidirectional
 stream bytes, and runs as the last conditional leg of the roadmap gate; its behavior contract
-pins `IX1`–`IX6`. HTTP/3 (in `sc-http-lean`) remains planned; Retry, pure-core AES-256-GCM
-and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and pure-core
-socket behavior remain deferred.
+pins `IX1`–`IX6`. HTTP/3 (in `sc-http-lean`) remains planned; server-side Retry generation,
+pure-core AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path
+validation, and pure-core socket behavior remain deferred.
 The `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
 reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 This note records what building leanin-quic takes: what QUIC requires, what "verified"
@@ -256,8 +261,9 @@ with its own vectors and theorems:
   structure of pure functions, so the core carries no `IO` or FFI dependency and tests can
   inject deterministic primitives. `randomBytes` is deliberately absent: no packet-protection
   operation uses randomness, and connection-ID and token randomness is deferred to the
-  connection-layer work. AES-256-GCM/`TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry
-  with its Appendix A.4 integrity vectors remains deferred.
+  connection-layer work. AES-256-GCM/`TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384; client-side
+  Retry handling is delivered in `Quic.Connection.Engine.Retry`, which verifies the Retry
+  Integrity Tag over this AES-128-GCM primitive.
 - `Quic.Stream`: stream ID allocation, sending/receiving state machines, receive-side
   reassembly and final-size consistency, STREAM frame consumption and production, per-stream and
   connection flow control, `MAX_STREAMS` credit, reset and stop-sending decisions.
@@ -542,7 +548,7 @@ TLS_AES_256_GCM_SHA384 suite also needs HKDF-SHA384, deferred with that suite:
 | Core shape | Pure event/action engine with explicit time; carrier pumps it. | Mirrors `Http.Engine`; enables deterministic simulation and proofs over transitions. |
 | Verification scope | Executable core + per-layer theorem obligations + clause/vector ledger; no independent reference implementation at first. | Full RFC refinement is not a first milestone; concrete invariants catch the dangerous classes (nonce reuse, flow-control overrun, illegal transitions). |
 | Stream API | QUIC-shaped streams (bidi/uni, FIN, reset, stop-sending, error codes, backpressure) separate from H3. | H3 needs uni streams and resets; a plain byte-stream interface would hide them. |
-| Version/scope | RFC 9000 v1 both roles; v2 as a version profile later; 0-RTT, migration, ECN, Retry, stateless reset, datagrams deferred behind named items. | H3 client needs v1 + streams + TLS + recovery; the rest should not dilute the first cut. |
+| Version/scope | RFC 9000 v1 both roles; v2 as a version profile later; 0-RTT, migration, ECN, server-side Retry generation, stateless reset, datagrams deferred behind named items (client-side Retry delivered in Milestone 6 RT). | H3 client needs v1 + streams + TLS + recovery; the rest should not dilute the first cut. |
 | Where HTTP/3 lives | `sc-http-lean` only; `Http.H3` over an in-memory seam first, adapter to `leanin-quic` second. | Keeps leanin-quic general-purpose and makes QPACK work parallelizable. |
 
 ## 7. Proposed order of work
@@ -563,7 +569,7 @@ Items can overlap once their interfaces are fixed; the first three are the risk-
 | H1 | HTTP/3 core in `sc-http-lean`: `Http.H3` framing, control stream, QPACK over an in-memory stream seam; vectors and malformed-input checks | stream seam agreed | Assurance |
 | H2 | H3 client adapter over `leanin-quic`; loopback interop with `nghttp3`/curl; H3 over LeanIn carrier | Q6, H1 | Assurance |
 | L1 | Server-side connection accept in the carrier (demux on one bound endpoint), server TLS role | Q6, E0 | Assurance |
-| X1+ | Optional extensions, each its own item: 0-RTT, connection migration and path validation, ECN, Retry/token and stateless reset, QUIC v2, datagrams, H3 server and extended CONNECT | core | as scoped |
+| X1+ | Optional extensions, each its own item: 0-RTT, connection migration and path validation, ECN, server-side Retry generation/token issuance and stateless reset, QUIC v2, datagrams, H3 server and extended CONNECT | core | as scoped |
 
 Codec repair (delivered): the `preferred_address` transport-parameter model in
 `Quic.TransportParams` carries the RFC 9000 §18.2 16-byte `statelessResetToken` field on
@@ -678,7 +684,7 @@ of this milestone.
   (`StreamTable.write_flow_control`, `StreamTable.openStream_fresh`,
   `PacketSpace.onAck_preserves_wellFormed`, `State.antiAmplification_preserved`,
   `State.idleTimeout_closes`, `State.closed_no_send`) hold with allowed axioms, and the engine
-  contracts and scripted exchanges are checked through `quic-check` (241 groups, 8011 cases
+  contracts and scripted exchanges are checked through `quic-check` (249 groups, 8124 cases
   overall; 23 proof modules with 75 kernel-checked theorem declarations).
 
 CE consumes the transport-parameter interface (`TP`) owned by PA, so the two items serialize:
@@ -716,10 +722,11 @@ delivered in Milestone 5 over them, and HTTP/3 stays in `sc-http-lean`.
   `contract/adapt2` (76). `packages/quic-crypto/tests/contract-package.sh` (PKG1) verifies the
   package files, toolchain, manifest pin and offline fixture-bundle provisioning in a fresh
   package build, and `contract-root-ffi-free.sh` (FFI1) verifies the root paths remain
-  FFI-free and unchanged from the base revision with root `lake build` and `quic-check` green
-  (241 groups, 8011 cases). AES-256-GCM is on the package raw surface only; the pure `Quic`
-  library remains FFI-free with AES-128-GCM and ChaCha20-Poly1305, and Retry (Appendix A.4)
-  stays deferred.
+  FFI-free with required root paths and approved-path drift checks against the base revision
+  and root `lake build` and `quic-check` green (249 groups, 8124 cases). AES-256-GCM is on the
+  package raw surface only; the pure `Quic` library remains FFI-free with AES-128-GCM and
+  ChaCha20-Poly1305. Client-side Retry handling is delivered in the pure connection engine
+  (`Quic.Connection.Engine.Retry`) over that AES-128-GCM Retry Integrity Tag primitive.
 
 - **CA — LeanIn UDP carrier (delivered).** `packages/leanin-quic` requires the root `quic`
   package and pins LeanIn v0.27.0 (git `https://github.com/scidonia/leanin.git`, rev
@@ -752,9 +759,9 @@ delivered in Milestone 5 over them, and HTTP/3 stays in `sc-http-lean`.
   loopback with credentials generated at run time under a temporary directory (no committed
   private keys, no public network). `packages/quic-tls/tests/contract-package.sh` (PKG1)
   verifies the pinned manifest and offline fixture-bundle provisioning in a fresh package
-  build, and `contract-root-ffi-free.sh` (FFI1) verifies the root paths remain FFI-free and
-  unchanged with root `lake build` and `quic-check` green (241 groups, 8011 cases). The pure
-  `Quic` library remains FFI-free.
+  build, and `contract-root-ffi-free.sh` (FFI1) verifies the root paths remain FFI-free with
+  required root paths and approved-path drift checks and root `lake build` and `quic-check`
+  green (249 groups, 8124 cases). The pure `Quic` library remains FFI-free.
 
 CR, CA, and TA are independent: CA consumes the pure core's existing `Quic.CryptoPrimitives` and
 `Quic.Handshake` seams, not the CR package; TA consumes the pure `Quic.Handshake`/`Quic.Tls`
@@ -785,20 +792,22 @@ against an independent QUIC peer.
   provide `streamId`, `kind`, `closed`, bounded `read`, buffered `write` with `flush` and
   `finish`, `reset`, `stopSending`, and `close`, and the server handle provides `localAddr`,
   destination-CID demultiplexed `acceptConnection`, and `close`. `quic-driver-check`, linked
-  with `-lssl -lcrypto -luv`, runs nine real loopback behavior contract groups (22 cases)
-  through `tests/driver-check.sh` with runtime-generated temporary credentials: `DRV1`–`DRV9`
-  pin the TLS 1.3 handshake, idle timeout, connection close, concurrent bidirectional and
-  unidirectional streams with bounded reads and FIN, flow control and backpressure,
-  reset/stop-sending lifecycle, server refusal isolation, configuration and credential
-  refusals including mismatched ALPN and a peer-rejected handshake, and closing the server
-  with pending accept and close waiters; the register `tests/driver-contract.md` names the
-  groups `contract/drv-hs1` (1 case), `contract/drv-idle1` (1), `contract/drv-close1` (2),
-  `contract/drv-streams1` (2), `contract/drv-flow1` (2), `contract/drv-reset1` (9),
-  `contract/drv-isolate1` (1), `contract/drv-refuse1` (3), and `contract/drv-srvclose1` (1).
+  with `-lssl -lcrypto -luv`, runs ten real loopback behavior contract groups (23 cases)
+  through `tests/driver-check.sh` with runtime-generated temporary credentials: `DRV1`–`DRV10`
+  pin the TLS 1.3 handshake, a client Retry handshake over a Retry-issuing peer, idle timeout,
+  connection close, concurrent bidirectional and unidirectional streams with bounded reads and
+  FIN, flow control and backpressure, reset/stop-sending lifecycle, server refusal isolation,
+  configuration and credential refusals including mismatched ALPN and a peer-rejected
+  handshake, and closing the server with pending accept and close waiters; the register
+  `tests/driver-contract.md` names the groups `contract/drv-hs1` (1 case),
+  `contract/drv-idle1` (1), `contract/drv-close1` (2), `contract/drv-streams1` (2),
+  `contract/drv-flow1` (2), `contract/drv-reset1` (9), `contract/drv-isolate1` (1),
+  `contract/drv-refuse1` (3), `contract/drv-srvclose1` (1), and `contract/drv-retry1` (1).
   `contract-package.sh` (`PKG1`) verifies the pinned
   manifest, offline fixture bundles, and a fresh offline package build and check;
-  `contract-root-ffi-free.sh` (`FFI1`) verifies the unchanged, FFI-free root `Quic` boundary
-  with root `lake build` and `quic-check` green. The pure `Quic` library and root package
+  `contract-root-ffi-free.sh` (`FFI1`) verifies the FFI-free root `Quic` boundary with
+  required root paths and approved-path drift checks and root `lake build` and `quic-check`
+  green. The pure `Quic` library and root package
   remain FFI-free and green.
 - **IX — Independent OpenSSL QUIC peer interop (delivered, package `packages/quic-interop`).**
   The package requires the root `quic` package and `packages/quic-driver` by path (`../..`,
@@ -831,9 +840,9 @@ against an independent QUIC peer.
   gate legs, and SIGTERM/143 and SIGINT/130 signal diagnostics with live server-process
   cleanup) through `tests/interop-contract.sh --scenario IX1..IX6`. `interop.sh` is the last
   conditional clause of the roadmap gate. The pure `Quic` library and root `lakefile.lean`
-  remain FFI-free and unchanged, and root `quic-check` (241 groups, 8011 cases) and
-  `quic-driver-check` (nine groups, 22 cases) remain green. Retry, 0-RTT, session resumption,
-  connection migration, key update policy, and HTTP/3 remain later work.
+  remain FFI-free and unchanged, and root `quic-check` (249 groups, 8124 cases) and
+  `quic-driver-check` (ten groups, 23 cases) remain green. Server-side Retry generation, 0-RTT,
+  session resumption, connection migration, key update policy, and HTTP/3 remain later work.
 
 ## 14. Milestone 6 client seam and Retry
 
@@ -869,10 +878,11 @@ generic QUIC session and stream operations plus a synchronous owner-lane turn ho
   operations are `Awaitable`/machine-compatible so they can be awaited from compiled pinned-body
   machines as well as monadic task code; until LeanIn #284 lands the write view's `close` maps to
   finish.
-- **RT — client Retry (core QUIC).** Implement client-side QUIC Retry in the pure engine:
-  verify the Retry Integrity Tag against the original destination CID, adopt the Retry connection
-  ID and token, derive new Initial keys, resend Initial with the token while preserving the
-  original destination CID for transport-parameter validation, accept at most one Retry, and reject
+- **RT — client Retry (core QUIC, delivered).** Implement client-side QUIC Retry in the pure
+  engine: verify the Retry Integrity Tag against the original destination CID, adopt the Retry
+  connection ID and token, derive new Initial keys, resend Initial with the token while
+  preserving the original destination CID for transport-parameter validation, accept at most one
+  Retry, and reject
   malformed or unexpected Retry with typed errors. Cover the engine and driver behavior with
   vectors and contracts.
 

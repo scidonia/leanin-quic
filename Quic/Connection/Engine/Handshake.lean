@@ -247,7 +247,8 @@ yet stops the flush and remains queued; chunks for discarded levels are dropped 
 A chunk whose in-flight send is blocked by the congestion window is held with the remaining queue
 retained and earlier flushed chunks kept in the result. A chunk refused by the anti-amplification
 limit is moved into the withheld-send queue without consuming its send offset, packet number, or
-key state; remaining queued chunks wait behind it. -/
+key state; remaining queued chunks wait behind it. Initial CRYPTO chunks that are emitted or
+withheld are recorded in the state's `initialCryptoData` for a later Retry resend. -/
 def flushCryptoQueue {S : Type} (prim : CryptoPrimitives) (st : State S)
     (queue : List (EncryptionLevel × Bytes)) (actions : List Action) :
     Except ConnectionError (State S × List Action) :=
@@ -279,14 +280,17 @@ def flushCryptoQueue {S : Type} (prim : CryptoPrimitives) (st : State S)
                           frames := [frame]
                           cryptoLevel := some level
                           cryptoLength := data.length }
-                      .ok ({ st with
-                              pendingCrypto := rest
-                              heldSends := st.heldSends ++ [held] }, actions)
+                      let heldState : State S :=
+                        { st with
+                            pendingCrypto := rest
+                            heldSends := st.heldSends ++ [held] }
+                      .ok (State.noteInitialCrypto heldState level data, actions)
                   | .ok (.ok (st', datagram)) =>
                       let sp' := st'.packetSpace space
-                      let st'' :=
+                      let advanced :=
                         st'.withPacketSpace space
                           { sp' with cryptoSendOffset := sp.cryptoSendOffset + data.length }
+                      let st'' := State.noteInitialCrypto advanced level data
                       flushCryptoQueue prim st'' rest (actions ++ [.sendDatagram datagram])
                 else
                   .error (.stream .offsetOutOfRange)

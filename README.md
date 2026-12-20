@@ -11,11 +11,11 @@ Status: The pure, FFI-free core delivers the Q1 wire layer (varints, packet numb
 short packet headers, frames, transport parameters), the Q2 packet-protection layer (crypto
 primitive interface, initial-secret and TLS-secret key schedule, nonces, AEAD seal/open, header
 protection, key update, and key-phase and usage limits for AES-128-GCM and ChaCha20-Poly1305;
-the core's AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry with its
-Appendix A.4 integrity vectors is deferred), the Q3 stream/flow layer (stream IDs, sending and
-receiving state machines, flow-control accounting, receive-side stream-data reassembly with
-final-size consistency across FIN and RESET_STREAM, STREAM frame consumption and production, and
-`MAX_STREAMS` credit), the pure RFC 9001 TLS binding: the fakeable `Quic.Handshake` seam over a
+the core's AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384), the Q3 stream/flow
+layer (stream IDs, sending and receiving state machines, flow-control accounting, receive-side
+stream-data reassembly with final-size consistency across FIN and RESET_STREAM, STREAM frame
+consumption and production, and `MAX_STREAMS` credit), the pure RFC 9001 TLS binding: the
+fakeable `Quic.Handshake` seam over a
 raw TLS 1.3 session and the `Quic.Tls` mapping of TLS phases to QUIC encryption levels and
 CRYPTO streams, the `quic_transport_parameters` extension (0x39), TLS alerts and binding errors
 to CRYPTO_ERROR close codes, the cipher-suite allowlist and key mapping, and the QUIC key-update
@@ -31,17 +31,22 @@ congestion decisions, and bytes-in-flight accounting over explicit caller `Time`
 the pure Q4 connection engine (`Quic/Connection/Engine.lean` and `Quic/Connection/Engine/`):
 a deterministic QUIC v1 event/action engine over explicit `Quic.Time` and the
 `Quic.Handshake`/`Quic.Tls` seam, with per-level packet-number spaces and keys, packet assembly
-and parsing, CRYPTO handshake exchange, transport-parameter and connection-ID handling,
-ACK/recovery/PTO/NewReno integration, stream multiplexing and flow control over the stream
-core, anti-amplification, close and idle timeout, scripted client/server exchanges against an
-independent scripted peer (including loss, reorder, duplication, and delay), and kernel-checked
-engine invariants. It contains 23 proof modules with 75 kernel-checked theorem declarations
-under `Quic/Proof/`, and the runnable `quic-check` executable under `tests/` covers 241 groups
-and 8011 cases, including RFC 9001 Appendix A vectors, scripted fake-handshake cases, and
-packet-protection, TLS-binding, connection-support, recovery, and connection-engine behavior
-contracts. The engine decides and returns actions (datagrams to send, timers to arm, stream
-events to deliver, and a connection close); it never performs IO, reads a clock, or opens a
-socket. The delivered crypto FFI adapter (`packages/quic-crypto`, over `sc-crypto-ffi` v0.2.0)
+and parsing, client-side Retry handling (Retry Integrity Tag verification against the original
+destination CID, Retry connection-ID and token adoption, Initial key re-derivation,
+token-carrying Initial resend with the original destination CID preserved for
+transport-parameter validation, at most one Retry, and typed refusals for malformed, duplicate,
+or unexpected Retry), CRYPTO handshake exchange, transport-parameter and connection-ID
+handling, ACK/recovery/PTO/NewReno integration, stream multiplexing and flow control over the
+stream core, anti-amplification, close and idle timeout, scripted client/server exchanges
+against an independent scripted peer (including loss, reorder, duplication, and delay), and
+kernel-checked engine invariants. It contains 23 proof modules with 75 kernel-checked theorem
+declarations under `Quic/Proof/`, and the runnable `quic-check` executable under `tests/`
+covers 249 groups and 8124 cases, including RFC 9001 Appendix A vectors, scripted
+fake-handshake cases, and packet-protection, TLS-binding, connection-support, recovery, and
+connection-engine behavior contracts. The engine decides and returns actions (datagrams to send,
+timers to arm, stream events to deliver, and a connection close); it never performs IO, reads a
+clock, or opens a socket. The delivered crypto FFI adapter (`packages/quic-crypto`, over
+`sc-crypto-ffi` v0.2.0)
 supplies a concrete `Quic.CryptoPrimitives` plus raw HKDF, AEAD (AES-128-GCM, AES-256-GCM and
 ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and OS random bytes; the pure
 `Quic` library stays FFI-free, and its `CryptoPrimitives` interface maps only AES-128-GCM and
@@ -73,21 +78,23 @@ LeanIn owner-pinned UDP endpoint through the pure engine, `QuicCrypto.primitives
 and `shutdown`, stream handles support `streamId`, `kind`, `closed`, bounded `read`,
 buffered `write` with `flush` and `finish`, `reset`, `stopSending`, and `close`, and the
 server handle provides destination-CID demultiplexed `acceptConnection`. `quic-driver-check`
-links OpenSSL and libuv (`-lssl -lcrypto -luv`) and runs nine real loopback behavior contract
-groups (22 cases, register `tests/driver-contract.md`) through `tests/driver-check.sh` with
+links OpenSSL and libuv (`-lssl -lcrypto -luv`) and runs ten real loopback behavior contract
+groups (23 cases, register `tests/driver-contract.md`) through `tests/driver-check.sh` with
 credentials generated at run time under
 a temporary directory (no committed private keys, no public network): a real loopback
-client/server handshake, idle timeout, connection close, concurrent bidirectional and
-unidirectional streams with bounded reads and FIN, flow control and backpressure, stream
-reset/stop-sending lifecycle, server refusal isolation, configuration and credential refusals
-including mismatched ALPN and a peer-rejected handshake, and closing the server with pending
-accept and close waiters. The package's `packages/quic-driver/tests/contract-package.sh`
+client/server handshake, a client Retry handshake over a Retry-issuing peer, idle timeout,
+connection close, concurrent bidirectional and unidirectional streams with bounded reads and
+FIN, flow control and backpressure, stream reset/stop-sending lifecycle, server refusal
+isolation, configuration and credential refusals including mismatched ALPN and a
+peer-rejected handshake, and closing the server with pending accept and close waiters. The
+package's `packages/quic-driver/tests/contract-package.sh`
 (PKG1) verifies its pinned manifest, tracked offline dependency fixture bundles, and a fresh
 offline loopback build and check, and
-`packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the unchanged,
-FFI-free root `Quic` boundary with root `lake build` and `quic-check` green. The delivered
-independent OpenSSL QUIC peer interop package (`packages/quic-interop`) requires the root
-`quic` package and `packages/quic-driver` by path and inherits the driver's pinned
+`packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the FFI-free root
+`Quic` boundary with required root paths and approved-path drift checks and root `lake build`
+and `quic-check` green. The delivered independent OpenSSL QUIC peer interop package
+(`packages/quic-interop`) requires the root `quic` package and `packages/quic-driver` by path
+and inherits the driver's pinned
 `sc-crypto-ffi` v0.2.0, LeanIn v0.27.0, and `sc-tls-lean` v0.8.0 manifest pins; its
 `quic-interop-server` executable drives the delivered `QuicDriver.Server.start` with
 `QuicCrypto.primitives`, real `QuicTls.adapter`, and the live `LeanIn.Runtime.Clock.live` on
@@ -101,9 +108,9 @@ pins `IX1`–`IX6` (success and positive control, missing OpenSSL, untrusted CA,
 combined root purity/coexistence and gate legs, and SIGTERM/143 and SIGINT/130 signal
 diagnostics with server-process cleanup) through `tests/interop-contract.sh`; the package
 carries no separate `PKG1`/`FFI1` boundary scripts or offline dependency fixture bundles.
-HTTP/3 (in `sc-http-lean`) remains planned; Retry, pure-core AES-256-GCM and
-`TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and pure-core socket
-behavior remain deferred. The
+HTTP/3 (in `sc-http-lean`) remains planned; server-side Retry generation, pure-core
+AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and
+pure-core socket behavior remain deferred. The
 `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
 reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 `ROADMAP.md` records the exploration: what QUIC requires, what "verified" should mean
@@ -140,7 +147,7 @@ nix develop "path:$PWD" -c bash -c 'bash packages/quic-interop/interop.sh'
 ```
 
 `lake build` builds the pure `Quic` library, the only default target. `quic-check` is the
-runnable check executable under `tests/` (241 groups, 8011 cases); it is not part of the default
+runnable check executable under `tests/` (249 groups, 8124 cases); it is not part of the default
 target, and test and package sources stay out of it. `packages/quic-crypto` is a separate Lake
 package that requires the root `quic` package and pins `sc-crypto-ffi` v0.2.0 from
 `scidonia/sc-crypto-lean` (`packages/sc-crypto-ffi`); its `lake build` compiles the `QuicCrypto`
@@ -163,23 +170,26 @@ builds the independent OpenSSL QUIC-TLS C peer and drives 12 adapter and peer co
 (no committed private keys, no public network). The package's
 `packages/quic-tls/tests/contract-package.sh` (PKG1) and
 `packages/quic-tls/tests/contract-root-ffi-free.sh` (FFI1) verify its pinned manifest and
-offline bundle provisioning, and the FFI-free, unchanged root `Quic` boundary with root `lake
-build` and `quic-check` green (241 groups, 8011 cases), respectively.
+offline bundle provisioning, and the FFI-free root `Quic` boundary with required root paths
+and approved-path drift checks and root `lake build` and `quic-check` green (249 groups, 8124
+cases), respectively.
 
 `packages/quic-driver` is a separate Lake package that requires the root `quic` package and
 the three adapter packages by path (`../quic-crypto`, `../leanin-quic`, `../quic-tls`), pins
 `sc-crypto-ffi` v0.2.0, LeanIn v0.27.0, and `sc-tls-lean` v0.8.0 in its manifest, and ships
 three tracked offline dependency fixture bundles under `tests/fixtures/`. Its `lake build`
 compiles the `QuicDriver` library, and `quic-driver-check` links OpenSSL and libuv
-(`-lssl -lcrypto -luv`) and runs nine real loopback behavior contract groups (22 cases)
+(`-lssl -lcrypto -luv`) and runs ten real loopback behavior contract groups (23 cases)
 through `tests/driver-check.sh` with credentials generated at run time under a temporary
-directory (no committed private keys, no public network): real handshake, idle timeout,
-connection close, concurrent streams, flow control, reset/stop-sending lifecycle, server
-refusal isolation, configuration/credential refusals, and server close with pending waiters.
+directory (no committed private keys, no public network): real handshake, client Retry
+handshake over a Retry-issuing peer, idle timeout, connection close, concurrent streams, flow
+control, reset/stop-sending lifecycle, server refusal isolation, configuration/credential
+refusals, and server close with pending waiters.
 The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies its pinned
 manifest, fixture bundles, and a fresh offline package build and check, and
-`packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the unchanged,
-FFI-free root `Quic` boundary with root `lake build` and `quic-check` green.
+`packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the FFI-free root
+`Quic` boundary with required root paths and approved-path drift checks and root `lake build`
+and `quic-check` green.
 
 `packages/quic-interop` is a separate Lake package that requires the root `quic` package and
 `packages/quic-driver` by path (`../..`, `../quic-driver`), inherits the same pinned

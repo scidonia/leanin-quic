@@ -696,7 +696,7 @@ def keysSpacesCases : List CheckCase :=
       keylessHsError
   , checkEq "zero-rtt/unsupported" (some (.error .unsupportedFeature))
       (stepFrom .server t0 (.receiveDatagram [0xD0, 0x00, 0x00, 0x00, 0x01]))
-  , checkEq "retry/unsupported" (some (.error .unsupportedFeature))
+  , checkEq "retry/unsupported" (some (.error (.codec .truncated)))
       (stepFrom .server t0 (.receiveDatagram [0xF0, 0x00, 0x00, 0x00, 0x01]))
   , checkBool "initial/accepted-control"
       (match acceptedResult? with
