@@ -10,6 +10,8 @@ import Quic.PacketNumber
 send state's keys through `sealWithSendState`, and applies header protection through
 `applyHeaderProtection`, producing a protected Initial or Handshake long-header packet or a
 protected 1-RTT short-header packet, padded only to the header-protection sample minimum.
+`assemblePacketWithToken` adds the outgoing Initial token to Initial long headers while keeping
+Handshake headers token-empty; `assemblePacket` is its token-empty wrapper.
 `State.assembleDatagram` additionally expands a datagram carrying an Initial packet to the
 RFC 9000 §14.1 minimum datagram size of 1200 bytes by appending PADDING frames to the Initial
 packet's plaintext, classifies a packet as in flight from its final transmitted plaintext
@@ -92,7 +94,8 @@ private def samplePaddingCount
     minPlaintext - plaintextLen
   else 0
 
-/-- Assemble and protect one packet for `space`.
+/-- Assemble and protect one packet for `space`, placing `token` in an Initial long header and
+leaving Handshake long headers token-empty.
 
 The packet number width is selected from `fullPn` and `largestAcked`; Initial and Handshake
 packets use long headers and Application packets use short headers with the send state's key
@@ -100,13 +103,14 @@ phase. A payload shorter than the header-protection sample window is padded with
 This single-packet helper applies no datagram-size floor; callers that need one expand the
 frames before calling it. The protected packet bytes and the send state with its
 encrypted-packet count advanced are returned. -/
-def assemblePacket
+def assemblePacketWithToken
     (prim : CryptoPrimitives)
     (localScid activeDcid : Bytes)
     (space : PacketNumberSpace)
     (sendState : PacketSendState)
     (fullPn : Nat)
     (largestAcked : Option Nat)
+    (token : Bytes)
     (frames : List Frame) :
     Except ConnectionError (Bytes × PacketSendState) :=
   match encodeFrames frames with
@@ -136,12 +140,16 @@ def assemblePacket
             match space with
             | .initial => .initial
             | _ => .handshake
+          let headerToken : Bytes :=
+            match space with
+            | .initial => token
+            | _ => []
           let header : LongHeader :=
             { headerType := headerType
               version := 1
               dcid := activeDcid
               scid := localScid
-              token := []
+              token := headerToken
               integrityTag := []
               pnLength := pnLength
               packetNumber := truncated
@@ -151,6 +159,19 @@ def assemblePacket
           | .ok encoded =>
               let aad := encoded.take (encoded.length - ciphertextLen)
               sealProtected prim sendState fullPn pnLength ciphertextLen aad plaintext
+
+/-- Assemble and protect one packet with an empty token on long headers. -/
+def assemblePacket
+    (prim : CryptoPrimitives)
+    (localScid activeDcid : Bytes)
+    (space : PacketNumberSpace)
+    (sendState : PacketSendState)
+    (fullPn : Nat)
+    (largestAcked : Option Nat)
+    (frames : List Frame) :
+    Except ConnectionError (Bytes × PacketSendState) :=
+  assemblePacketWithToken prim localScid activeDcid space sendState fullPn largestAcked
+    [] frames
 
 /-- Header fields needed to locate the protected packet number and packet boundary before
 header protection is removed. -/
@@ -239,8 +260,9 @@ def parseProtectedLong (bs : Bytes) : Except CodecError ProtectedLongHeader :=
                                                     remaining := remaining }
         | _ => .error .truncated
 
-/-- A decoded packet: its space, reconstructed full packet number, decoded frames, and header
-identities for Initial peer-CID tracking. -/
+/-- A decoded packet: its space, reconstructed full packet number, decoded frames, header
+identities for Initial peer-CID tracking, and the Retry header and tag-less wire bytes when the
+packet is a Retry. -/
 structure DecodedPacket where
   space : PacketNumberSpace
   packetNumber : Nat
@@ -248,6 +270,10 @@ structure DecodedPacket where
   headerType : Option LongHeaderType := none
   dcid : Bytes := []
   scid : Bytes := []
+  /-- Decoded Retry long header, present only for a Retry packet. -/
+  retryHeader : Option LongHeader := none
+  /-- Retry packet wire bytes without the trailing 16-byte integrity tag. -/
+  retryPacketNoTag : Option Bytes := none
   deriving Repr, DecidableEq, BEq
 
 /-- Decode one protected long-header packet and the remaining coalesced datagram bytes. -/
@@ -261,7 +287,19 @@ def decodeLongPacket
       if typeBits == 1 then
         .error .unsupportedFeature
       else if typeBits == 3 then
-        .error .unsupportedFeature
+        match decodeLongHeader bs with
+        | .error e => .error (.codec e)
+        | .ok (h, _, rest) =>
+            let retryPacketNoTag := bs.take (bs.length - 16)
+            .ok
+              ({ space := .application
+                 packetNumber := 0
+                 frames := []
+                 headerType := some .retry
+                 dcid := h.dcid
+                 scid := h.scid
+                 retryHeader := some h
+                 retryPacketNoTag := some retryPacketNoTag }, rest)
       else
         match parseProtectedLong bs with
         | .error e => .error (.codec e)
@@ -423,8 +461,10 @@ plus the plaintext length plus the authentication tag. The `Length` varint encod
 it selects. When no width yields a length at least `encodedLen`, `encodedLen` is returned
 unchanged. -/
 private def initialTargetPlaintextLength
-    (dcidLen scidLen pnLength tagLength target encodedLen : Nat) : Nat :=
-  let headerPrefixLen := 1 + 4 + 1 + dcidLen + 1 + scidLen + 1 + pnLength + tagLength
+    (dcidLen scidLen tokenLen pnLength tagLength target encodedLen : Nat) : Nat :=
+  let headerPrefixLen :=
+    1 + 4 + 1 + dcidLen + 1 + scidLen
+      + varintWireWidth tokenLen + tokenLen + pnLength + tagLength
   let budget := target - headerPrefixLen
   let forWidth (w : Nat) : Option Nat :=
     if w ≤ budget then
@@ -508,8 +548,8 @@ def assembleDatagram (prim : CryptoPrimitives) (st : State S)
                       let tagLength := sendState.keys.algorithm.tagLength
                       let targetPlaintext :=
                         initialTargetPlaintextLength st.activeDcid.length
-                          st.config.localInitialScid.length pnLength tagLength 1200
-                          encoded.length
+                          st.config.localInitialScid.length st.initialToken.length
+                          pnLength tagLength 1200 encoded.length
                       targetPlaintext - encoded.length
                   | _ => 0
                 let sendFrames :=
@@ -519,8 +559,9 @@ def assembleDatagram (prim : CryptoPrimitives) (st : State S)
                 match encodeFrames sendFrames with
                 | .error e => .error e
                 | .ok encodedSend =>
-                    match assemblePacket prim st.config.localInitialScid st.activeDcid space
-                        sendState fullPn sp.recovery.largestAcked sendFrames with
+                    match assemblePacketWithToken prim st.config.localInitialScid st.activeDcid
+                        space sendState fullPn sp.recovery.largestAcked st.initialToken
+                        sendFrames with
                     | .error e => .error e
                     | .ok (datagram, sendState') =>
                         let ackEliciting := frames.any frameIsAckEliciting

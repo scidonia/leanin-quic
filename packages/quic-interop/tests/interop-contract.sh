@@ -651,18 +651,208 @@ scenario_IX5() {
   [[ -f packages/quic-interop/lakefile.lean ]] ||
     fail "packages/quic-interop/lakefile.lean is missing"
 
-  local diff_out="" diff_status=0
-  diff_out="$(git diff --exit-code "$base_rev" -- Quic lakefile.lean tests 2>&1)" || diff_status=$?
-  [[ "$diff_status" -eq 0 ]] ||
-    fail "root paths differ from $base_rev (git diff exit $diff_status): $diff_out"
-  [[ -z "$diff_out" ]] || fail "git diff produced output despite exit 0: $diff_out"
+  grep -Fq 'packages/leanin-quic' lakefile.lean ||
+    fail "lakefile.lean does not name packages/leanin-quic"
 
-  local status_out
-  status_out="$(git status --porcelain -- Quic lakefile.lean tests)"
-  [[ -z "$status_out" ]] || fail "root paths have working-tree changes: $status_out"
+  local -a root_pkg_tokens=()
+  mapfile -t root_pkg_tokens < <(grep -oE 'packages/[A-Za-z0-9][A-Za-z0-9_.-]*' lakefile.lean || true)
+  [[ "${#root_pkg_tokens[@]}" -gt 0 ]] ||
+    fail "lakefile.lean has no packages/<name> path token"
+  local token
+  for token in "${root_pkg_tokens[@]}"; do
+    [[ "$token" == "packages/leanin-quic" ]] ||
+      fail "lakefile.lean names another package path: $token"
+  done
+  printf '%s\n' 'The package lives under `packages/probe-pkg`.' > "$tmp/pkg-token-probe.lean"
+  local probe_tokens=""
+  probe_tokens="$(grep -oE 'packages/[A-Za-z0-9][A-Za-z0-9_.-]*' "$tmp/pkg-token-probe.lean" || true)"
+  [[ "$probe_tokens" == "packages/probe-pkg" ]] ||
+    fail "control failed: packages/<name> token detector did not report packages/probe-pkg"
+  rm -f "$tmp/pkg-token-probe.lean" || fail "could not remove the package-token probe file"
+
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'package quic where' ||
+    fail "lakefile.lean does not declare package quic where"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'version := v!"0.1.0"' ||
+    fail "lakefile.lean does not declare version := v!\"0.1.0\""
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'description := "A pure, FFI-free QUIC protocol core for Lean 4; the LeanIn carrier is the separate package leanin-quic."' ||
+    fail "lakefile.lean does not keep the package description"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'keywords := #["quic", "transport", "leanin"]' ||
+    fail "lakefile.lean does not keep the package keywords"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'license := "Apache-2.0"' ||
+    fail "lakefile.lean does not declare license := \"Apache-2.0\""
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'licenseFiles := #["LICENSE", "NOTICE"]' ||
+    fail "lakefile.lean does not declare licenseFiles := #[\"LICENSE\", \"NOTICE\"]"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'fixedToolchain := true' ||
+    fail "lakefile.lean does not set fixedToolchain := true"
+  grep -Eq '^[[:space:]]*lean_lib Quic([[:space:]]|$)' lakefile.lean ||
+    fail "lakefile.lean does not declare lean_lib Quic"
+  grep -Eq '^[[:space:]]*lean_lib QuicCheckSupport([[:space:]]|$)' lakefile.lean ||
+    fail "lakefile.lean does not declare lean_lib QuicCheckSupport"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'lean_exe «quic-check» where' ||
+    fail "lakefile.lean does not declare lean_exe «quic-check» where"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'globs := #[.andSubmodules `Quic]' ||
+    fail "lakefile.lean does not keep globs := #[.andSubmodules `Quic]"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'globs := #[.submodules `QuicCheck]' ||
+    fail "lakefile.lean does not keep globs := #[.submodules `QuicCheck]"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'root := `QuicCheck' ||
+    fail "lakefile.lean does not keep root := \`QuicCheck"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'srcDir := "tests"' ||
+    fail "lakefile.lean does not keep srcDir := \"tests\""
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'supportInterpreter := true' ||
+    fail "lakefile.lean does not keep supportInterpreter := true"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'extraDepTargets := #[`QuicCheckSupport]' ||
+    fail "lakefile.lean does not keep extraDepTargets := #[\`QuicCheckSupport]"
+
+  approved_root_path() {
+    case "$1" in
+      Quic/Connection/Engine.lean|Quic/Connection/Engine/*|Quic/Error.lean|Quic/Proof/*|tests/QuicCheck/Vectors.lean|tests/QuicCheck/Contracts.lean|tests/QuicCheck/Vectors/*|tests/QuicCheck/Contracts/*)
+        return 0
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  }
+
+  approved_root_path "Quic/Connection/Engine/Retry.lean" ||
+    fail "control failed: approved-path predicate rejected Quic/Connection/Engine/Retry.lean"
+  if approved_root_path "Quic/Packet.lean"; then
+    fail "control failed: approved-path predicate accepted Quic/Packet.lean"
+  fi
+
+  check_approved_root_drift() {
+    local repo_dir="$1"
+    local base_ref="$2"
+    local drift_file
+    drift_file="$(mktemp "$tmp/root-drift.XXXXXX")" ||
+      fail "approved-path drift check could not create a temporary file"
+
+    local diff_output=""
+    local diff_status=0
+    diff_output="$(git -C "$repo_dir" diff --name-only "$base_ref" -- Quic tests 2>&1)" ||
+      diff_status=$?
+    if [[ "$diff_status" -ne 0 ]]; then
+      rm -f "$drift_file"
+      fail "approved-path drift check could not run (git diff exit $diff_status): $diff_output"
+    fi
+    printf '%s\n' "$diff_output" > "$drift_file"
+
+    local others_output=""
+    local others_status=0
+    others_output="$(git -C "$repo_dir" ls-files --others --exclude-standard -- Quic tests 2>&1)" ||
+      others_status=$?
+    if [[ "$others_status" -ne 0 ]]; then
+      rm -f "$drift_file"
+      fail "approved-path drift check could not run (git ls-files exit $others_status): $others_output"
+    fi
+    printf '%s\n' "$others_output" >> "$drift_file"
+
+    local drift_path
+    while IFS= read -r drift_path; do
+      [[ -n "$drift_path" ]] || continue
+      approved_root_path "$drift_path" || {
+        rm -f "$drift_file"
+        fail "unauthorized root path drift: $drift_path (base $base_ref)"
+      }
+    done < "$drift_file"
+    rm -f "$drift_file"
+  }
+
+  control_empty_tree() {
+    local repo_dir="$1"
+    local tree=""
+    tree="$(git -C "$repo_dir" mktree </dev/null)" || return 1
+    [[ "$tree" == "4b825dc642cb6eb9a060e54bf8d69288fbee4904" ]] || return 1
+    printf '%s\n' "$tree"
+  }
+
+  local tracked_control_repo="$tmp/control-tracked"
+  git init -q "$tracked_control_repo" ||
+    fail "control setup failed: could not initialize $tracked_control_repo"
+  mkdir -p "$tracked_control_repo/Quic"
+  printf '%s\n' 'theorem controlTracked : True := trivial' > "$tracked_control_repo/Quic/Packet.lean"
+  git -C "$tracked_control_repo" add Quic/Packet.lean ||
+    fail "control setup failed: could not stage Quic/Packet.lean"
+  local tracked_empty_tree=""
+  tracked_empty_tree="$(control_empty_tree "$tracked_control_repo")" ||
+    fail "control setup failed: could not compute the empty tree for $tracked_control_repo"
+  local tracked_output=""
+  local tracked_status=0
+  tracked_output="$(check_approved_root_drift "$tracked_control_repo" "$tracked_empty_tree" 2>&1)" ||
+    tracked_status=$?
+  [[ "$tracked_status" -ne 0 ]] ||
+    fail "control failed: tracked Quic/Packet.lean was not reported as unauthorized drift"
+  [[ "$tracked_output" == *"unauthorized root path drift: Quic/Packet.lean (base $tracked_empty_tree)"* ]] ||
+    fail "control failed: tracked drift output did not name Quic/Packet.lean and base $tracked_empty_tree: $tracked_output"
+
+  local untracked_control_repo="$tmp/control-untracked"
+  git init -q "$untracked_control_repo" ||
+    fail "control setup failed: could not initialize $untracked_control_repo"
+  mkdir -p "$untracked_control_repo/Quic"
+  printf '%s\n' 'theorem controlUntracked : True := trivial' > "$untracked_control_repo/Quic/Stray.lean"
+  local untracked_empty_tree=""
+  untracked_empty_tree="$(control_empty_tree "$untracked_control_repo")" ||
+    fail "control setup failed: could not compute the empty tree for $untracked_control_repo"
+  local untracked_output=""
+  local untracked_status=0
+  untracked_output="$(check_approved_root_drift "$untracked_control_repo" "$untracked_empty_tree" 2>&1)" ||
+    untracked_status=$?
+  [[ "$untracked_status" -ne 0 ]] ||
+    fail "control failed: untracked Quic/Stray.lean was not reported as unauthorized drift"
+  [[ "$untracked_output" == *"unauthorized root path drift: Quic/Stray.lean (base $untracked_empty_tree)"* ]] ||
+    fail "control failed: untracked drift output did not name Quic/Stray.lean and base $untracked_empty_tree: $untracked_output"
+
+  local approved_control_repo="$tmp/control-approved"
+  git init -q "$approved_control_repo" ||
+    fail "control setup failed: could not initialize $approved_control_repo"
+  mkdir -p "$approved_control_repo/Quic/Connection/Engine"
+  printf '%s\n' 'theorem controlApproved : True := trivial' > "$approved_control_repo/Quic/Connection/Engine/Retry.lean"
+  git -C "$approved_control_repo" add Quic/Connection/Engine/Retry.lean ||
+    fail "control setup failed: could not stage Quic/Connection/Engine/Retry.lean"
+  local approved_empty_tree=""
+  approved_empty_tree="$(control_empty_tree "$approved_control_repo")" ||
+    fail "control setup failed: could not compute the empty tree for $approved_control_repo"
+  local approved_output=""
+  local approved_status=0
+  approved_output="$(check_approved_root_drift "$approved_control_repo" "$approved_empty_tree" 2>&1)" ||
+    approved_status=$?
+  [[ "$approved_status" -eq 0 ]] ||
+    fail "control failed: approved inventory Quic/Connection/Engine/Retry.lean was reported as drift: $approved_output"
+  [[ -z "$approved_output" ]] ||
+    fail "control failed: approved inventory produced unexpected output: $approved_output"
+
+  check_approved_root_drift "$repo_root" "$base_rev"
+
+  local required
+  for required in \
+    Quic/Connection/Engine/Retry.lean \
+    tests/QuicCheck/Vectors/ConnectionEngine/Retry.lean \
+    tests/QuicCheck/Contracts/ConnectionEngine/Retry.lean; do
+    [[ -f "$required" ]] || fail "required RT path is missing: $required"
+  done
+  grep -Fq 'QuicCheck.Vectors.ConnectionEngine.Retry' \
+    tests/QuicCheck/Vectors/ConnectionEngine.lean ||
+    fail "tests/QuicCheck/Vectors/ConnectionEngine.lean does not import or name QuicCheck.Vectors.ConnectionEngine.Retry"
+  grep -Fq 'QuicCheck.Contracts.ConnectionEngine.Retry' \
+    tests/QuicCheck/Contracts/ConnectionEngine.lean ||
+    fail "tests/QuicCheck/Contracts/ConnectionEngine.lean does not import or name QuicCheck.Contracts.ConnectionEngine.Retry"
 
   expect_grep_exit1 "root FFI search" -rnE \
-    '^import (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic lakefile.lean
+    '^import (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic tests lakefile.lean
 
   local control_import="" control_status=0
   control_import="$(grep -nE '^import Tls\.Handshake$' packages/quic-tls/QuicTls/Adapter.lean 2>&1)" ||

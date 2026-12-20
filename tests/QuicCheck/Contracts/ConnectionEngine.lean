@@ -4,6 +4,7 @@ import QuicCheck.Contracts.ConnectionEngine.Recovery
 import QuicCheck.Contracts.ConnectionEngine.Streams
 import QuicCheck.Contracts.ConnectionEngine.Close
 import QuicCheck.Contracts.ConnectionEngine.Exchange
+import QuicCheck.Contracts.ConnectionEngine.Retry
 
 /-!
 # Connection-engine behavior contract groups
@@ -17,7 +18,7 @@ namespace ConnectionEngine
 
 def groups : List CheckGroup :=
   Packet.groups ++ Handshake.groups ++ Recovery.groups ++ Streams.groups ++ Close.groups
-    ++ Exchange.groups
+    ++ Exchange.groups ++ Retry.groups
 
 
 end ConnectionEngine

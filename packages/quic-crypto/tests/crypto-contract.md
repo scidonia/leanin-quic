@@ -152,21 +152,53 @@ boundary, and the FFI-free root `Quic` package with the adapter package present.
 - **Actor**: repository verifier or gate running
   `bash packages/quic-crypto/tests/contract-root-ffi-free.sh` from the repository root.
 - **Boundary**: the combined root pure `Quic` package and coexisting
-  `packages/quic-crypto` FFI adapter package; observed through file search, comparison of the
-  root paths against base revision `d43648786d80dc439de1bab8f7471e6494efa739`, and root
-  `lake build` and `lake exe quic-check` exit status.
+  `packages/quic-crypto` FFI adapter package; observed through file search, root `lakefile.lean`
+  content assertions, required RT root path and registry assertions, an approved-path drift
+  check over `Quic/` and `tests/` against base revision
+  `d43648786d80dc439de1bab8f7471e6494efa739` with a same-run control exercising the complete
+  tracked+untracked inventory/filter path on temporary git repositories (tracked, untracked,
+  and approved-inventory controls), and root `lake build` and `lake exe quic-check`
+  exit status.
 - **Observable outcome**: the script resolves the repository root from its own path, changes
   to that root, and exits nonzero on any mismatch: the adapter package exists and
   `packages/quic-crypto/lakefile.lean` contains `sc-crypto-ffi` and
   `packages/quic-crypto/QuicCrypto.lean` contains `import ScCrypto`, so the check is
-  non-vacuous; `grep -rnE '^import (ScCrypto|LeanIn|Std\.Async)|@\[extern' Quic lakefile.lean`
+  non-vacuous; `grep -rnE '^import (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic tests lakefile.lean`
   produces no matches (exit 1), and `grep -nE '^require|sc-crypto-ffi|quic-crypto' lakefile.lean`
   produces no matches; affirmative controls in the same run find `structure CryptoPrimitives`
   at `Quic/Crypto.lean:70`, find `import ScCrypto` in `packages/quic-crypto/QuicCrypto.lean`
   with the same import alternation, find `sc-crypto-ffi` in
   `packages/quic-crypto/lakefile.lean`, and match `@[extern "probe"]` in a temporary file
-  created under `mktemp -d` and removed on exit; `git diff --exit-code d43648786d80dc439de1bab8f7471e6494efa739 -- Quic lakefile.lean tests`
-  exits 0 and `git status --porcelain -- Quic lakefile.lean tests` is empty; and
+  created under `mktemp -d` and removed on exit; root `lakefile.lean` names
+  `packages/leanin-quic`, its `packages/<name>` path-token census yields only
+  `packages/leanin-quic` while the same detector reports `packages/probe-pkg` in a temporary
+  probe file removed on exit, and `lakefile.lean` still declares `package quic where`,
+  `version := v!"0.1.0"`,
+  `description := "A pure, FFI-free QUIC protocol core for Lean 4; the LeanIn carrier is the separate package leanin-quic."`,
+  `keywords := #["quic", "transport", "leanin"]`,
+  `license := "Apache-2.0"`, `licenseFiles := #["LICENSE", "NOTICE"]`,
+  `fixedToolchain := true`, `lean_lib Quic`, `lean_lib QuicCheckSupport`, `lean_exe
+  «quic-check» where`, `globs := #[.andSubmodules \`Quic]`, `globs := #[.submodules \`QuicCheck]`,
+  `root := \`QuicCheck`, `srcDir := "tests"`, `supportInterpreter := true`, and
+  `extraDepTargets := #[\`QuicCheckSupport]`; required RT root paths
+  `Quic/Connection/Engine/Retry.lean`, `tests/QuicCheck/Vectors/ConnectionEngine/Retry.lean`,
+  and `tests/QuicCheck/Contracts/ConnectionEngine/Retry.lean` exist as files while
+  `tests/QuicCheck/Vectors/ConnectionEngine.lean` imports or names
+  `QuicCheck.Vectors.ConnectionEngine.Retry` and
+  `tests/QuicCheck/Contracts/ConnectionEngine.lean` imports or names
+  `QuicCheck.Contracts.ConnectionEngine.Retry`; the approved-path drift check collects
+  `git diff --name-only d43648786d80dc439de1bab8f7471e6494efa739 -- Quic tests` and
+  `git ls-files --others --exclude-standard -- Quic tests` and exits nonzero when any reported
+  path fails the approved root-path shell case globs `Quic/Connection/Engine.lean`,
+  `Quic/Connection/Engine/*`, `Quic/Error.lean`, `Quic/Proof/*`, `tests/QuicCheck/Vectors.lean`,
+  `tests/QuicCheck/Contracts.lean`, `tests/QuicCheck/Vectors/*`, and
+  `tests/QuicCheck/Contracts/*`, while an affirmative control in the same run accepts
+  `Quic/Connection/Engine/Retry.lean` and rejects `Quic/Packet.lean` on probe path strings; the
+  same-run inventory control exercises the complete tracked+untracked inventory/filter path
+  through that shared drift function on temporary git repositories, with a tracked control
+  staging `Quic/Packet.lean` that must be reported as drift, an untracked control leaving
+  `Quic/Stray.lean` untracked that must be reported as drift, and an approved-inventory control
+  staging `Quic/Connection/Engine/Retry.lean` that must report no violation; and
   `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe quic-check'` exits 0.
 - **Focused command**:
   ```bash

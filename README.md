@@ -1,7 +1,7 @@
 # leanin-quic
 
 A Lean 4 QUIC stack: a runtime-free QUIC protocol core intended to be machine-checked, with a
-LeanIn carrier package at `packages/quic-leanin` that runs it on LeanIn's UDP datagram socket,
+LeanIn carrier package at `packages/leanin-quic` that runs it on LeanIn's UDP datagram socket,
 a loopback connection driver at `packages/quic-driver` that wires the core to the concrete
 crypto and TLS adapters over that carrier, and an independent OpenSSL QUIC peer interop check
 at `packages/quic-interop` that drives the delivered loopback server against OpenSSL's
@@ -11,11 +11,11 @@ Status: The pure, FFI-free core delivers the Q1 wire layer (varints, packet numb
 short packet headers, frames, transport parameters), the Q2 packet-protection layer (crypto
 primitive interface, initial-secret and TLS-secret key schedule, nonces, AEAD seal/open, header
 protection, key update, and key-phase and usage limits for AES-128-GCM and ChaCha20-Poly1305;
-the core's AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384, and Retry with its
-Appendix A.4 integrity vectors is deferred), the Q3 stream/flow layer (stream IDs, sending and
-receiving state machines, flow-control accounting, receive-side stream-data reassembly with
-final-size consistency across FIN and RESET_STREAM, STREAM frame consumption and production, and
-`MAX_STREAMS` credit), the pure RFC 9001 TLS binding: the fakeable `Quic.Handshake` seam over a
+the core's AES-256-GCM and `TLS_AES_256_GCM_SHA384` wait for HKDF-SHA384), the Q3 stream/flow
+layer (stream IDs, sending and receiving state machines, flow-control accounting, receive-side
+stream-data reassembly with final-size consistency across FIN and RESET_STREAM, STREAM frame
+consumption and production, and `MAX_STREAMS` credit), the pure RFC 9001 TLS binding: the
+fakeable `Quic.Handshake` seam over a
 raw TLS 1.3 session and the `Quic.Tls` mapping of TLS phases to QUIC encryption levels and
 CRYPTO streams, the `quic_transport_parameters` extension (0x39), TLS alerts and binding errors
 to CRYPTO_ERROR close codes, the cipher-suite allowlist and key mapping, and the QUIC key-update
@@ -31,22 +31,27 @@ congestion decisions, and bytes-in-flight accounting over explicit caller `Time`
 the pure Q4 connection engine (`Quic/Connection/Engine.lean` and `Quic/Connection/Engine/`):
 a deterministic QUIC v1 event/action engine over explicit `Quic.Time` and the
 `Quic.Handshake`/`Quic.Tls` seam, with per-level packet-number spaces and keys, packet assembly
-and parsing, CRYPTO handshake exchange, transport-parameter and connection-ID handling,
-ACK/recovery/PTO/NewReno integration, stream multiplexing and flow control over the stream
-core, anti-amplification, close and idle timeout, scripted client/server exchanges against an
-independent scripted peer (including loss, reorder, duplication, and delay), and kernel-checked
-engine invariants. It contains 23 proof modules with 75 kernel-checked theorem declarations
-under `Quic/Proof/`, and the runnable `quic-check` executable under `tests/` covers 241 groups
-and 8011 cases, including RFC 9001 Appendix A vectors, scripted fake-handshake cases, and
-packet-protection, TLS-binding, connection-support, recovery, and connection-engine behavior
-contracts. The engine decides and returns actions (datagrams to send, timers to arm, stream
-events to deliver, and a connection close); it never performs IO, reads a clock, or opens a
-socket. The delivered crypto FFI adapter (`packages/quic-crypto`, over `sc-crypto-ffi` v0.2.0)
+and parsing, client-side Retry handling (Retry Integrity Tag verification against the original
+destination CID, Retry connection-ID and token adoption, Initial key re-derivation,
+token-carrying Initial resend with the original destination CID preserved for
+transport-parameter validation, at most one Retry, and typed refusals for malformed, duplicate,
+or unexpected Retry), CRYPTO handshake exchange, transport-parameter and connection-ID
+handling, ACK/recovery/PTO/NewReno integration, stream multiplexing and flow control over the
+stream core, anti-amplification, close and idle timeout, scripted client/server exchanges
+against an independent scripted peer (including loss, reorder, duplication, and delay), and
+kernel-checked engine invariants. It contains 23 proof modules with 75 kernel-checked theorem
+declarations under `Quic/Proof/`, and the runnable `quic-check` executable under `tests/`
+covers 249 groups and 8124 cases, including RFC 9001 Appendix A vectors, scripted
+fake-handshake cases, and packet-protection, TLS-binding, connection-support, recovery, and
+connection-engine behavior contracts. The engine decides and returns actions (datagrams to send,
+timers to arm, stream events to deliver, and a connection close); it never performs IO, reads a
+clock, or opens a socket. The delivered crypto FFI adapter (`packages/quic-crypto`, over
+`sc-crypto-ffi` v0.2.0)
 supplies a concrete `Quic.CryptoPrimitives` plus raw HKDF, AEAD (AES-128-GCM, AES-256-GCM and
 ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and OS random bytes; the pure
 `Quic` library stays FFI-free, and its `CryptoPrimitives` interface maps only AES-128-GCM and
 ChaCha20-Poly1305, with AES-256-GCM on the package raw surface. The LeanIn carrier (Q6,
-`packages/quic-leanin`) is delivered over LeanIn v0.27.0: a client and server carrier on
+`packages/leanin-quic`) is delivered over LeanIn v0.27.0: a client and server carrier on
 owner-pinned UDP endpoints with destination-CID demux, opaque connection and stream handles
 (`read`/`write`/`flush`/`close` plus `finish`/`reset`/`stopSending`), explicit clock timers,
 close, and typed errors, with injectable deterministic fake handshake and crypto seams and a
@@ -59,35 +64,123 @@ binding errors and close codes; its pure `QuicTls.Config`, mapping, and
 `processNativeEvents` projection feed `Quic.Tls` without exposing a pure `Quic.Handshake`
 value, and the pure `Quic` library stays FFI-free. The delivered loopback connection driver
 (`packages/quic-driver`) requires the root `quic` package and the three adapter packages by
-path (`../quic-crypto`, `../quic-leanin`, `../quic-tls`) and pins `sc-crypto-ffi` v0.2.0,
+path (`../quic-crypto`, `../leanin-quic`, `../quic-tls`) and pins `sc-crypto-ffi` v0.2.0,
 LeanIn v0.27.0, and `sc-tls-lean` v0.8.0 through its manifest. Its public `QuicDriver` module
 exposes typed `DriverError` (engine, transport, TLS, handle/stream closed, stream reset/stop
-codes, invalid configuration, and endpoint failures), `TlsCredentials`, `ClientConfig`,
-`ServerConfig` (with `defaultMintConnectionId`), `ConnectionObservation`, `ReadResult`, the
-entry points `QuicDriver.Client.start` and `QuicDriver.Server.start`, and opaque
+codes, invalid configuration, endpoint failures, the owner-lane and turn refusals `wrongLane`,
+`turnReentrant`, `ownerWakeUnavailable`, `ownerWakeRefused`, and the stream lifecycle causes
+`cancelled`, `deadline`, `idleTimeout`, `admissionFull`, `sendBufferLimitExceeded`,
+`wrongDirection`; the nullary causes have identity-free `BEq`/`Repr`), `TlsCredentials`,
+`ClientConfig`, `ServerConfig` (with `defaultMintConnectionId`; both configuration types carry
+`maxSendBufferBytes`, default 16384, and `maxPendingOpens`, default 16),
+`ConnectionObservation` (with `peerStreamCreditBidi`, `peerStreamCreditUni`, and
+`pendingStreamOpens`), `ReadResult`, the opaque `OwnerLane` (`OwnerLane.ofCurrent?`,
+`OwnerLane.same`; no token exposure), the turn seam (`TurnEvent`, `TurnAction`, `DeferCause`,
+`DeferredOutcome`, `TurnBatch`, `TurnConfig`, `TurnHook`, `TurnResponse`, `TurnObservation`,
+`SessionOptions`,
+`TurnState`, `StepOutput`, `TurnApply`, `TurnApplication`), the deterministic pure `step` and
+generic `stepWith` turn core, the entry points `QuicDriver.Client.start`,
+`QuicDriver.Client.startWithOptions`, and `QuicDriver.Server.start`, directional
+`ConnectedStream` views `QuicDriver.readView` and `QuicDriver.writeView`, and opaque
 `ConnectionHandle`, `ServerHandle`, and `StreamHandle` types. Each connection drives a real
 LeanIn owner-pinned UDP endpoint through the pure engine, `QuicCrypto.primitives`, real
 `QuicTls.adapter` TLS 1.3 sessions with caller-selected credentials, and explicit
-`LeanIn.Runtime.Clock` timers; connection handles provide `localAddr`, `observation`,
-`waitEstablished`, `openStream`, `acceptStream`, `close`, `closeApplication`, `waitClosed`,
-and `shutdown`, stream handles support `streamId`, `kind`, `closed`, bounded `read`,
-buffered `write` with `flush` and `finish`, `reset`, `stopSending`, and `close`, and the
-server handle provides destination-CID demultiplexed `acceptConnection`. `quic-driver-check`
-links OpenSSL and libuv (`-lssl -lcrypto -luv`) and runs nine real loopback behavior contract
-groups (22 cases, register `tests/driver-contract.md`) through `tests/driver-check.sh` with
-credentials generated at run time under
-a temporary directory (no committed private keys, no public network): a real loopback
-client/server handshake, idle timeout, connection close, concurrent bidirectional and
-unidirectional streams with bounded reads and FIN, flow control and backpressure, stream
-reset/stop-sending lifecycle, server refusal isolation, configuration and credential refusals
-including mismatched ALPN and a peer-rejected handshake, and closing the server with pending
-accept and close waiters. The package's `packages/quic-driver/tests/contract-package.sh`
+`LeanIn.Runtime.Clock` timers. The client connection in `QuicDriver.Session` runs as a
+serialized owner-lane session actor over `LaneHandoff.Mpsc` data/control rings drained by
+`MpscControl.turn`: the actor and one retained UDP receive task run on the owner lane captured
+at `Client.start` using LeanIn `Task.MonadAsync.spawn`; the single retained receive uses
+`recvFromWith?` with `deadline := none, stop := none` and is reissued only on completion;
+idle turns park in `Mpsc.awaitOwner` with a strict `Mpsc.attachOwner` wake from either the
+supplied `SessionOptions.ownerWake` `SharedWake` registration (`SharedWake.attach`) or the
+captured runtime owner-wake route, with no `resumeShared` fallback, and engine deadlines arm
+via `Clock.scheduleCancel`; wake helpers stay file-private to `Session.lean` so a later LeanIn
+owner-lane arms release can replace them without changing the public seam. Because LeanIn
+0.27.0's `PinnedConn` is not constructible over `Udp.PinnedClient`, the session uses this
+constructible serialized owner-lane task and `MpscControl` actor shape rather than a compiled
+pinned-body `async def` machine, which remains a later optimization toward #188. The turn hook
+is a synchronous pure `TurnBatch → TurnResponse` function invoked once per non-idle owner-lane
+turn with bounded event, packet, and action caps each clamped to at least 1 (a configured zero
+is treated as 1 so pending work progresses); idle turns do not invoke the hook; returned
+stream actions are applied in the same turn where credit and buffers allow; deferred outcomes
+carry a typed `DeferCause` and are reported in the next non-idle turn with their later applied
+outcome observable; `ConnectionHandle.step` runs one explicit-input turn with no clock, UDP,
+or timer side effects. On client handles, `openStream`, `acceptStream`, `step`, and stream
+`read`/`write`/`flush`/`finish`/`reset`/`stopSending` require the owner lane and return typed
+`DriverError.wrongLane` from another lane or absent identity; `close`, `closeApplication`,
+`shutdown`, `waitEstablished`, and `waitClosed` from unpinned or other-lane tasks are
+owner-routed through the control ring and reply; `observation` and `turnObservation` read the
+owner-lane-published synchronous snapshots from any task without a control-queue round trip.
+Connection handles provide `localAddr`, `ownerLane`, `observation`, `turnObservation`, `step`,
+`waitEstablished`, `openStream`, `openStream?`, `acceptStream`, `close`, `closeApplication`,
+`waitClosed`, and `shutdown`; `ConnectionHandle` is a shareable opaque handle whose close
+state is idempotent per handle, with endpoint close, native TLS free, pending-waiter failure,
+and wake retirement each guarded to run once (no live-lease count), and sequential, repeated,
+or concurrent `shutdown` callers share one owner-lane teardown, wait for it to complete
+before settling, and receive its outcome, preserving the typed failure when the loop or
+teardown fails (including a loop failure through a crypto refusal). Stream handles support
+`streamId`, `kind`, `closed`, bounded `read`, cancelable/deadline-bounded `read?`, buffered
+`write` with `flush` and `finish`, `reset`, `stopSending`, and local release `close`; a
+stream's local send buffer is bounded by `maxSendBufferBytes` with parked writers waking on
+flush acceptance, reset, release, or connection close, an oversized single write refused
+`.sendBufferLimitExceeded` without mutating the buffer, and a local `close` sending no wire
+frame. The stream lifecycle distinguishes `finish` (FIN), `reset(code)`, `stopSending(code)`,
+local release, deterministic repeated-read-after-FIN EOF, and typed causes: an idle-timeout
+connection close yields `.idleTimeout` on stream operations and parked waiters while other
+closes yield `.engine .connectionClosed`, and `DriverError.cancelled`/`.deadline` report
+withdrawn or expired waits. `openStream` parks after the peer's transport parameters are
+known when peer `MAX_STREAMS` credit is exhausted, in a single bounded mixed-kind FIFO
+(`maxPendingOpens`, default 16) that refuses `.admissionFull` when full; before peer
+transport parameters are known it keeps the immediate `.engine (.stream
+.streamLimitExceeded)` refusal. `ConnectionObservation` reports remaining peer credit in
+`peerStreamCreditBidi`/`peerStreamCreditUni` (`none` before peer transport parameters, `some
+remaining` after) and the FIFO depth in `pendingStreamOpens`. `read?` and `openStream?` take
+`(hooks, clock, stop, deadline)`, return `.cancelled` on a winning stop and `.deadline` on an
+expired deadline, and withdraw a pending read or parked open without consuming bytes or
+credit, leaving the handle and connection usable; the unbounded `read` and `openStream` keep
+their semantics. The directional views `readView`/`writeView` are
+`LeanIn.Net.ConnectedStream DriverError StreamHandle` values that work with LeanIn
+`BufReader`/`BufferedWriter`; every view operation is a `Task.EAsync` machine-op awaitable
+(as well as monadic), wrong-direction operations refuse `.wrongDirection`, the read view's
+`recv?` maps a winning stop to `none` and a deadline to `.deadline`, and the write view's
+`close` maps to `StreamHandle.finish` (write-half FIN) until LeanIn #284 supplies
+`ConnectedStream.finish`. Peer `MAX_STREAMS` credit-growth release after parking and the
+withdrawn parked-open kind's index observation are not scenario-covered by the current
+contracts. The server handle provides destination-CID demultiplexed `acceptConnection`.
+`quic-driver-check` links OpenSSL and libuv (`-lssl -lcrypto -luv`) and runs 22 real loopback
+behavior contract groups (215 cases, register `tests/driver-contract.md`) through
+`tests/driver-check.sh` with credentials generated at run time under a temporary directory
+(no committed private keys, no public network): the fourteen existing groups (51 cases) are
+the ten `DRV1`–`DRV10` groups (23 cases) covering a real loopback client/server handshake, a
+client Retry handshake over a Retry-issuing peer, idle timeout, connection close, concurrent
+bidirectional and unidirectional streams with bounded reads and FIN, flow control and
+backpressure, stream reset/stop-sending lifecycle, server refusal isolation, configuration
+and credential refusals including mismatched ALPN and a peer-rejected handshake, and closing
+the server with pending accept and close waiters; `contract/drv-turn1` (15 cases,
+`TURN1`–`TURN7`) pinning the deterministic turn seam, bounds, deferrals, owner-lane identity,
+and new error shapes; `contract/drv-session1` (5 cases, `SESS1`–`SESS5`) pinning the live
+turn hook, retained receive, explicit-input step, zero-cap progress, and generic `stepWith`;
+and `contract/drv-owner1` (3 cases, `OWN1`–`OWN3`) and `contract/drv-ownbase1` (5 cases,
+`LANE1`, `IDEM1`, `WAIT1`, `CONC2`, `CONC1`) pinning owner-lane affinity and wrong-lane
+refusal, unpinned owner-routed control and snapshot reads, strict `SharedWake` wakes,
+idempotent shared-handle close, pending-waiter failure, concurrent shutdown completion, and
+typed shutdown-failure preservation. The eight stream groups (164 cases, scenarios
+`ST1`–`ST17`) add `contract/drv-st-cause1` (2 cases, `ST1`), `contract/drv-st-cancel1` (3
+cases, `ST2`, `ST3`, `ST7`), `contract/drv-st-admission1` (4 cases, `ST4`–`ST6`),
+`contract/drv-st-backpressure1` (2 cases, `ST8`), `contract/drv-st-views1` (5 cases,
+`ST9`–`ST13`), `contract/drv-st-admission2` (2 cases, `ST14`, `ST15`),
+`contract/drv-st-errors1` (145 cases, `ST16`), and `contract/drv-st-machine1` (1 case,
+`ST17`), pinning typed causes, cancelable/deadline reads and opens, parked admission and
+credit observation, bounded send backpressure, directional views over `BufReader` and
+`BufferedWriter`, error-surface breadth, and a compiled pinned-body machine; the ST16 cases
+cover the new nullary causes' stable `Repr`/`BEq` and the ST17 machine check awaits the views
+as LeanIn machine operations. The package's `packages/quic-driver/tests/contract-package.sh`
 (PKG1) verifies its pinned manifest, tracked offline dependency fixture bundles, and a fresh
 offline loopback build and check, and
-`packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the unchanged,
-FFI-free root `Quic` boundary with root `lake build` and `quic-check` green. The delivered
-independent OpenSSL QUIC peer interop package (`packages/quic-interop`) requires the root
-`quic` package and `packages/quic-driver` by path and inherits the driver's pinned
+`packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the FFI-free root
+`Quic` boundary with required root paths and approved-path drift checks and root `lake build`
+and `quic-check` green. The delivered independent OpenSSL QUIC peer interop package
+(`packages/quic-interop`) requires the root `quic` package and `packages/quic-driver` by path
+and inherits the driver's pinned
 `sc-crypto-ffi` v0.2.0, LeanIn v0.27.0, and `sc-tls-lean` v0.8.0 manifest pins; its
 `quic-interop-server` executable drives the delivered `QuicDriver.Server.start` with
 `QuicCrypto.primitives`, real `QuicTls.adapter`, and the live `LeanIn.Runtime.Clock.live` on
@@ -101,9 +194,9 @@ pins `IX1`–`IX6` (success and positive control, missing OpenSSL, untrusted CA,
 combined root purity/coexistence and gate legs, and SIGTERM/143 and SIGINT/130 signal
 diagnostics with server-process cleanup) through `tests/interop-contract.sh`; the package
 carries no separate `PKG1`/`FFI1` boundary scripts or offline dependency fixture bundles.
-HTTP/3 (in `sc-http-lean`) remains planned; Retry, pure-core AES-256-GCM and
-`TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and pure-core socket
-behavior remain deferred. The
+HTTP/3 (in `sc-http-lean`) remains planned; server-side Retry generation, pure-core
+AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path validation, and
+pure-core socket behavior remain deferred. The
 `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
 reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 `ROADMAP.md` records the exploration: what QUIC requires, what "verified" should mean
@@ -117,8 +210,8 @@ here, the proposed layering, the upstream support needed from `leanin`, `sc-tls-
 | root `quic` | none | wire codecs (variable-length integers, packets, frames), packet protection and key schedule, stream and connection state machines, recovery and flow-control decisions, proofs |
 | `packages/quic-crypto` | OpenSSL (`-lcrypto`) | concrete `Quic.CryptoPrimitives` adapter over `sc-crypto-ffi` v0.2.0: HKDF-SHA256 extract/expand/labeled expansion, AES-128/256-GCM and ChaCha20-Poly1305 AEAD, AES-ECB and ChaCha20 header-protection blocks, OS random bytes |
 | `packages/quic-tls` | OpenSSL (`-lssl -lcrypto`) | concrete IO TLS 1.3 handshake adapter over `sc-tls-lean` v0.8.0 `Tls.Handshake.Session` (`QuicTls.Adapter`/`adapter`), pure `QuicTls.Config`/mapping and `processNativeEvents` projection into `Quic.Tls`, and loopback exchanges against an independent OpenSSL C peer with runtime-generated temporary credentials |
-| `packages/quic-leanin` | LeanIn | datagram loop over `LeanIn.Net.Udp.PinnedClient`, timers on the runtime clock, connection demux, stream handles |
-| `packages/quic-driver` | OpenSSL (`-lssl -lcrypto`) + LeanIn/libuv (`-luv`) | concrete loopback connection and stream driver (`QuicDriver`) over the pure engine, `QuicCrypto.primitives`, `QuicTls.adapter`, and LeanIn UDP carrier, with real TLS 1.3 loopback checks |
+| `packages/leanin-quic` | LeanIn | datagram loop over `LeanIn.Net.Udp.PinnedClient`, timers on the runtime clock, connection demux, stream handles |
+| `packages/quic-driver` | OpenSSL (`-lssl -lcrypto`) + LeanIn/libuv (`-luv`) | concrete loopback connection and stream driver (`QuicDriver`) over the pure engine, `QuicCrypto.primitives`, `QuicTls.adapter`, and LeanIn UDP carrier, with an owner-lane client session, turn hook and step seam, and real TLS 1.3 loopback checks |
 | `packages/quic-interop` | OpenSSL (`-lssl -lcrypto`) + LeanIn/libuv (`-luv`) | independent OpenSSL QUIC peer interop check: `quic-interop-server` over `QuicDriver.Server.start` and `interop.sh` driving it with `openssl s_client -quic` over loopback, runtime-generated temporary mTLS credentials, structured driver evidence, exact byte comparison, failure and signal diagnostics |
 | `sc-tls-lean` (external) | none | record-free TLS 1.3 handshake session (TLS phases, exported traffic secrets, opaque extension payload, ALPN, alerts) for QUIC (RFC 9001); v0.8.0 is pinned by `packages/quic-tls` |
 | `sc-http-lean` (consumer) | none | HTTP/3 framing and QPACK over the QUIC stream seam; its transport package drives a QUIC connection |
@@ -133,14 +226,14 @@ performs no I/O; an adapter owns the socket, timers, and executor. HTTP/3 stays 
 nix develop "path:$PWD" -c lake build
 nix develop "path:$PWD" -c lake exe quic-check
 nix develop "path:$PWD" -c bash -c 'cd packages/quic-crypto && lake build && lake exe quic-crypto-check'
-nix develop "path:$PWD" -c bash -c 'cd packages/quic-leanin && lake build && lake exe quic-leanin-check'
+nix develop "path:$PWD" -c bash -c 'cd packages/leanin-quic && lake build && lake exe leanin-quic-check'
 nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && lake exe quic-tls-check'
 nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && lake exe quic-driver-check'
 nix develop "path:$PWD" -c bash -c 'bash packages/quic-interop/interop.sh'
 ```
 
 `lake build` builds the pure `Quic` library, the only default target. `quic-check` is the
-runnable check executable under `tests/` (241 groups, 8011 cases); it is not part of the default
+runnable check executable under `tests/` (249 groups, 8124 cases); it is not part of the default
 target, and test and package sources stay out of it. `packages/quic-crypto` is a separate Lake
 package that requires the root `quic` package and pins `sc-crypto-ffi` v0.2.0 from
 `scidonia/sc-crypto-lean` (`packages/sc-crypto-ffi`); its `lake build` compiles the `QuicCrypto`
@@ -149,8 +242,8 @@ behavior contracts (457 cases in 26 groups). The pure `Quic` library and root `l
 remain FFI-free. The package's `packages/quic-crypto/tests/contract-package.sh` and
 `packages/quic-crypto/tests/contract-root-ffi-free.sh` verify its pinned manifest and offline
 bundle provisioning, and the FFI-free root boundary, respectively. The LeanIn carrier is the
-separate `packages/quic-leanin` package (LeanIn v0.27.0 pinned); the package command builds
-`QuicLeanin` and runs `quic-leanin-check`, which covers deterministic fake handshake and crypto
+separate `packages/leanin-quic` package (LeanIn v0.27.0 pinned); the package command builds
+`LeaninQuic` and runs `leanin-quic-check`, which covers deterministic fake handshake and crypto
 seams plus a loopback UDP exchange.
 
 `packages/quic-tls` is a separate Lake package that requires the root `quic` package and pins
@@ -163,21 +256,34 @@ builds the independent OpenSSL QUIC-TLS C peer and drives 12 adapter and peer co
 (no committed private keys, no public network). The package's
 `packages/quic-tls/tests/contract-package.sh` (PKG1) and
 `packages/quic-tls/tests/contract-root-ffi-free.sh` (FFI1) verify its pinned manifest and
-offline bundle provisioning, and the FFI-free, unchanged root `Quic` boundary with root `lake
-build` and `quic-check` green (241 groups, 8011 cases), respectively.
+offline bundle provisioning, and the FFI-free root `Quic` boundary with required root paths
+and approved-path drift checks and root `lake build` and `quic-check` green (249 groups, 8124
+cases), respectively.
 
 `packages/quic-driver` is a separate Lake package that requires the root `quic` package and
-the three adapter packages by path (`../quic-crypto`, `../quic-leanin`, `../quic-tls`), pins
+the three adapter packages by path (`../quic-crypto`, `../leanin-quic`, `../quic-tls`), pins
 `sc-crypto-ffi` v0.2.0, LeanIn v0.27.0, and `sc-tls-lean` v0.8.0 in its manifest, and ships
 three tracked offline dependency fixture bundles under `tests/fixtures/`. Its `lake build`
 compiles the `QuicDriver` library, and `quic-driver-check` links OpenSSL and libuv
-(`-lssl -lcrypto -luv`) and runs nine real loopback behavior contract groups (22 cases)
+(`-lssl -lcrypto -luv`) and runs 22 real loopback behavior contract groups (215 cases)
 through `tests/driver-check.sh` with credentials generated at run time under a temporary
-directory (no committed private keys, no public network): real handshake, idle timeout,
-connection close, concurrent streams, flow control, reset/stop-sending lifecycle, server
-refusal isolation, configuration/credential refusals, and server close with pending waiters.
-The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies its pinned
-manifest, fixture bundles, and a fresh offline package build and check, and
+directory (no committed private keys, no public network): the ten `DRV` groups cover real
+handshake, a client Retry handshake over a Retry-issuing peer, idle timeout, connection
+close, concurrent streams, flow control, reset/stop-sending lifecycle, server refusal
+isolation, configuration/credential refusals, and server close with pending waiters; the
+four existing groups cover the owner-lane client session turn hook, bounded deterministic
+turn step seam, owner-lane affinity and wrong-lane refusal, unpinned owner-routed control
+and snapshot reads, strict `SharedWake` wakes, idempotent shared-handle close,
+pending-waiter failure, concurrent shutdown completion, and typed shutdown-failure
+preservation; and the eight stream groups (`contract/drv-st-cause1`,
+`contract/drv-st-cancel1`, `contract/drv-st-admission1`, `contract/drv-st-backpressure1`,
+`contract/drv-st-views1`, `contract/drv-st-admission2`, `contract/drv-st-errors1`, and
+`contract/drv-st-machine1`; 164 cases, `ST1`–`ST17`) cover stream lifecycle and typed
+causes, cancelable/deadline reads and opens, parked `MAX_STREAMS` admission and peer-credit
+observation, bounded send-buffer backpressure, directional `ConnectedStream` views with
+`BufReader`/`BufferedWriter`, error-surface breadth, and a compiled pinned-body machine
+check. The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies
+its pinned manifest, fixture bundles, and a fresh offline package build and check, and
 `packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the unchanged,
 FFI-free root `Quic` boundary with root `lake build` and `quic-check` green.
 

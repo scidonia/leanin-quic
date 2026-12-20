@@ -488,6 +488,11 @@ structure State (S : Type) where
   initialCryptoFed : Nat := 0
   handshakeCryptoFed : Nat := 0
   applicationCryptoFed : Nat := 0
+  /-- Initial token carried in outgoing Initial long headers; empty until a Retry is adopted. -/
+  initialToken : Bytes := []
+  /-- Initial CRYPTO bytes emitted or withheld so far, used to rebuild the Initial resend after a
+  Retry is adopted. -/
+  initialCryptoData : Bytes := []
   pendingCrypto : List (EncryptionLevel × Bytes) := []
   /-- Read-credit updates (`MAX_STREAM_DATA`/`MAX_DATA`) waiting for a usable 1-RTT send; flushed
   into an application-space datagram after an open-state event when sending is admitted. -/
@@ -505,6 +510,14 @@ def PacketSpace.nextDeadline (s : PacketSpace) : Option Time :=
   minOption s.recovery.lossTime s.recovery.ptoDeadline
 
 namespace State
+
+/-- Record CRYPTO bytes emitted or withheld at an encryption level for a later Retry resend of
+Initial data. -/
+def noteInitialCrypto {S : Type} (st : State S) (level : EncryptionLevel) (data : Bytes) :
+    State S :=
+  match level with
+  | .initial => { st with initialCryptoData := st.initialCryptoData ++ data }
+  | _ => st
 
 /-- The packet-number space state for a space. -/
 def packetSpace (st : State S) (space : PacketNumberSpace) : PacketSpace :=

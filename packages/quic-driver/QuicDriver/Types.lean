@@ -15,7 +15,15 @@ namespace QuicDriver
 
 /-- Typed failures reported by the driver. Engine refusals preserve the pure engine's
 `Quic.ConnectionError`, transport failures preserve LeanIn's typed `LeanIn.Net.Error`, and TLS
-refusals preserve `QuicTls.Error`. No error carries a connection ID, token, or identity bytes. -/
+refusals preserve `QuicTls.Error`. `wrongLane` reports an owner-lane data operation invoked
+from another lane or with no lane identity; `turnReentrant` reports a nested turn entry;
+`ownerWakeUnavailable` and `ownerWakeRefused` report a missing, refused, or non-strict owner
+wake route. `cancelled` and `deadline` report a withdrawn wait and an expired wait budget;
+`idleTimeout` reports a connection closed by the negotiated idle timeout; `admissionFull`
+reports a full parked-open queue; `sendBufferLimitExceeded` reports a write larger than the
+configured stream send-buffer bound; `wrongDirection` reports an operation on the wrong side of
+a directional stream view. No error carries a connection ID, token, worker index, or identity
+bytes. -/
 inductive DriverError where
   | engine (cause : Quic.ConnectionError)
   | transport (cause : LeanIn.Net.Error)
@@ -26,6 +34,16 @@ inductive DriverError where
   | streamStopped (code : Nat)
   | invalidConfiguration (reason : String)
   | endpoint (message : String)
+  | wrongLane
+  | turnReentrant
+  | ownerWakeUnavailable
+  | ownerWakeRefused
+  | cancelled
+  | deadline
+  | idleTimeout
+  | admissionFull
+  | sendBufferLimitExceeded
+  | wrongDirection
 
 namespace DriverError
 
@@ -60,6 +78,16 @@ instance : BEq DriverError where
     | .streamStopped x, .streamStopped y => x == y
     | .invalidConfiguration x, .invalidConfiguration y => x == y
     | .endpoint x, .endpoint y => x == y
+    | .wrongLane, .wrongLane => true
+    | .turnReentrant, .turnReentrant => true
+    | .ownerWakeUnavailable, .ownerWakeUnavailable => true
+    | .ownerWakeRefused, .ownerWakeRefused => true
+    | .cancelled, .cancelled => true
+    | .deadline, .deadline => true
+    | .idleTimeout, .idleTimeout => true
+    | .admissionFull, .admissionFull => true
+    | .sendBufferLimitExceeded, .sendBufferLimitExceeded => true
+    | .wrongDirection, .wrongDirection => true
     | _, _ => false
 
 instance : Repr DriverError where
@@ -74,6 +102,16 @@ instance : Repr DriverError where
     | .streamStopped code => s!"DriverError.streamStopped {code}"
     | .invalidConfiguration reason => s!"DriverError.invalidConfiguration {reprStr reason}"
     | .endpoint message => s!"DriverError.endpoint {reprStr message}"
+    | .wrongLane => "DriverError.wrongLane"
+    | .turnReentrant => "DriverError.turnReentrant"
+    | .ownerWakeUnavailable => "DriverError.ownerWakeUnavailable"
+    | .ownerWakeRefused => "DriverError.ownerWakeRefused"
+    | .cancelled => "DriverError.cancelled"
+    | .deadline => "DriverError.deadline"
+    | .idleTimeout => "DriverError.idleTimeout"
+    | .admissionFull => "DriverError.admissionFull"
+    | .sendBufferLimitExceeded => "DriverError.sendBufferLimitExceeded"
+    | .wrongDirection => "DriverError.wrongDirection"
 
 end DriverError
 
@@ -100,6 +138,10 @@ structure ClientConfig where
   clock : LeanIn.Runtime.Clock
   remoteAddr : Std.Net.SocketAddress
   bindAddr : Std.Net.SocketAddress := LeanIn.Runtime.loopback 0
+  /-- Bound on one stream's local unsent write buffer in bytes. -/
+  maxSendBufferBytes : Nat := 16384
+  /-- Bound on the number of parked stream-open requests on this connection. -/
+  maxPendingOpens : Nat := 16
 
 /-- Deterministic default connection-ID minting: a four-byte server prefix followed by the
 zero-based connection index as a big-endian 32-bit counter. -/
@@ -123,6 +165,10 @@ structure ServerConfig where
   clock : LeanIn.Runtime.Clock
   mintConnectionId : Nat → Quic.Bytes := defaultMintConnectionId
   bindAddr : Std.Net.SocketAddress := LeanIn.Runtime.loopback 0
+  /-- Bound on one stream's local unsent write buffer in bytes. -/
+  maxSendBufferBytes : Nat := 16384
+  /-- Bound on the number of parked stream-open requests on this connection. -/
+  maxPendingOpens : Nat := 16
 
 /-- Read-only observation of one connection's protocol status and driver counters. -/
 structure ConnectionObservation where
@@ -134,6 +180,14 @@ structure ConnectionObservation where
   datagramsReceived : Nat := 0
   bytesSent : Nat := 0
   bytesReceived : Nat := 0
+  /-- Remaining peer-granted bidirectional stream credit, or `none` before the peer's
+  transport parameters are known. -/
+  peerStreamCreditBidi : Option Nat := none
+  /-- Remaining peer-granted unidirectional stream credit, or `none` before the peer's
+  transport parameters are known. -/
+  peerStreamCreditUni : Option Nat := none
+  /-- Number of stream-open requests parked in the bounded admission FIFO. -/
+  pendingStreamOpens : Nat := 0
   deriving Repr, DecidableEq, BEq
 
 /-- The outcome of a bounded stream read: data with an optional FIN marker, or a peer reset or

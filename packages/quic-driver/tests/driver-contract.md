@@ -406,6 +406,1032 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-srvclose1'
   ```
 
+### DRV10
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-retry1`
+  under `tests/driver-check.sh` with the runtime-generated credential file paths exported in
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`.
+- **Boundary**: public `QuicDriver.Client.start`, `ConnectionHandle.localAddr`,
+  `ConnectionHandle.observation`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.shutdown`, and the barrier-only pre-establishment command turn
+  `ConnectionHandle.openStream` (refused with `streamLimitExceeded` while no peer transport
+  parameters have arrived), over real loopback UDP and real TLS 1.3 through `QuicTls.adapter`
+  and `QuicCrypto.primitives`, against a check-local Retry-issuing peer built over public
+  `QuicDriver.Bridge`, `LeanIn.Net.Udp`, and `Quic.Connection.Engine` APIs, with
+  `ConnectionObservation`, `DriverError`, and `Quic.TransportParameters`.
+- **Observable outcome**: `contract/drv-retry1` contains one case on a real loopback client,
+  peer, and credential set. The peer bound on IPv4 loopback observes the client's original
+  Initial with `parseProtectedLong` header type `.initial`, `dcid` equal to the configured
+  original DCID `O`, and `scid` equal to the client SCID `C`, with the received source address
+  equal to the client's `localAddr`. Before the Retry the client observation reports
+  `datagramsSent >= 1`, `datagramsReceived == 0`, status `.handshaking`,
+  `handshakeComplete == false`, and `closeInfo == none`. The peer builds a Retry long header
+  with `dcid = C`, `scid = R` (`R != O`), non-empty token `T`, and its 16-byte Retry Integrity
+  Tag computed over the pseudo-packet `[O.length] ++ O ++ retryNoTag` with the RFC 9001 §5.8
+  key and nonce through `QuicCrypto.primitives.aeadSeal .aes128Gcm ... []`, asserts the tag
+  length is 16, and sends the Retry to the client's source address. Across a bounded
+  command-turn barrier (up to 96 turns, each asserting the exact
+  `.error (.engine (.stream .streamLimitExceeded))` refusal of the barrier-only `openStream`
+  turn, which is requested only while no datagram has been received: if reception has already
+  advanced, that turn enqueues no command. No wall-clock sleep or timeout is used. Across the
+  barrier the client
+  observation advances to `datagramsReceived == beforeRetry.datagramsReceived + 1`, remains
+  `.handshaking` with `handshakeComplete == false` and `closeInfo == none`, and emits the
+  post-Retry Initial: `afterRetry.datagramsSent == beforeRetry.datagramsSent + 1` and
+  `afterRetry.bytesSent > beforeRetry.bytesSent`. The peer records the client's next Initial
+  outer header as type `.initial` with `dcid = R`, `scid = C`, token `T`, and datagram length
+  at least 1200, then feeds client datagrams to a peer server `Bridge` engine configured with
+  `initialDcid = R`, local Initial SCID `[0x05,0x06,0x07,0x08]`, `originalDcid = O`, server
+  transport parameters carrying `initialSourceConnectionId = [0x05,0x06,0x07,0x08]`,
+  `originalDestinationConnectionId = O`, and `retrySourceConnectionId = R`, sending every returned
+  `.sendDatagram` action back to the client address. Client `waitEstablished` resolves `.ok ()`,
+  the settled client observation reports status `.established`, `handshakeComplete == true`,
+  `handshakeConfirmed == true`, `closeInfo == none`, and positive directional datagram and byte
+  counters, and the peer server `Bridge` state reports status `.established`,
+  `handshakeComplete == true`, and present `peerTransportParameters` whose
+  `initialSourceConnectionId` equals `C` with no client-forbidden Retry parameters. Peer
+  endpoint close resolves `.ok ()`, the peer receive loop stops cleanly, client
+  `ConnectionHandle.shutdown` resolves `.ok ()`, and no harness timers remain. No wall-clock
+  sleep or elapsed-time assertion appears.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-retry1'
+  ```
+
+### TURN1
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-turn1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `QuicDriver.TurnState.empty`, `QuicDriver.TurnState.observation`, and
+  `QuicDriver.step` with empty events, a fresh turn state, a pure scenario `TurnHook` that
+  returns a sentinel `TurnAction` if called, `TurnApply.acceptAll`, explicit `now`, and the
+  scenario's owner lane from `OwnerLane.ofCurrent?`.
+- **Observable outcome**: an idle turn reports `hookInvoked == false`, `batch == none`,
+  `response == none`, `applied == []`, `deferred == []`, `deferredApplied == []`,
+  `pendingDeferred == []`, `engineActions == []`, and `pendingEvents == 0`; the observation
+  reports `ownerTurns == 0`, `hookInvocations == 0`, `deferredPending == 0`,
+  `deferredApplied == 0`, `batchEventsHighWater == 0`, `batchPacketsHighWater == 0`, and
+  `batchActionsHighWater == 0`; the sentinel hook action is absent from `applied`. A second
+  empty `step` on the resulting state reports the same idle fields and zero counters, with the
+  state observation unchanged.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-turn1'
+  ```
+
+### TURN2
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-turn1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `QuicDriver.step` with explicit `TurnConfig` bounds, `TurnEvent` lists,
+  a pure scenario `TurnHook` returning `TurnResponse { actions := [] }`, `TurnApply.acceptAll`,
+  explicit `now`, and the scenario's owner lane from `OwnerLane.ofCurrent?`.
+- **Observable outcome**: `contract/drv-turn1` contains two cases. With
+  `{ maxEventsPerTurn := 3, maxPacketsPerTurn := 2 }` and events
+  `[packet p1, timerExpired t1, packet p2, streamData s1 d1 fin1, streamAccepted s2]`, the
+  first turn batch equals exactly the FIFO prefix `[packet p1, timerExpired t1, packet p2]`
+  within both bounds, carries the explicit `now`, and has `OwnerLane.same batch.ownerLane lane
+  == true`; `hookInvoked == true`, `response == some { actions := [] }`,
+  `pendingEvents == 2`, and the observation reports `ownerTurns == 1`,
+  `hookInvocations == 1`, `batchEventsHighWater == 3`, `batchPacketsHighWater == 2`, and
+  `batchActionsHighWater == 0`. A second `step` with no new events has batch exactly
+  `[streamData s1 d1 fin1, streamAccepted s2]`, `pendingEvents == 0`, and observation
+  `ownerTurns == 2`, `hookInvocations == 2` with the high-water marks unchanged. With
+  `{ maxEventsPerTurn := 10, maxPacketsPerTurn := 1 }` and events
+  `[packet a, timerExpired t2, packet b]`, the first batch is exactly
+  `[packet a, timerExpired t2]` with `pendingEvents == 1`; the next turn's batch is exactly
+  `[packet b]` with `pendingEvents == 0`.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-turn1'
+  ```
+
+### TURN3
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-turn1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `QuicDriver.step`, `TurnHook`, `TurnAction`
+  (`openStream`/`write`/`flush`/`resetStream`/`stopSending`/`close`), a scenario `TurnApply`,
+  and `StepOutput.applied`/`engineActions`.
+- **Observable outcome**: with `TurnConfig { maxActionsPerTurn := 8 }`, one explicit packet
+  event, and a pure hook returning the ordered actions
+  `[openStream .bidi, write sid1 data1 true true, flush sid1, resetStream sid2 2,
+  stopSending sid2 3, close true 0x42 reason]`, and a pure scenario `TurnApply` mapping each
+  action to a sentinel `Quic.Connection.Engine.Action` list keyed to its fields and returning
+  `.applied` for all, the same `StepOutput` reports `hookInvoked == true`, `response ==
+  some { actions := returned }`, `applied == returned` in order, and `engineActions` equal to
+  the exact concatenation of the mapped sentinel lists in that order; `deferred == []`,
+  `deferredApplied == []`, `pendingDeferred == []`, `pendingEvents == 0`, and the observation
+  reports `ownerTurns == 1`, `hookInvocations == 1`,
+  `batchActionsHighWater == returned.length`, `deferredPending == 0`, and
+  `deferredApplied == 0`.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-turn1'
+  ```
+
+### TURN4
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-turn1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `QuicDriver.step`, `TurnApply`/`TurnApplication`, `DeferredOutcome`,
+  `DeferCause`, `TurnBatch.deferred`, `StepOutput.deferred`/`pendingDeferred`/`deferredApplied`,
+  and `TurnConfig.maxActionsPerTurn`.
+- **Observable outcome**: `contract/drv-turn1` contains three cases.
+
+  *Flow-control deferral*: with one explicit event and a hook returning a write action, a
+  `TurnApply` deferring that write with `.flowControl` yields turn 1 `applied == []`,
+  `deferred == pendingDeferred == [{ action := write …, cause := .flowControl }]`, and
+  observation `deferredPending == 1`, `deferredApplied == 0`. Turn 2, a non-idle turn with one
+  timer event, an empty hook response, and an accepting `TurnApply`, reports the same deferred
+  outcome in `batch.deferred`, applies it (`applied == deferredApplied == [write …]`), leaves
+  `deferred == pendingDeferred == []`, produces the mapped engine action for that write, and
+  reports observation `deferredApplied == 1`, `deferredPending == 0`. If turn 2's apply instead
+  returns `.deferred .closed`, `batch.deferred` carries the turn-1 outcome while
+  `pendingDeferred == [{ action := write …, cause := .closed }]`, `deferred == []`, `applied
+  == []`, and `deferredPending == 1`; turn 3 with an accepting apply then applies the write
+  once with the mapped engine action and empty `pendingDeferred`.
+
+  *Capacity budget deferral*: with `TurnConfig { maxActionsPerTurn := 1 }`, one event, a hook
+  returning `[write a, flush b]`, and an accepting `TurnApply`, turn 1 has
+  `applied == [write a]`, `deferred == pendingDeferred == [{ action := flush b, cause :=
+  .capacity }]`, the mapped engine action for the write, and `batchActionsHighWater == 1`;
+  turn 2, non-idle with an empty hook response and accepting apply, reports that outcome in
+  `batch.deferred`, applies `flush b` (`applied == deferredApplied == [flush b]`), leaves
+  `pendingDeferred == []`, and produces the mapped engine action for the flush.
+
+  *Typed cause preservation*: `TurnApply.refuse .closed` defers a returned action with
+  `deferred == pendingDeferred == [{ action := …, cause := .closed }]` exactly, `applied ==
+  []`, `engineActions == []`, and observation `deferredPending == 1`, `deferredApplied == 0`.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-turn1'
+  ```
+
+### TURN5
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-turn1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `QuicDriver.step`, `TurnState.empty`, `TurnConfig`,
+  `TurnEvent.timerExpired`, a pure `TurnHook`, `TurnApply`, `StepOutput`, and
+  `TurnState.observation`.
+- **Observable outcome**: two `step` calls from fresh `TurnState.empty` with identical
+  `TurnConfig`, hook, owner lane, explicit `now := T1`, events
+  `[packet bytes, timerExpired T1]`, and an accepting `TurnApply` agree on `hookInvoked`,
+  `applied`, `deferredApplied`, `deferred`, `pendingDeferred`, `engineActions`,
+  `pendingEvents`, and `observation`, on `batch.events`, `batch.deferred`, and `batch.now`,
+  and each batch's `ownerLane` satisfies `OwnerLane.same batch.ownerLane lane == true`. A fresh
+  run with `now := T2` and the same events and actions reports `batch.now == T2` while
+  `batch.events` still carries the explicit `timerExpired T1` input, and its `applied`,
+  `deferred`, and `engineActions` equal the `T1` run's.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-turn1'
+  ```
+
+### TURN6
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-turn1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `QuicDriver.OwnerLane`, `OwnerLane.ofCurrent?`, `OwnerLane.same`, and
+  `TurnBatch.ownerLane` from `step`, running on the real LeanIn carrier caller lane created by
+  the existing scenario harness.
+- **Observable outcome**: on the scenario's carrier caller lane, `OwnerLane.ofCurrent?`
+  resolves `some lane1` and a second call resolves `some lane2` with
+  `OwnerLane.same lane1 lane2 == true`. `step` with `ownerLane := lane1` and one explicit
+  packet event invokes the hook once; the hook's response binds `OwnerLane.same
+  batch.ownerLane lane1 == true` (a lane-mismatched batch produces a different sentinel
+  response), `StepOutput.batch.ownerLane` matches `lane1` under `OwnerLane.same`, and the
+  observation reports `ownerTurns == 1` and `hookInvocations == 1`. `TurnObservation`'s public
+  shape is counters and flags only; `OwnerLane` exposes no public constructor, field,
+  eliminator, or `Repr` of its executor token or worker index.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-turn1'
+  ```
+
+### TURN7
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-turn1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `QuicDriver.DriverError` constructors `.wrongLane`, `.turnReentrant`,
+  `.ownerWakeUnavailable`, and `.ownerWakeRefused` with `BEq` and `Repr`.
+- **Observable outcome**: the four new errors are pairwise distinct under `BEq`, each differs
+  from `.handleClosed`, and `BEq` is reflexive for each; `reprStr` is exactly
+  `"DriverError.wrongLane"`, `"DriverError.turnReentrant"`,
+  `"DriverError.ownerWakeUnavailable"`, and `"DriverError.ownerWakeRefused"` with no connection
+  ID, token, worker index, or identity bytes; existing `.handleClosed` still has repr
+  `"DriverError.handleClosed"`, equals itself, and differs from every new error.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-turn1'
+  ```
+
+### SESS1
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-session1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `QuicDriver.Client.startWithOptions`, `SessionOptions` (`hook`,
+  `turnConfig`), `TurnHook`/`TurnBatch`/`TurnResponse`/`TurnAction`,
+  `ConnectionHandle.turnObservation`, plus `Server.start`,
+  `ServerHandle.acceptConnection`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.openStream`/`acceptStream`,
+  `StreamHandle.write`/`flush`/`finish`/`read`, `ConnectionHandle.shutdown`, and
+  `ServerHandle.close` over real loopback UDP and TLS 1.3 with `HarnessClock`.
+- **Observable outcome**: on the owner lane, `OwnerLane.ofCurrent?` yields the lane that
+  `Client.startWithOptions` configures with a pure hook and
+  `TurnConfig { maxEventsPerTurn := 4, maxPacketsPerTurn := 2, maxActionsPerTurn := 4 }`. The
+  hook accepts only batches whose `TurnBatch.ownerLane` matches the owner lane, whose length is
+  at most 4 with at most 2 packet events, and that carry a server stream write of the marker
+  bytes; for such a batch it returns a write of the reply bytes with FIN on the marker stream,
+  and otherwise an empty action list. After the handshake settles, `turnObservation` reports
+  `ownerTurns > 0`, `hookInvocations == ownerTurns`, `batchEventsHighWater <= 4`,
+  `batchPacketsHighWater <= 2`, and `batchActionsHighWater <= 4`. Three quiet
+  `ConnectionHandle.waitEstablished` commands each resolve `.ok ()` and leave `ownerTurns` and
+  `hookInvocations` unchanged. A client-opened bidirectional stream carries a greeting written
+  and flushed by the client before the server accepts the stream and reads the greeting; a
+  pending client stream read is started before the server write, the server writes the marker
+  bytes and finishes, and the server reads until the reply bytes arrive with FIN from the hook's
+  returned write action, with no client-side stream command issued after the server write. The
+  later `turnObservation` reports `hookInvocations == ownerTurns` and
+  `hookInvocations` greater than before the marker turn, with all high-water marks within the
+  configured caps. Client shutdown, server connection shutdown, and server close all resolve
+  `.ok ()`, and no harness timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-session1'
+  ```
+
+### SESS2
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-session1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `QuicDriver.Client.startWithOptions` with a neutral pure `SessionOptions`
+  hook and default `TurnConfig`, `Server.start`, `ServerHandle.acceptConnection`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.turnObservation`,
+  `ConnectionHandle.observation`, `ConnectionHandle.shutdown`, `ServerHandle.close`, and
+  `HarnessClock`.
+- **Observable outcome**: after both endpoints establish and settle, `turnObservation` reports
+  `udpReceiveRetained == true`, `udpReceivesStarted >= 1`, `ownerTurns > 0`,
+  `hookInvocations == ownerTurns`, `batchEventsHighWater <= 64`, `batchPacketsHighWater <= 16`,
+  and `batchActionsHighWater <= 64`. Four quiet `ConnectionHandle.waitEstablished` commands on
+  the owner lane each resolve `.ok ()`; the subsequent `turnObservation` reports
+  `udpReceivesStarted` unchanged, `udpReceiveRetained == true`, `ownerTurns` unchanged,
+  `hookInvocations` unchanged, `deferredPending` unchanged, and `deferredApplied` unchanged;
+  the connection observation and pending harness timer count are unchanged. After client
+  shutdown resolves `.ok ()`, `turnObservation` and `observation` remain readable and
+  `udpReceiveRetained` is false; server connection shutdown and server close resolve `.ok ()`,
+  and no harness timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-session1'
+  ```
+
+### SESS3
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-session1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `QuicDriver.Client.startWithOptions` with a conditional pure hook and
+  default `TurnConfig`, `Server.start`, `ServerHandle.acceptConnection`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.step` with explicit `now` and events,
+  `ConnectionHandle.turnObservation`, `ConnectionHandle.observation`, `HarnessClock`, and
+  teardown.
+- **Observable outcome**: after the pair establishes and settles, an idle
+  `ConnectionHandle.step client explicitNowA []` reports `hookInvoked == false`,
+  `batch == none`, `response == none`, `applied == []`, `deferred == []`,
+  `pendingDeferred == []`, `pendingEvents == 0`, and unchanged `ownerTurns` and
+  `hookInvocations`. A subsequent
+  `ConnectionHandle.step client explicitNowB [streamData markerSid markerBytes false]` with
+  `explicitNowB != explicitNowA` reports `hookInvoked == true`; its batch carries `now ==
+  explicitNowB`, `OwnerLane.same batch.ownerLane lane == true`, the explicit marker event, and
+  empty `deferred`; its response is `some { actions := [openStream .bidi] }`, `applied` is
+  `[openStream .bidi]`, `deferred` and `pendingDeferred` are empty, `pendingEvents == 0`, and
+  `engineActions` contain a `streamAccepted` this turn. `ownerTurns` and `hookInvocations`
+  each increase by one. `HarnessClock.now` and `HarnessClock.pending` are unchanged, and the
+  connection observation keeps the same datagram, byte, status, handshake, and close-info
+  fields. Teardown resolves `.ok ()` with no pending harness timers.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-session1'
+  ```
+
+### SESS4
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-session1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `QuicDriver.Client.startWithOptions` with a conditional pure hook and
+  `TurnConfig { maxEventsPerTurn := 0, maxPacketsPerTurn := 0, maxActionsPerTurn := 0 }`,
+  `Server.start`, `ServerHandle.acceptConnection`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.step`, `ConnectionHandle.turnObservation`,
+  `ConnectionHandle.observation`, `HarnessClock`, and teardown.
+- **Observable outcome**: the zero-capped session still completes the handshake with finite
+  progress; after settling, `turnObservation` reports `ownerTurns > 0`,
+  `hookInvocations == ownerTurns`, `batchEventsHighWater == 1`, `batchPacketsHighWater <= 1`,
+  and `batchActionsHighWater <= 1`. The hook returns two `openStream .bidi` actions when the
+  batch has empty `deferred` and carries marker1 or marker2, and no actions otherwise. Step 1
+  with explicit marker1 takes a one-event batch containing marker1 with empty `deferred` and
+  `now == explicitNow1` on the owner lane, applies one `openStream .bidi` despite the zero
+  action cap, defers one `{ action := openStream .bidi, cause := capacity }` outcome in
+  `deferred` and `pendingDeferred`, reports empty `deferredApplied`, `pendingEvents == 0`, and
+  `engineActions` containing a `streamAccepted`; its observation reports `ownerTurns` increased
+  by one, `batchEventsHighWater == 1`, `batchActionsHighWater == 1`, `deferredPending == 1`,
+  and `deferredApplied == 0`. Step 2 with explicit `now := explicitNow2` and empty events takes
+  the pending `streamAccepted` turn event as its non-idle batch, reports the earlier deferred
+  outcome in `batch.deferred`, retries and applies `openStream .bidi` (`deferredApplied` and
+  `applied` equal `[openStream .bidi]`), leaves `deferred` and `pendingDeferred` empty and
+  `pendingEvents == 0`, produces `engineActions` containing a `streamAccepted`, and reports
+  `deferredPending == 0` and `deferredApplied == 1`. `HarnessClock.now`, `HarnessClock.pending`,
+  and the connection observation's datagram, byte, and status fields are unchanged across both
+  steps; teardown resolves `.ok ()` with no pending harness timers.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-session1'
+  ```
+
+### SESS5
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-session1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `QuicDriver.stepWith` in `m := IO` with explicit `TurnState`,
+  `TurnConfig`, `TurnHook`, `OwnerLane`, `now`, events, and
+  `applyAction : TurnAction → IO TurnApplication`; public `QuicDriver.step`,
+  `TurnState.empty`, `TurnState.observation`, and `StepOutput`.
+- **Observable outcome**: with `TurnConfig { maxEventsPerTurn := 8, maxPacketsPerTurn := 8,
+  maxActionsPerTurn := 2 }`, a hook returning three distinct ordered actions, and an
+  `IO.Ref`-logging `applyAction` that returns mapped sentinel engine actions, `stepWith`
+  invokes the callback for exactly the first two actions in order, applies them, defers the
+  third with `.capacity`, reports `hookInvoked == true`, the full three-action response,
+  `applied == [a1, a2]`, `deferred == pendingDeferred == [{ a3, .capacity }]`, empty
+  `deferredApplied`, `pendingEvents == 0`, and engine actions equal to the two mapped
+  sentinels; `TurnState.observation` reports `ownerTurns == 1`, `hookInvocations == 1`,
+  `batchActionsHighWater == 2`, `deferredPending == 1`, and `deferredApplied == 0`, and every
+  corresponding field agrees with pure `step` on the same inputs. A second `stepWith` from the
+  first state with a hook returning `[a4]` invokes the callback in order `[a3, a4]`, applies
+  `deferredApplied == [a3]` and `applied == [a3, a4]`, reports `batch.deferred == [{ a3,
+  .capacity }]`, and leaves `deferred` and `pendingDeferred` empty. With zero caps initially,
+  a hook returning `[b1, b2]` and two events takes the one-event batch `[e1]`, reports
+  `pendingEvents == 1`, applies `[b1]`, defers `[{ b2, .capacity }]`, and calls the callback
+  with `[b1]`; a second call with no new events takes the pending event `[e2]`, retries `b2`
+  with callback log `[b2]`, reports `deferredApplied == [b2]`, `pendingEvents == 0`, and empty
+  `deferred`.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-session1'
+  ```
+
+### OWN1
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-owner1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `OwnerLane.ofCurrent?`/`OwnerLane.same`,
+  `ConnectionHandle.ownerLane`, `Client.startWithOptions`, `Server.start`, establishment,
+  `ConnectionHandle.openStream`/`acceptStream`/`step` and
+  `StreamHandle.write`/`flush`/`read`/`finish`/`reset`/`stopSending` from worker 1 of the
+  scenario executor, and the same nine data operations also from a synthetic unbound context,
+  `ConnectionHandle.turnObservation` and `observation`, typed `DriverError.wrongLane`, and
+  teardown.
+- **Observable outcome**: on the owner lane, `OwnerLane.ofCurrent?` returns `some lane0`, which
+  matches `ConnectionHandle.ownerLane` under `OwnerLane.same`. An owner-lane bidirectional
+  stream buffers the bytes `owner`. From worker 1, `OwnerLane.ofCurrent?` returns `some lane1`
+  that differs from the owner lane, and `openStream`, `acceptStream`, `step`, `write`, `flush`,
+  `read`, `finish`, `reset`, and `stopSending` each return `.error .wrongLane`. Synchronous
+  unbound-context calls to `openStream`, `acceptStream`, `step`, `write`, `flush`, `read`,
+  `finish`, `reset`, and `stopSending` return `some (.error .wrongLane)`. Connection observation
+  and turn observation remain byte-for-byte unchanged after all wrong-lane and unbound attempts.
+  On the owner lane, `flush` and `openStream` succeed; the server accepts the stream and reads
+  exactly the bytes `owner`, showing the wrong-lane writes did not mutate the buffer. Cleanup
+  resolves `.ok ()` and leaves no harness timers.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-owner1'
+  ```
+
+### OWN2
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-owner1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `Client.startWithOptions`, `Server.start` and establishment, a worker-1
+  probe for `ConnectionHandle.observation`/`turnObservation` and `ConnectionHandle.step`, and
+  unpinned tasks spawned via `spawnUnpinned` invoking
+  `ConnectionHandle.waitEstablished`/`close`/`closeApplication`/`waitClosed`/`shutdown` and
+  reading `ConnectionHandle.observation`/`turnObservation`, `HarnessClock`, and teardown.
+- **Observable outcome**: from worker 1, `OwnerLane.ofCurrent?` differs from the owner lane,
+  `observation` reports `.established` while `turnObservation` reports readable snapshots with
+  `udpReceiveRetained == true` and `ownerTurns > 0`, and `step` returns `.error .wrongLane`
+  leaving `ownerTurns` and `hookInvocations` unchanged. Each unpinned control and snapshot task
+  observes no owner lane (`OwnerLane.ofCurrent?` returns `none`): `waitEstablished` resolves
+  `.ok ()`; `close` then `closeApplication` while closing each resolve `.ok ()`, leaving status
+  closing or closed with the first local close info retained; `observation` and
+  `turnObservation` remain readable after close; after an unpinned `waitClosed` task is spawned
+  and `HarnessClock` is advanced once, `waitClosed` resolves `.ok ()` with status closed and the
+  first local close info retained; two unpinned `shutdown` calls each resolve `.ok ()`;
+  `observation` remains readable with status closed, and `turnObservation` reports
+  `udpReceiveRetained == false`. Server connection shutdown and server close resolve `.ok ()`
+  with no pending harness timers.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-owner1'
+  ```
+
+### OWN3
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-owner1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `Client.startWithOptions` with `SessionOptions.ownerWake := some wake`,
+  `LeanIn.Runtime.SharedWake.new`/`attach`/`close`, `Server.start` and establishment, worker-1
+  `spawnOnLane` tasks issuing `waitEstablished`, an unpinned task spawned via `spawnUnpinned`
+  issuing `ConnectionHandle.waitEstablished`/`observation`/`turnObservation`/`shutdown`,
+  typed `DriverError.ownerWakeUnavailable`, and teardown.
+- **Observable outcome**: a shared wake for worker 0 is pre-attached, after which
+  `Client.startWithOptions` with `ownerWake := some wake` fails with typed
+  `.error .ownerWakeUnavailable` and yields no handle. Closing the pre-attachment frees the
+  slot; a second `Client.startWithOptions` succeeds and its handle `ownerLane` matches the
+  owner lane. After the server accepts the connection, two worker-1 tasks each call
+  `waitEstablished` and resolve `.ok ()` through the registered strict owner wake.
+  `observation` reports `.established`, `turnObservation` reports `ownerTurns > 0` and
+  `udpReceiveRetained == true`, and the worker-1 lane differs from the owner lane. An unpinned
+  task observes no owner lane (`OwnerLane.ofCurrent?` returns `none`): its `waitEstablished`
+  resolves `.ok ()` via the registered strict owner wake, `observation` reports `.established`,
+  `turnObservation` reports `ownerTurns > 0` and `udpReceiveRetained == true`, `shutdown`
+  resolves `.ok ()`, and `turnObservation` after shutdown reports `udpReceiveRetained == false`.
+  Server connection shutdown and server close resolve `.ok ()`, and no harness timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-owner1'
+  ```
+
+### LANE1
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-ownbase1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `Client.start`, `Server.start`, `establishPair`,
+  `ConnectionHandle.openStream`/`observation`/`shutdown`, `StreamHandle.write`,
+  `ServerHandle.close`, and a worker-1 task spawned through `spawnOnLane` on the scenario
+  executor; the typed error is checked through the identity-free `DriverError` `Repr` string
+  `DriverError.wrongLane`.
+- **Observable outcome**: after the pair establishes on the owner lane, an owner-lane
+  bidirectional stream open and a buffered `owner` write succeed before the wrong-lane attempt,
+  and the connection observation is snapshotted. A worker-1 task opens a bidirectional stream
+  and writes `rogue`; both operations return `.error` whose `reprStr` is
+  `DriverError.wrongLane` rather than succeeding. Cleanup resolves before the assertions; the
+  connection observation is unchanged by the wrong-lane attempts, the owner-lane open and write
+  success was observed first, and no harness timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-ownbase1'
+  ```
+
+### IDEM1
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-ownbase1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `Client.start`, `Server.start`, `establishPair`,
+  `ConnectionHandle.openStream`/`close`/`closeApplication`/`waitClosed`/`shutdown`/`observation`,
+  `StreamHandle.write`/`flush`/`close`/`closed`, `ServerHandle.close`,
+  `spawnAsync`/`awaitAsync`, and `HarnessClock`.
+- **Observable outcome**: two concurrent child tasks on the owner lane each open a
+  bidirectional stream, write and flush bytes on the shared connection handle, and return
+  distinct stream handles. Closing the first stream handle twice resolves `.ok ()` both times
+  and `StreamHandle.closed` reports true. A first `close` resolves `.ok ()` with status closing
+  or closed and the first local close info; a repeated `close` and a `closeApplication` while
+  closing each resolve `.ok ()` and leave the observation unchanged with the first close info
+  retained. After a `waitClosed` waiter is spawned and `HarnessClock` is advanced once,
+  `waitClosed` resolves `.ok ()` with status closed and the first local close info retained;
+  the second stream handle reports closed, writing the locally closed handle refuses with
+  `.handleClosed`, and writing the handle whose connection closed refuses with
+  `DriverError.engine .connectionClosed`. Two `shutdown` calls each resolve `.ok ()`, the
+  observation after shutdown equals the terminal observation, and cleanup leaves no harness
+  timers. All assertions are evaluated after cleanup so teardown completes before reporting.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-ownbase1'
+  ```
+
+### WAIT1
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-ownbase1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `Client.start`, `Server.start`, `establishPair`/`settleEstablished`,
+  `ConnectionHandle.openStream`/`acceptStream`/`waitEstablished`/`shutdown`/`observation`,
+  `StreamHandle.read`/`write`, `ServerHandle.close`, owner-lane tasks spawned through
+  `spawnOnLane` on the scenario executor, and `HarnessClock`.
+- **Observable outcome**: on its own scenario executor with one fresh `HarnessClock`, a
+  connection pair establishes and a bidirectional stream is opened. A pending `StreamHandle.read`
+  and a pending `ConnectionHandle.acceptStream` task are spawned on the owner lane, followed by a
+  `waitEstablished` barrier task asserted to resolve `.ok ()` after both pending commands are
+  enqueued and processed. Two `shutdown` calls on the client both resolve `.ok ()` and leave the observation
+  unchanged; the pending read and accept waiters both resolve `.error .handleClosed`; writing
+  the stream after shutdown refuses `.handleClosed`; the server connection shutdown and server
+  close resolve `.ok ()`; and no harness timers remain. All assertions are evaluated after
+  cleanup so teardown completes before reporting.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-ownbase1'
+  ```
+
+### CONC1
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-ownbase1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `Client.start`, `Server.start`, `establishPair`/`settleEstablished`,
+  `ConnectionHandle.openStream`/`shutdown`/`observation`, `StreamHandle.closed`/`write`,
+  `ServerHandle.close`, two concurrent owner-lane tasks spawned through `spawnOnLane` on the
+  scenario executor, and `HarnessClock`.
+- **Observable outcome**: on its own scenario executor with one fresh `HarnessClock`, a connection
+  pair establishes and settles, and a bidirectional stream handle is opened; the handle reports
+  not closed before shutdown. Two concurrent shutdown-call tasks are spawned on the owner lane
+  before either is awaited; each task calls `ConnectionHandle.shutdown` and, immediately after
+  that call settles, records its shutdown result, `StreamHandle.closed`, and
+  `ConnectionHandle.observation`. Both shutdown calls resolve `.ok ()`; at each caller's settle
+  point the stream handle reports closed and the observation snapshot is readable and equals the
+  pre-shutdown snapshot. After both settle, writing the stream refuses `.handleClosed`; server
+  connection shutdown and server close resolve `.ok ()`; and `HarnessClock.pending` is zero after
+  cleanup.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-ownbase1'
+  ```
+
+### CONC2
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-ownbase1` under
+  `tests/driver-check.sh`.
+- **Boundary**: public `Client.start` with a `ClientConfig.crypto` wrapping
+  `QuicCrypto.primitives` so `aeadSeal` refuses a QUIC v1 handshake long-header packet with a
+  typed `Quic.CryptoError`; `Server.start`, `ServerHandle.acceptConnection`/`localAddr`/`close`,
+  `ConnectionHandle.waitClosed`/`observation`/`shutdown`, a `waitClosed` barrier task and two
+  concurrent owner-lane tasks spawned through `spawnOnLane` on the scenario executor, and
+  `HarnessClock`.
+- **Observable outcome**: on its own scenario executor with one fresh `HarnessClock`, a server
+  starts and a client starts through `Client.start` with a crypto-primitive wrapper delegating
+  every operation to `QuicCrypto.primitives` except `aeadSeal` refusing a QUIC v1 handshake
+  long-header packet (first-byte high nibble `0xE`) with `.error .invalidKeyLength`. The
+  initial ClientHello Initial seal succeeds, and the client's first handshake long-header seal
+  after processing the server handshake refuses, so the bridge transition reports typed
+  `DriverError.endpoint` with message `"driver bridge transition failed after native handshake
+  operations: "` followed by the repr of `Quic.ConnectionError.protection (.crypto
+  .invalidKeyLength)` and the client loop fails. A `waitClosed` barrier task resolves exactly
+  that typed error rather than `.ok ()`. Two concurrent `ConnectionHandle.shutdown` tasks are
+  spawned on the owner lane before either is awaited, followed by a repeated `shutdown` call;
+  all resolve exactly the same typed `DriverError.endpoint` failure (never `.ok ()` and never
+  `.error .handleClosed`). At each caller's settle point the connection observation is
+  readable and equals the post-failure snapshot. Server connection shutdown and server close
+  resolve `.ok ()`, and `HarnessClock.pending` is zero after cleanup.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-ownbase1'
+  ```
+
+### ST1
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-cause1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.waitClosed`, `ConnectionHandle.closeApplication`,
+  `ConnectionHandle.observation`, `ConnectionHandle.shutdown`, `ServerHandle.close`,
+  `ConnectionHandle.openStream`, `ConnectionHandle.acceptStream`, `StreamHandle.read`,
+  `StreamHandle.write`, `StreamHandle.flush`, `StreamHandle.finish`, `StreamHandle.reset`,
+  `StreamHandle.stopSending`, `StreamHandle.closed`, and `DriverError.idleTimeout` equality
+  and representation over real loopback UDP/TLS with `LeanIn.Runtime.HarnessClock` and
+  runtime credentials.
+- **Observable outcome**: `contract/drv-st-cause1` contains two cases. In the idle-timeout case,
+  on a settled pair with negotiated idle timeout 2000 ms and one flushed and accepted client
+  bidirectional stream whose seed payload has been consumed, parked `StreamHandle.read 8`
+  calls on the client and server stream handles wait while the harness clock advances from
+  quiet states to the idle deadline; both parked reads resolve exactly
+  `.error .idleTimeout`. Every `write`, `flush`, `finish`, `reset`, `stopSending`, and `read`
+  on both client and server stream handles resolves exactly `.error .idleTimeout`, both
+  handles report `closed == true`, both observations report `status == .closed` with
+  `closeInfo.source == .idleTimeout`, `ConnectionHandle.shutdown` and `ServerHandle.close`
+  resolve `.ok ()`, and `HarnessClock.pending` is zero. `reprStr` of
+  `DriverError.idleTimeout` is `"DriverError.idleTimeout"` and
+  `.idleTimeout == .idleTimeout`. The peer-close control case establishes its own fresh
+  settled pair, parks a client stream read, and closes the connection by server
+  `closeApplication 0x42 "bye"`; the parked read resolves exactly
+  `.error (.engine .connectionClosed)`, a stream `write` refuses exactly
+  `.error (.engine .connectionClosed)` and never `.idleTimeout`, the client observation
+  reports `.closed` with exact peer close info
+  `{ errorCode := 0x42, frameType := none, reason := "bye", source := .peer }`, and teardown
+  resolves `.ok ()` with no harness timers remaining.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-cause1'
+  ```
+
+### ST2
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-cancel1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.openStream`, `ConnectionHandle.acceptStream`, `StreamHandle.read?`,
+  `StreamHandle.read`, `StreamHandle.write`, `StreamHandle.flush`, `StreamHandle.finish`,
+  `StreamHandle.closed`, `ConnectionHandle.shutdown`, `ServerHandle.close`,
+  `ConnectionHandle.observation`, real `LeanIn.Runtime.Hooks`, `HarnessClock` clock, and a
+  deterministic `LeanIn.Task.Task Unit` stop constructed from `Task.Join.new` and
+  `Task.Cancel.new` and fired with `Task.Task.cancel` over real loopback UDP/TLS.
+- **Observable outcome**: `contract/drv-st-cancel1` ST2 establishes a settled pair with a
+  flushed and accepted client bidirectional stream whose seed payload is consumed, then parks
+  `StreamHandle.read?` on the server stream handle with maxBytes 8, fresh `Hooks`, clock, stop
+  task, and `deadline := none`. After two owner-lane `waitEstablished` turn barriers the stop
+  task is fired; the parked read resolves exactly `.error .cancelled`, the stream handle stays
+  open (`closed == false`), no hooks registrations remain, both connections remain
+  `.established`, and the peer then writes and finishes a named payload that a subsequent
+  bounded server read receives exactly, in order, with a single FIN and no consumed prefix.
+  Teardown resolves `.ok ()` and no harness timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-cancel1'
+  ```
+
+### ST3
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-cancel1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: the same public driver, stream, `StreamHandle.read?`, `Hooks`, `HarnessClock`,
+  and deterministic stop-task boundary as ST2, with an explicit deadline
+  `some (Std.Time.Millisecond.Offset.ofNat 100)`.
+- **Observable outcome**: ST3 parks `StreamHandle.read?` on a server stream handle with
+  maxBytes 8, fresh `Hooks`, clock, an unfired stop task, and the 100 ms deadline; after
+  owner-lane turn barriers the harness clock is advanced to the armed deadline and the call
+  resolves exactly `.error .deadline` while the stream handle stays open and no hooks
+  registrations remain. The peer then writes and finishes a named payload that a subsequent
+  server read receives exactly with a single FIN. A positive control on the reverse direction
+  of the same stream, with the server's named payload already flushed and finished and client
+  observation settled after receiving the datagram, calls `read?` with a never-fired stop and
+  `deadline := none` and returns exactly `.ok (.data "pong" true)` with no hooks registrations
+  remaining; both connections remain `.established` until teardown, which resolves `.ok ()`
+  with no harness timers remaining.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-cancel1'
+  ```
+
+### ST4
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-admission1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.Server.start` with `serverConfigWithLimits` granting one
+  client-initiated bidirectional stream (`initialMaxStreamsBidi := 1`),
+  `QuicDriver.Client.start`, `ServerHandle.acceptConnection`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.closeApplication`, `ConnectionHandle.waitClosed`,
+  `ConnectionHandle.observation`, `ConnectionHandle.shutdown`, `ServerHandle.close`,
+  `StreamHandle.streamId`/`kind`, and `HarnessClock` over real loopback UDP/TLS.
+- **Observable outcome**: on a settled pair with server `maxStreamsBidi = 1`, the first client
+  `openStream .bidi` resolves `.ok` with client-bidi class bits and stream index 0; a second
+  client `openStream .bidi` is spawned and given two owner-lane turn barriers, then the server
+  issues `closeApplication 0x42 "bye"` and the client is driven to `.closed` on the harness
+  clock. The parked second open resolves exactly `.error (.engine .connectionClosed)` and not
+  `.error (.engine (.stream .streamLimitExceeded))`; the client observation reports
+  `status == .closed` with exact peer close info
+  `{ errorCode := 0x42, frameType := none, reason := "bye", source := .peer }`; teardown
+  resolves `.ok ()` and no harness timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-admission1'
+  ```
+
+### ST5
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-admission1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public client configuration `ClientConfig.maxPendingOpens := 1` over
+  loopback `Client.start`/`Server.start` with `serverConfigWithLimits` granting
+  `maxStreamsBidi = 1`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.observation` fields `pendingStreamOpens`,
+  `peerStreamCreditBidi`, and `peerStreamCreditUni`, `ConnectionHandle.closeApplication`,
+  `ConnectionHandle.waitClosed`, `ConnectionHandle.shutdown`, `ServerHandle.close`,
+  `DriverError.admissionFull`, and `HarnessClock`.
+- **Observable outcome**: on a settled pair with server `maxStreamsBidi = 1` and client
+  `maxPendingOpens = 1`, after the first client bidi open the observation reports
+  `pendingStreamOpens == 0`; a spawned second bidi open parks across two owner-lane turn
+  barriers, and the observation before the third call reports
+  `pendingStreamOpens == 1` and `peerStreamCreditBidi == some 0`. The third `openStream .bidi`
+  resolves exactly `.error .admissionFull`, leaving `pendingStreamOpens == 1` and
+  `peerStreamCreditBidi == some 0`. After server `closeApplication 0x42 "bye"` and driving the
+  client to `.closed`, the parked second open resolves exactly
+  `.error (.engine .connectionClosed)`, the observation reports `pendingStreamOpens == 0` and
+  status `.closed`, teardown resolves `.ok ()`, and no harness timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-admission1'
+  ```
+
+### ST6
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-admission1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `Client.start` against a closed loopback server address,
+  `Server.start`, `ServerHandle.close`, `ServerHandle.acceptConnection`,
+  `ConnectionHandle.openStream`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.closeApplication`, `ConnectionHandle.waitClosed`,
+  `ConnectionHandle.observation` fields `peerStreamCreditBidi`, `peerStreamCreditUni`, and
+  `pendingStreamOpens`, `ConnectionHandle.shutdown`, `serverConfigWithLimits`, and
+  `HarnessClock` over real loopback UDP/TLS.
+- **Observable outcome**: `contract/drv-st-admission1` ST6 has two cases. On a fresh client
+  whose loopback server was closed before client start with the harness clock unadvanced,
+  observation reports
+  `peerStreamCreditBidi == none`, `peerStreamCreditUni == none`, and
+  `pendingStreamOpens == 0`; `openStream .bidi` returns exactly
+  `.error (.engine (.stream .streamLimitExceeded))` immediately and leaves the observation
+  unchanged; client shutdown resolves `.ok ()` with no harness timers remaining. On a settled
+  pair with server `maxStreamsBidi = 1` and `initialMaxStreamsUni = 4` (client defaults 4 bidi
+  and 4 uni), the client observation reports `some 1` bidi, `some 4` uni, and pending 0, and
+  the server observation reports its remaining credit `some 4` bidi and `some 4` uni with
+  pending 0. After one client bidi open, the client reports `some 0` bidi, `some 4` uni, and
+  pending 0. With a second client bidi open spawned across two owner-lane turn barriers, the
+  client reports `pendingStreamOpens == 1` and `peerStreamCreditBidi == some 0`. The
+  established-pair case is separate from the pre-TP case. After server
+  `closeApplication 0x42 "bye"` and driving the client to `.closed`, the parked open resolves
+  exactly `.error (.engine .connectionClosed)`, client observation reports
+  `pendingStreamOpens == 0` and status `.closed`, teardown resolves `.ok ()`, and no harness
+  timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-admission1'
+  ```
+
+### ST7
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-cancel1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `ConnectionHandle.openStream?` with explicit `(hooks, clock, stop,
+  deadline)`, `ConnectionHandle.openStream`, `ConnectionHandle.acceptStream`,
+  `ConnectionHandle.observation` (`pendingStreamOpens`, `peerStreamCreditBidi`,
+  `peerStreamCreditUni`), `StreamHandle.write`/`flush`/`finish`/`read`/`closed`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.shutdown`, `ServerHandle.close`,
+  server limits `maxStreamsBidi = 1`, client `maxPendingOpens := 2`, `Hooks`, and
+  `HarnessClock`.
+- **Observable outcome**: on a settled pair with server `maxStreamsBidi = 1` and client
+  `maxPendingOpens = 2`, the first client bidi open has client-bidi class bits and index 0,
+  leaving `pendingStreamOpens == 0` and `peerStreamCreditBidi == some 0`. A deadline
+  `openStream?` with deadline 100 ms parks one pending open, and advancing the harness clock
+  resolves it to exactly `.error .deadline`, after which `pendingStreamOpens == 0` and
+  `peerStreamCreditBidi == some 0` with no hooks registrations remaining. A second
+  `openStream?` with a fresh stop and `deadline := none` parks and reports
+  `pendingStreamOpens == 1`; firing the stop resolves it to exactly `.error .cancelled`,
+  leaving `pendingStreamOpens == 0`, `peerStreamCreditBidi == some 0`, and no hooks
+  registrations remaining. On the server connection, an admitted `openStream? .bidi` with
+  unfired stop and `deadline := none` resolves `.ok` for a stream handle whose late stop fire
+  leaves it open; server observation decrements `peerStreamCreditBidi` from `some 4` to
+  `some 3` while `peerStreamCreditUni` stays `some 4` and `pendingStreamOpens` is 0, no hooks
+  registrations remain, and the admitted handle writes, flushes, and finishes a named payload
+  that the client accepts and reads exactly with a single FIN. Teardown resolves `.ok ()` and
+  no harness timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-cancel1'
+  ```
+
+### ST8
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-backpressure1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `Server.start`/`Client.start` with
+  `ClientConfig.maxSendBufferBytes` and `ServerConfig.maxSendBufferBytes` configured to 8 and
+  a second default-config pair (bound 16384), `ConnectionHandle.openStream`/`acceptStream`/
+  `observation`/`shutdown`, `ServerHandle.acceptConnection`/`close`, `StreamHandle.write`/
+  `flush`/`finish`/`close`/`read`/`closed`/`streamId`, `DriverError.sendBufferLimitExceeded`,
+  `DriverError.handleClosed`, and `HarnessClock` over real loopback UDP/TLS.
+- **Observable outcome**: `contract/drv-st-backpressure1` contains two cases. The bound-8
+  case starts from a settled bound-8 pair: (1) On a client bidi stream, `write "abcdef"`
+  succeeds, a 9-byte `write` is refused exactly `.error .sendBufferLimitExceeded`, `write
+  "gh"` succeeds, and after `flush`/`finish` the server accepts and reads exactly the eight
+  bytes `"abcdefgh"` with a single FIN and no refused bytes. (2) On a second client bidi
+  stream, `write` of exactly 8 bytes fills the bound and a spawned 1-byte `write` parks; after
+  two turn barriers `StreamHandle.close` resolves `.ok ()`, the handle reports
+  `closed == true`, the parked write resolves exactly `.error .handleClosed`, and the local
+  release sends no additional datagram or bytes. (3) On a server bidi stream, a 9-byte
+  `write` is refused `.error .sendBufferLimitExceeded` and a 2-byte `write` after `flush`/
+  `finish` is read exactly by the accepted client stream with a single FIN. (4) On a third
+  client bidi stream, `write` of 4 bytes succeeds and a spawned 5-byte `write` parks; after
+  turn barriers `flush` succeeds, the parked write resolves `.ok ()`, `flush`/`finish` deliver
+  the ordered 9-byte payload `"abcdefghi"` with a single FIN to the accepted server stream.
+  (5) The separate default-bound case establishes its own settled default pair and writes a
+  16385-byte buffer refused exactly `.error .sendBufferLimitExceeded`, then a 1-byte `write`
+  that succeeds and is accepted and read by the server as exactly `"z"` with a single FIN.
+  The bound pair's client and server observations stay `.established` until its teardown; the
+  default pair's observations stay `.established` until its teardown; all shutdowns and server
+  closes resolve `.ok ()`, and no harness timers remain after either teardown.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-backpressure1'
+  ```
+
+### ST9
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-views1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.readView`/`QuicDriver.writeView` values of type
+  `LeanIn.Net.ConnectedStream DriverError StreamHandle`, `LeanIn.Net.BufReader.create`/`read`,
+  `LeanIn.Net.BufferedWriter.new`/`write`/`flush`/`close`, `ConnectionHandle.openStream`/
+  `acceptStream`/`observation`/`waitEstablished`, `StreamHandle.write`/`flush`/`finish`/
+  `closed`/`streamId`, and the `ConnectedStream.recv?`/`recvUntil?` record fields over real
+  loopback UDP/TLS with `HarnessClock`.
+- **Observable outcome**: on a settled pair, stream 1 drives a client `BufferedWriter`
+  (threshold 4) writing named chunks (`views-ex`, `act-pay`, `load`) whose every `write`
+  returns its exact length and whose `flush`/`close` succeed, and a server `BufReader` reading
+  exactly `views-exact-payload` and then `none` at write-half FIN; the server writer returns
+  the exact reply chunks (`views-`, `exact-re`, `ply`) and the client reader returns exactly
+  `views-exact-reply` and then `none`. On stream 2, `readView.write` resolves
+  `.error .wrongDirection` (typed `Except DriverError Nat`), `writeView.read` resolves
+  `.error .wrongDirection` (typed `Except DriverError (Option ByteArray)`), `readView.flush`
+  and `readView.close` resolve `.ok ()`, a following `readView.read` resolves
+  `.error .handleClosed`, `StreamHandle.closed == true`, local read-view close adds no
+  datagram or bytes and leaves the connection `.established`; `readView.recv?` is `some`,
+  `writeView.recv?` is `none`, and both `recvUntil?` fields are `none`. Teardown resolves
+  `.ok ()` and no harness timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-views1'
+  ```
+
+### ST10
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-views1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: `LeanIn.Net.BufReader.read?` over `BufReader.create (readView handle)` using the
+  view's `recv?` field, with explicit `Hooks`, `HarnessClock` clock, deterministic stop task,
+  and optional deadline, plus `StreamHandle.write`/`finish`/`closed` and loopback UDP/TLS.
+- **Observable outcome**: on a settled pair with two accepted bidi streams and a server
+  `BufReader` over each read view: (1) a `read?` parked with a fresh stop resolves exactly
+  `.ok none` after firing the stop, leaves the handle open and has no hooks registrations
+  remaining; after the client writes `views-payload-a` and finishes, a later `read?` returns
+  exactly `.ok (some (some "views-payload-a"))` and a following `read?` returns exactly
+  `.ok (some none)` at FIN. (2) a `read?` with a never-fired stop and 100 ms deadline, after
+  the harness clock advances to the armed timer, resolves exactly `.error .deadline`, leaves
+  the handle open with no hooks pending; after the client writes `views-payload-b` and
+  finishes, `BufReader.read` returns exactly `.ok (some "views-payload-b")`. (3) a final
+  never-fired-stop `read?` control over the finished stream returns exactly `.ok (some none)`.
+  Connections remain `.established`, teardown resolves `.ok ()`, and no harness timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-views1'
+  ```
+
+### ST11
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-views1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: `readView`/`writeView` over `BufReader`/`BufferedWriter`,
+  `StreamHandle.openStream`/`acceptStream`/`reset`/`stopSending`, and named error codes over
+  real loopback UDP/TLS with `HarnessClock`.
+- **Observable outcome**: on stream A, server `StreamHandle.reset resetCode` (0x1337) resolves
+  `.ok ()`, client `BufReader.read` and a fresh `read?` each resolve exactly
+  `.error (.streamReset resetCode)`, and client `BufferedWriter.write` resolves as a terminal
+  writer failure carrying exactly `.stream (.streamReset resetCode)`, with following `write`
+  and `flush` reporting the same stored carrier failure without touching the carrier. On
+  stream B, server `StreamHandle.stopSending stopCode` (0x2448) resolves `.ok ()` and client
+  `BufReader.read` resolves exactly `.error (.streamStopped stopCode)`. All four stream
+  handles remain open, both connections remain `.established`, no hooks registrations remain,
+  teardown resolves `.ok ()`, and no harness timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-views1'
+  ```
+
+### ST12
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-views1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: `readView`/`BufReader.create`/`read`, `ConnectionHandle.openStream`/
+  `acceptStream`/`closeApplication`/`waitClosed`/`waitEstablished`/`observation`, and the
+  loopback UDP/TLS pair on `HarnessClock`.
+- **Observable outcome**: after a client bidi stream is accepted and its setup byte consumed,
+  the server issues `closeApplication 0x42 "bye"` (resolving `.ok ()`) and the client is
+  driven to `.closed` on the harness clock; the server's `BufReader.read` resolves exactly
+  `.error (.engine .connectionClosed)` (never `.idleTimeout`), and the client observation
+  reports `status == .closed` with exact peer close info
+  `{ errorCode := 0x42, frameType := none, reason := "bye", source := .peer }`. Teardown
+  resolves `.ok ()` and no harness timers remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-views1'
+  ```
+
+### ST13
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-views1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: `readView`/`BufReader.create`/`read`, `ConnectionHandle.openStream`/
+  `acceptStream`/`waitEstablished`/`observation`, `HarnessClock`, and the negotiated
+  `idleMs = 2000` loopback UDP/TLS pair.
+- **Observable outcome**: on a quiet settled pair, advancing the harness clock from quiet
+  states closes both endpoints with idle-timeout close information; the server's
+  `BufReader.read` resolves exactly `.error .idleTimeout` (not `.engine .connectionClosed`),
+  both observations report `status == .closed` with `closeInfo.source == .idleTimeout`,
+  teardown resolves `.ok ()`, and `HarnessClock.pending == 0`.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-views1'
+  ```
+
+### ST14
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-admission2`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: base-existing public `Server.start` with server limits (`maxStreamsBidi = 1`,
+  `initialMaxStreamsUni = 4`), `ConnectionHandle.openStream`/`closeApplication`/`waitClosed`/
+  `waitEstablished`/`observation`, `StreamHandle.kind`/`streamId`, `ServerHandle.close`, and
+  `HarnessClock` over real loopback UDP/TLS.
+- **Observable outcome**: on a settled pair with server `maxStreamsBidi = 1` and
+  `initialMaxStreamsUni = 4`, the first client bidi open has kind `.bidi`, client-bidi class
+  bits, and index 0. A spawned second bidi open parks (bidi credit exhausted), then a spawned
+  uni open with available uni credit must also park behind the single FIFO head rather than
+  bypass it; after the server issues `closeApplication 0x42 "bye"` and the client is driven to
+  `.closed` on the harness clock, both spawned opens resolve exactly
+  `.error (.engine .connectionClosed)` (never `.ok handle`), the client observation reports
+  `status == .closed` with exact peer close info
+  `{ errorCode := 0x42, frameType := none, reason := "bye", source := .peer }`, teardown
+  resolves `.ok ()`, and no harness timers remain. Reachability is `red` on the plain base
+  (base resolves the second bidi open immediately with `.engine (.stream .streamLimitExceeded)`
+  and the uni open with `.ok handle`).
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-admission2'
+  ```
+
+### ST15
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-admission2`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `ConnectionHandle.openStream?` with explicit `(hooks, clock, stop,
+  deadline)`, `ConnectionHandle.openStream`/`acceptStream`/`observation` fields
+  `pendingStreamOpens`, `peerStreamCreditBidi`, `peerStreamCreditUni`, `StreamHandle.write`/
+  `finish`/`kind`/`streamId`, `Hooks`, stop task, `HarnessClock`, and server limits
+  `maxStreamsBidi = 1`, `initialMaxStreamsUni = 4`, client `maxPendingOpens := 2`.
+- **Observable outcome**: after the first client bidi open leaves `pendingStreamOpens == 0`,
+  `peerStreamCreditBidi == some 0`, `peerStreamCreditUni == some 4`, a parked `openStream? .bidi`
+  gives `pendingStreamOpens == 1` and a queued `openStream .uni` behind it gives
+  `pendingStreamOpens == 2` with both credits unchanged. Firing the stop withdraws the parked
+  bidi head: `openStream?` resolves exactly `.error .cancelled`, the queued uni open resolves
+  `.ok uniHandle` with kind `.uni`, `pendingStreamOpens == 0`, `peerStreamCreditBidi == some 0`,
+  `peerStreamCreditUni == some 3`, and `Hooks.pending == 0`. The admitted uni handle writes and
+  finishes a named payload that the server accepts and reads exactly with a single FIN, and
+  the client uni credit remains `some 3`. Teardown resolves `.ok ()` and no harness timers
+  remain.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-admission2'
+  ```
+
+### ST16
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-errors1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.DriverError` values and its public `BEq`/`Repr` instances via
+  `reprStr` and `==` in pure `CheckGroup.cases` (no `runScenario` or IO).
+- **Observable outcome**: `reprStr` of each new nullary constructor equals exactly
+  `"DriverError.cancelled"`, `"DriverError.deadline"`, `"DriverError.idleTimeout"`,
+  `"DriverError.admissionFull"`, `"DriverError.sendBufferLimitExceeded"`, and
+  `"DriverError.wrongDirection"`; each compares equal to itself; all 15 distinct pairs among
+  the six compare false in both `BEq` directions with the directions agreeing; each new
+  constructor compares false against `.handleClosed` and `.engine .connectionClosed` in both
+  directions; existing `.handleClosed`, `.streamClosed`, `.wrongLane` and `.engine
+  .connectionClosed` retain their exact `reprStr`/equality behavior as a control in the same
+  group.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-errors1'
+  ```
+
+### ST17
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-machine1`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: a compiled LeanIn `async def` whose carried first parameter's declared type is
+  exactly `LeanIn.Runtime.PinnedConn`, run through `Runtime.connectPinned` via
+  `(Runtime.PinnedConn.route pc).run`, driving the server-side QUIC stream handle through
+  `BufReader.read`/`read?` and `BufferedWriter.write`/`flush`/`close` over
+  `QuicDriver.readView`/`writeView` through `LeanIn.Async.awaitOp push`; a scenario-spawned
+  client peer task concurrently driving the client-side handle through the opposite-direction
+  views (`BufferedWriter.write`/`flush`/`close`, `BufReader.read?`, `StreamHandle.reset`) over
+  the same real loopback QUIC pair; a real loopback `PinnedConn` obtained from a local loopback
+  TCP peer served by `Runtime.serveGroupCarriers` on a separate executor
+  (`Runtime.loopback 0`, one carrier, `(some 1)` accept count, announced address), and a real
+  loopback QUIC pair on `HarnessClock` with fresh `Hooks` and a never-fired stop task.
+- **Observable outcome**: inside the compiled pinned body, server `BufReader.read` returns
+  exactly `some "machine-request-payload"` and a following `read 1` returns `none` at the
+  peer’s write-half FIN; server `BufferedWriter.write` returns exact reply chunk lengths
+  (`machine-`, `reply-`, `payload`) and `flush`/`close` succeed; concurrently the client peer
+  task’s `BufferedWriter.write` returns exact request chunk lengths (`machine-`, `request-`,
+  `payload`) and its `flush`/`close` succeed, and its `BufReader.read?` (hooks, clock,
+  never-fired stop, `deadline := none`) returns exactly
+  `.ok (some (some "machine-reply-payload"))` and a following `read?` returns exactly
+  `.ok (some none)` at the machine’s write-half FIN; the peer’s
+  `StreamHandle.reset resetCode` (0x3579) resolves `.ok ()` and the machine’s server
+  `BufReader.read?` resolves exactly `.error (.streamReset resetCode)`. The episode returns
+  `PinnedBodyExit.done` with the recorded results, no hooks registrations remain, teardown
+  resolves `.ok ()`, and `HarnessClock.pending == 0`. Only loopback UDP/TCP and the harness
+  clock are reached.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-machine1'
+  ```
+
 ### PKG1
 
 - **Actor**: repository verifier invoking `bash packages/quic-driver/tests/contract-package.sh`
@@ -427,12 +1453,12 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   `lean-toolchain` is byte-identical to root `lean-toolchain` and equals
   `leanprover/lean4:v4.35.0`; package `lakefile.lean` sets `fixedToolchain := true` and
   `precompileImports := true`, has exact require lines `require quic from "../.."`,
-  `require «quic-crypto» from "../quic-crypto"`, `require quicLeanin from "../quic-leanin"`,
+  `require «quic-crypto» from "../quic-crypto"`, `require «leanin-quic» from "../leanin-quic"`,
   and `require «quic-tls» from "../quic-tls"`, declares `lean_lib QuicDriver` and
   `lean_exe «quic-driver-check»`, sets `moreLinkArgs := #["-lssl", "-lcrypto", "-luv"]` in
   the executable block, and does not name `openssl` in `moreLinkObjs`;
   `lake-manifest.json` parses with four direct path entries (`quic` `../..`,
-  `«quic-crypto»` `../quic-crypto`, `quicLeanin` `../quic-leanin`, `«quic-tls»`
+  `«quic-crypto»` `../quic-crypto`, `«leanin-quic»` `../leanin-quic`, `«quic-tls»`
   `../quic-tls`, each `inherited: false` and `copy: false`) and exactly three transitive git
   entries `inherited: true` with exact URLs, subdirectories, input revs, and revisions:
   `«sc-crypto-ffi»` (`https://github.com/scidonia/sc-crypto-lean.git`,
@@ -465,26 +1491,56 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
 
 - **Actor**: repository verifier invoking
   `bash packages/quic-driver/tests/contract-root-ffi-free.sh` from the repository root.
-- **Boundary**: combined root pure `Quic` package (`Quic/`, root `lakefile.lean`, root
-  `tests/`) and coexisting `packages/quic-driver` package; observed through file search,
-  comparison of root paths against base revision
-  `f008299c0f551cf6ef21d23bfc34255e683d3a21`, and the root `lake build` and `lake exe
+- **Boundary**: combined root pure `Quic` package (`Quic/`, root `lakefile.lean` content,
+  root `tests/`) and coexisting `packages/quic-driver` package; observed through file search,
+  root `lakefile.lean` content assertions, required RT root path and registry assertions, an
+  approved-path drift check over `Quic/` and `tests/` against base revision
+  `f008299c0f551cf6ef21d23bfc34255e683d3a21` with a same-run control exercising the complete
+  tracked+untracked inventory/filter path on temporary git repositories (tracked, untracked,
+  and approved-inventory controls), and the root `lake build` and `lake exe
   quic-check` exit status.
 - **Observable outcome**: the script resolves the repository root from its own path, changes
   to that root, exits nonzero on any mismatch, and prints `ok   FFI1:` only when every check
   passes: `packages/quic-driver/lakefile.lean` exists and references the runtime driver
   package (`quic-tls`), and `packages/quic-driver/QuicDriver/Types.lean` contains the
   runtime import marker `import QuicTls`/`import LeanIn`; `grep -rnE '^import
-  (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic lakefile.lean` produces no matches
+  (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic tests lakefile.lean` produces no matches
   (exit 1); `grep -nE '^[[:space:]]*require|sc-crypto|sc-tls|quic-tls|quic-crypto|quic-driver'
   lakefile.lean` produces no matches (exit 1); affirmative controls in the same run find
   `import Tls.Handshake` in `packages/quic-tls/QuicTls/Adapter.lean`, find `structure
   Handshake (S : Type) where` at `Quic/Handshake.lean:64`, and match `@[extern` in a
   temporary probe file containing `@[extern "probe"]` created under `mktemp -d` and removed
-  on exit; `git diff --exit-code f008299c0f551cf6ef21d23bfc34255e683d3a21 -- Quic
-  lakefile.lean tests` exits 0 and `git status --porcelain -- Quic lakefile.lean tests` is
-  empty; `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe quic-check'` exits 0
-  and the temporary probe directory is removed on exit.
+  on exit; root `lakefile.lean` names `packages/leanin-quic`, its `packages/<name>` path-token
+  census yields only `packages/leanin-quic` while the same detector reports `packages/probe-pkg`
+  in a temporary probe file created under `mktemp -d` and removed on exit, and `lakefile.lean`
+  still declares `package quic where`, `version := v!"0.1.0"`,
+  `description := "A pure, FFI-free QUIC protocol core for Lean 4; the LeanIn carrier is the separate package leanin-quic."`,
+  `keywords := #["quic", "transport", "leanin"]`, `license := "Apache-2.0"`,
+  `licenseFiles := #["LICENSE", "NOTICE"]`, `fixedToolchain := true`, `lean_lib Quic`,
+  `lean_lib QuicCheckSupport`, `lean_exe «quic-check» where`, `globs := #[.andSubmodules \`Quic]`,
+  `globs := #[.submodules \`QuicCheck]`, `root := \`QuicCheck`, `srcDir := "tests"`,
+  `supportInterpreter := true`, and `extraDepTargets := #[\`QuicCheckSupport]`; required RT root
+  paths `Quic/Connection/Engine/Retry.lean`,
+  `tests/QuicCheck/Vectors/ConnectionEngine/Retry.lean`, and
+  `tests/QuicCheck/Contracts/ConnectionEngine/Retry.lean` exist as files while
+  `tests/QuicCheck/Vectors/ConnectionEngine.lean` imports or names
+  `QuicCheck.Vectors.ConnectionEngine.Retry` and
+  `tests/QuicCheck/Contracts/ConnectionEngine.lean` imports or names
+  `QuicCheck.Contracts.ConnectionEngine.Retry`; the approved-path drift check collects
+  `git diff --name-only f008299c0f551cf6ef21d23bfc34255e683d3a21 -- Quic tests` and
+  `git ls-files --others --exclude-standard -- Quic tests` and exits nonzero when any reported
+  path fails the approved root-path shell case globs `Quic/Connection/Engine.lean`,
+  `Quic/Connection/Engine/*`, `Quic/Error.lean`, `Quic/Proof/*`, `tests/QuicCheck/Vectors.lean`,
+  `tests/QuicCheck/Contracts.lean`, `tests/QuicCheck/Vectors/*`, and
+  `tests/QuicCheck/Contracts/*`, while an affirmative control in the same run accepts
+  `Quic/Connection/Engine/Retry.lean` and rejects `Quic/Packet.lean` on probe path strings; the
+  same-run inventory control exercises the complete tracked+untracked inventory/filter path
+  through that shared drift function on temporary git repositories, with a tracked control
+  staging `Quic/Packet.lean` that must be reported as drift, an untracked control leaving
+  `Quic/Stray.lean` untracked that must be reported as drift, and an approved-inventory control
+  staging `Quic/Connection/Engine/Retry.lean` that must report no violation;
+  `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe quic-check'` exits 0 and the
+  temporary probe directory is removed on exit.
 - **Focused command**:
   ```bash
   bash packages/quic-driver/tests/contract-root-ffi-free.sh

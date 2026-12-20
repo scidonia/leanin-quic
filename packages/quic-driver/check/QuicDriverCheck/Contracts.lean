@@ -8,6 +8,20 @@ import QuicDriverCheck.Contracts.ResetStop
 import QuicDriverCheck.Contracts.ServerIsolation
 import QuicDriverCheck.Contracts.Refusals
 import QuicDriverCheck.Contracts.ServerClose
+import QuicDriverCheck.Contracts.Retry
+import QuicDriverCheck.Contracts.Turn
+import QuicDriverCheck.Contracts.Session
+import QuicDriverCheck.Contracts.Owner
+import QuicDriverCheck.Contracts.OwnershipBase
+import QuicDriverCheck.Contracts.OwnershipSurface
+import QuicDriverCheck.Contracts.StreamCause
+import QuicDriverCheck.Contracts.StreamCancelable
+import QuicDriverCheck.Contracts.StreamAdmission
+import QuicDriverCheck.Contracts.StreamBackpressure
+import QuicDriverCheck.Contracts.StreamViews
+import QuicDriverCheck.Contracts.StreamAdmissionOrder
+import QuicDriverCheck.Contracts.ErrorSurface
+import QuicDriverCheck.Contracts.MachinePinned
 
 /-!
 # Public-API behavior groups
@@ -20,9 +34,17 @@ namespace Contracts
 
 open QuicDriverCheck
 
+def ownbaseGroup : CheckGroup :=
+  { OwnershipBase.group with
+      ioCases := OwnershipBase.group.ioCases ++ OwnershipSurface.ioCases }
+
 def groups : List CheckGroup :=
   [ Handshake.group, IdleTimeout.group, Close.group, Streams.group, FlowControl.group,
-    ResetStop.group, ServerIsolation.group, Refusals.group, ServerClose.group ]
+    ResetStop.group, ServerIsolation.group, Refusals.group, ServerClose.group, Retry.group,
+    Turn.group, Session.group, Owner.group, ownbaseGroup, StreamCause.group,
+    StreamCancelable.group, StreamAdmission.group, StreamBackpressure.group,
+    StreamViews.group, StreamAdmissionOrder.group, ErrorSurface.group,
+    MachinePinned.group ]
 
 end Contracts
 end QuicDriverCheck
