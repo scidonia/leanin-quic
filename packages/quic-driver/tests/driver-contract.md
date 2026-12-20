@@ -406,6 +406,59 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-srvclose1'
   ```
 
+### DRV10
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-retry1`
+  under `tests/driver-check.sh` with the runtime-generated credential file paths exported in
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`.
+- **Boundary**: public `QuicDriver.Client.start`, `ConnectionHandle.localAddr`,
+  `ConnectionHandle.observation`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.shutdown`, and the barrier-only pre-establishment command turn
+  `ConnectionHandle.openStream` (refused with `streamLimitExceeded` while no peer transport
+  parameters have arrived), over real loopback UDP and real TLS 1.3 through `QuicTls.adapter`
+  and `QuicCrypto.primitives`, against a check-local Retry-issuing peer built over public
+  `QuicDriver.Bridge`, `LeanIn.Net.Udp`, and `Quic.Connection.Engine` APIs, with
+  `ConnectionObservation`, `DriverError`, and `Quic.TransportParameters`.
+- **Observable outcome**: `contract/drv-retry1` contains one case on a real loopback client,
+  peer, and credential set. The peer bound on IPv4 loopback observes the client's original
+  Initial with `parseProtectedLong` header type `.initial`, `dcid` equal to the configured
+  original DCID `O`, and `scid` equal to the client SCID `C`, with the received source address
+  equal to the client's `localAddr`. Before the Retry the client observation reports
+  `datagramsSent >= 1`, `datagramsReceived == 0`, status `.handshaking`,
+  `handshakeComplete == false`, and `closeInfo == none`. The peer builds a Retry long header
+  with `dcid = C`, `scid = R` (`R != O`), non-empty token `T`, and its 16-byte Retry Integrity
+  Tag computed over the pseudo-packet `[O.length] ++ O ++ retryNoTag` with the RFC 9001 §5.8
+  key and nonce through `QuicCrypto.primitives.aeadSeal .aes128Gcm ... []`, asserts the tag
+  length is 16, and sends the Retry to the client's source address. Across a bounded
+  command-turn barrier (up to 96 turns, each asserting the exact
+  `.error (.engine (.stream .streamLimitExceeded))` refusal of the barrier-only `openStream`
+  turn, which is requested only while no datagram has been received: if reception has already
+  advanced, that turn enqueues no command. No wall-clock sleep or timeout is used. Across the
+  barrier the client
+  observation advances to `datagramsReceived == beforeRetry.datagramsReceived + 1`, remains
+  `.handshaking` with `handshakeComplete == false` and `closeInfo == none`, and emits the
+  post-Retry Initial: `afterRetry.datagramsSent == beforeRetry.datagramsSent + 1` and
+  `afterRetry.bytesSent > beforeRetry.bytesSent`. The peer records the client's next Initial
+  outer header as type `.initial` with `dcid = R`, `scid = C`, token `T`, and datagram length
+  at least 1200, then feeds client datagrams to a peer server `Bridge` engine configured with
+  `initialDcid = R`, local Initial SCID `[0x05,0x06,0x07,0x08]`, `originalDcid = O`, server
+  transport parameters carrying `initialSourceConnectionId = [0x05,0x06,0x07,0x08]`,
+  `originalDestinationConnectionId = O`, and `retrySourceConnectionId = R`, sending every returned
+  `.sendDatagram` action back to the client address. Client `waitEstablished` resolves `.ok ()`,
+  the settled client observation reports status `.established`, `handshakeComplete == true`,
+  `handshakeConfirmed == true`, `closeInfo == none`, and positive directional datagram and byte
+  counters, and the peer server `Bridge` state reports status `.established`,
+  `handshakeComplete == true`, and present `peerTransportParameters` whose
+  `initialSourceConnectionId` equals `C` with no client-forbidden Retry parameters. Peer
+  endpoint close resolves `.ok ()`, the peer receive loop stops cleanly, client
+  `ConnectionHandle.shutdown` resolves `.ok ()`, and no harness timers remain. No wall-clock
+  sleep or elapsed-time assertion appears.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-retry1'
+  ```
+
 ### PKG1
 
 - **Actor**: repository verifier invoking `bash packages/quic-driver/tests/contract-package.sh`
