@@ -31,11 +31,11 @@ which of the two ran.
   pinned manifest, offline fixture bundle, fresh package build and check) and
   `bash packages/quic-crypto/tests/contract-root-ffi-free.sh` (FFI1: root paths unchanged and
   free of FFI imports or `@[extern]`).
-- The LeanIn carrier is a separate package, `packages/quic-leanin` (LeanIn v0.27.0 pinned).
+- The LeanIn carrier is a separate package, `packages/leanin-quic` (LeanIn v0.27.0 pinned).
   Build and check it with
-  `nix develop "path:$PWD" -c bash -c 'cd packages/quic-leanin && lake build && lake exe quic-leanin-check'`;
-  the executable covers deterministic fake handshake and crypto seams plus a loopback UDP
-  exchange.
+  `nix develop "path:$PWD" -c bash -c 'cd packages/leanin-quic && lake build && lake exe leanin-quic-check'`;
+  the package builds `LeaninQuic` and the executable covers deterministic fake handshake and
+  crypto seams plus a loopback UDP exchange.
 - `packages/quic-tls` is a separate Lake package that requires the root `quic` package and
   pins `sc-tls-lean` v0.8.0 (git `https://github.com/scidonia/sc-tls-lean.git`, manifest rev
   `766d720d0cc55416b634772b192f807265c2e6c2`): build and check it with
@@ -55,7 +55,7 @@ which of the two ran.
   the base revision and free of FFI imports or `@[extern]`, with root `lake build` and
   `quic-check` green).
 - `packages/quic-driver` is a separate Lake package that requires the root `quic` package and
-  the three adapter packages by path (`../quic-crypto`, `../quic-leanin`, `../quic-tls`) and
+  the three adapter packages by path (`../quic-crypto`, `../leanin-quic`, `../quic-tls`) and
   pins `sc-crypto-ffi` v0.2.0, LeanIn v0.27.0, and `sc-tls-lean` v0.8.0 in its manifest, with
   three tracked offline dependency fixture bundles under `tests/fixtures/`: build and check it
   with
@@ -175,7 +175,7 @@ which of the two ran.
   `Quic.CryptoPrimitives` plus raw HKDF, AEAD (AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305),
   AES-ECB/ChaCha20 header-protection blocks and OS random bytes; AES-256-GCM is on the package
   raw surface only, while the core's `CryptoPrimitives` interface maps AES-128-GCM and
-  ChaCha20-Poly1305. The LeanIn carrier (Q6, `packages/quic-leanin`) is delivered over LeanIn
+  ChaCha20-Poly1305. The LeanIn carrier (Q6, `packages/leanin-quic`) is delivered over LeanIn
   v0.27.0: a client and server carrier on owner-pinned UDP endpoints with destination-CID demux,
   opaque connection and stream handles (`read`/`write`/`flush`/`close` plus
   `finish`/`reset`/`stopSending`), explicit clock timers, close, and typed errors, with
@@ -226,11 +226,11 @@ which of the two ran.
 - `Quic` is the root module; `Quic/` holds the pure protocol core.
 - `packages/` holds separate runtime packages: `packages/quic-crypto` is the delivered crypto FFI
   adapter exposing `QuicCrypto`; `packages/quic-tls` is the delivered TLS handshake adapter
-  exposing `QuicTls`; `packages/quic-leanin/` is the delivered LeanIn carrier package
-  (LeanIn v0.27.0 pinned): a client and server carrier over `Udp.PinnedClient` on one owner
-  lane, destination-CID demux, opaque connection and stream handles, explicit clock timers,
-  close, and typed errors, with deterministic fake handshake and crypto seams and a loopback
-  check under its `tests/`; `packages/quic-driver/` is the delivered loopback connection
+  exposing `QuicTls`; `packages/leanin-quic/` is the delivered LeanIn carrier package
+  exposing `LeaninQuic` (LeanIn v0.27.0 pinned): a client and server carrier over
+  `Udp.PinnedClient` on one owner lane, destination-CID demux, opaque connection and stream
+  handles, explicit clock timers, close, and typed errors, with deterministic fake handshake
+  and crypto seams and a loopback check under its `tests/`; `packages/quic-driver/` is the
   driver package exposing `QuicDriver` over the pure engine, `QuicCrypto`, `QuicTls`, and the
   LeanIn UDP carrier, with opaque connection, server, and stream handles, typed errors, real
   TLS 1.3 loopback behavior checks, and offline fixture bundles under its `tests/`;

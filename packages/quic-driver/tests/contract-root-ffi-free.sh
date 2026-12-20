@@ -74,15 +74,69 @@ probe_match="$(grep -nE '@\[extern' "$probe_dir/Probe.lean" || true)"
 [[ -n "$probe_match" ]] ||
   fail "control failed: @[extern pattern did not match the temporary probe file"
 
+has_trimmed_line() {
+  local file="$1"
+  local expected="$2"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' "$file" | grep -Fxq -- "$expected"
+}
+
+grep -Fq 'packages/leanin-quic' lakefile.lean ||
+  fail "lakefile.lean does not name packages/leanin-quic"
+
+mapfile -t root_pkg_tokens < <(grep -oE 'packages/[A-Za-z0-9][A-Za-z0-9_.-]*' lakefile.lean || true)
+[[ "${#root_pkg_tokens[@]}" -gt 0 ]] ||
+  fail "lakefile.lean has no packages/<name> path token"
+for token in "${root_pkg_tokens[@]}"; do
+  [[ "$token" == "packages/leanin-quic" ]] ||
+    fail "lakefile.lean names another package path: $token"
+done
+printf '%s\n' 'The package lives under `packages/probe-pkg`.' > "$probe_dir/pkg-token-probe.lean"
+probe_tokens="$(grep -oE 'packages/[A-Za-z0-9][A-Za-z0-9_.-]*' "$probe_dir/pkg-token-probe.lean" || true)"
+[[ "$probe_tokens" == "packages/probe-pkg" ]] ||
+  fail "control failed: packages/<name> token detector did not report packages/probe-pkg"
+
+has_trimmed_line lakefile.lean 'package quic where' ||
+  fail "lakefile.lean does not declare package quic where"
+has_trimmed_line lakefile.lean 'version := v!"0.1.0"' ||
+  fail "lakefile.lean does not declare version := v!\"0.1.0\""
+has_trimmed_line lakefile.lean 'description := "A pure, FFI-free QUIC protocol core for Lean 4; the LeanIn carrier is the separate package leanin-quic."' ||
+  fail "lakefile.lean does not keep the package description"
+has_trimmed_line lakefile.lean 'keywords := #["quic", "transport", "leanin"]' ||
+  fail "lakefile.lean does not keep the package keywords"
+has_trimmed_line lakefile.lean 'license := "Apache-2.0"' ||
+  fail "lakefile.lean does not declare license := \"Apache-2.0\""
+has_trimmed_line lakefile.lean 'licenseFiles := #["LICENSE", "NOTICE"]' ||
+  fail "lakefile.lean does not declare licenseFiles := #[\"LICENSE\", \"NOTICE\"]"
+has_trimmed_line lakefile.lean 'fixedToolchain := true' ||
+  fail "lakefile.lean does not set fixedToolchain := true"
+grep -Eq '^[[:space:]]*lean_lib Quic([[:space:]]|$)' lakefile.lean ||
+  fail "lakefile.lean does not declare lean_lib Quic"
+grep -Eq '^[[:space:]]*lean_lib QuicCheckSupport([[:space:]]|$)' lakefile.lean ||
+  fail "lakefile.lean does not declare lean_lib QuicCheckSupport"
+has_trimmed_line lakefile.lean 'lean_exe «quic-check» where' ||
+  fail "lakefile.lean does not declare lean_exe «quic-check» where"
+has_trimmed_line lakefile.lean 'globs := #[.andSubmodules `Quic]' ||
+  fail "lakefile.lean does not keep globs := #[.andSubmodules `Quic]"
+has_trimmed_line lakefile.lean 'globs := #[.submodules `QuicCheck]' ||
+  fail "lakefile.lean does not keep globs := #[.submodules `QuicCheck]"
+has_trimmed_line lakefile.lean 'root := `QuicCheck' ||
+  fail "lakefile.lean does not keep root := `QuicCheck"
+has_trimmed_line lakefile.lean 'srcDir := "tests"' ||
+  fail "lakefile.lean does not keep srcDir := \"tests\""
+has_trimmed_line lakefile.lean 'supportInterpreter := true' ||
+  fail "lakefile.lean does not keep supportInterpreter := true"
+has_trimmed_line lakefile.lean 'extraDepTargets := #[`QuicCheckSupport]' ||
+  fail "lakefile.lean does not keep extraDepTargets := #[`QuicCheckSupport]"
+
 set +e
-diff_output="$(git diff --exit-code "$base" -- Quic lakefile.lean tests 2>&1)"
+diff_output="$(git diff --exit-code "$base" -- Quic tests 2>&1)"
 diff_status=$?
 set -e
 if [[ "$diff_status" -ne 0 ]]; then
   fail "root paths differ from $base (git diff exit $diff_status): $diff_output"
 fi
 
-status_output="$(git status --porcelain -- Quic lakefile.lean tests)"
+status_output="$(git status --porcelain -- Quic tests)"
 if [[ -n "$status_output" ]]; then
   fail "root paths have working-tree changes: $status_output"
 fi
@@ -102,4 +156,4 @@ if [[ "$root_status" -ne 0 ]]; then
   fail "root lake build or quic-check failed (exit $root_status)"
 fi
 
-echo "ok   FFI1: runtime driver package coexists with an FFI-free root Quic package; root paths match $base and root build/quic-check pass (build state: $build_state)"
+echo "ok   FFI1: runtime driver package coexists with an FFI-free root Quic package; root Quic/ and tests/ match $base, root lakefile content checked, and root build/quic-check pass (build state: $build_state)"

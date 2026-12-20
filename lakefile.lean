@@ -3,7 +3,7 @@ open System Lake DSL
 
 /-!
 The `quic` package is the pure, FFI-free QUIC protocol core. The LeanIn carrier is planned as a
-separate package under `packages/quic-leanin`, not part of this library.
+separate package under `packages/leanin-quic`, not part of this library.
 
 The `Quic` library is the only default target, and that is deliberate. Its root module `Quic`
 imports the core types, the Q1 wire codecs, the Q3 stream and flow-control state machines, and
@@ -14,7 +14,7 @@ stays out of this target.
 
 package quic where
   version := v!"0.1.0"
-  description := "A pure, FFI-free QUIC protocol core for Lean 4; the LeanIn carrier is a separate planned package."
+  description := "A pure, FFI-free QUIC protocol core for Lean 4; the LeanIn carrier is the separate package leanin-quic."
   keywords := #["quic", "transport", "leanin"]
   license := "Apache-2.0"
   licenseFiles := #["LICENSE", "NOTICE"]

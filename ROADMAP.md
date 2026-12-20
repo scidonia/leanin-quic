@@ -40,7 +40,7 @@ pinned `sc-crypto-ffi` v0.2.0) supplies a concrete `Quic.CryptoPrimitives` plus 
 (AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and
 OS random bytes; AES-256-GCM is on the package raw surface only, while the core's
 `CryptoPrimitives` interface maps AES-128-GCM and ChaCha20-Poly1305. The LeanIn carrier (Q6,
-`packages/quic-leanin`) is delivered over LeanIn v0.27.0: client and server carrier on
+`packages/leanin-quic`) is delivered over LeanIn v0.27.0: client and server carrier on
 owner-pinned UDP endpoints, destination-CID demux, opaque connection and stream handles,
 explicit clock timers, close, typed errors, deterministic fake handshake and crypto seams, and a
 loopback UDP check. The delivered TLS handshake adapter (`packages/quic-tls`, over pinned
@@ -214,7 +214,7 @@ flowchart TB
     subgraph cryptopkg["packages/quic-crypto"]
       CF["QuicCrypto: Quic.CryptoPrimitives over sc-crypto-ffi"]
     end
-    subgraph carrier["packages/quic-leanin"]
+    subgraph carrier["packages/leanin-quic"]
       L["LeanIn.Net.Udp.PinnedClient loop, Runtime.Clock timers"]
       D["connection demux, TLS adapter, stream handles, wakeups"]
     end
@@ -307,7 +307,7 @@ The engine decides; it never sends. A driver feeds it events and executes its ac
 the same separation `Http.Engine` uses, and it is what makes scripted loss/reorder tests and the
 LeanIn pump comparable.
 
-### 4.2 LeanIn carrier (`packages/quic-leanin`)
+### 4.2 LeanIn carrier (`packages/leanin-quic`)
 
 The carrier owns the socket, the clock, the executor lane and the driver loop:
 
@@ -341,7 +341,7 @@ and `DATA` on request streams, map `Http.Request`/`Http.Response` values, apply 
 map cancellation to QUIC resets. The H3 core should be written and checked against an in-memory
 stream fake first, so QPACK and framing are not blocked on the QUIC stack being complete. The
 transport package that wires H3 to a LeanIn QUIC connection depends on `quic` and
-`quic-leanin`; the dependency direction is one-way (`sc-http-lean` → `leanin-quic`), and
+`leanin-quic`; the dependency direction is one-way (`sc-http-lean` → `leanin-quic`), and
 `leanin-quic` never imports HTTP.
 
 ## 5. Upstream support needed
@@ -559,7 +559,7 @@ Items can overlap once their interfaces are fixed; the first three are the risk-
 | Q3 | Stream and flow-control machine: IDs, send/receive states, FIN/reset/stop-sending, `MAX_*` credit; transition-safety and no-overrun theorems | Q1 | Assurance |
 | Q4 | Connection engine: connection state over encryption levels and the delivered `Quic.Handshake`/`Quic.Tls` binding, per-level packet-number spaces and keys, packet assembly/parsing, CRYPTO handshake exchange, connection IDs, transport-parameter validation, ACK/recovery/PTO/NewReno integration, stream multiplexing and flow control, anti-amplification, close, idle timeout, and deterministic scripted-exchange simulation against an independent scripted peer. Delivered as `Quic.Connection.Engine` with behavior contracts and kernel-checked invariants (`Quic/Proof/ConnectionEngine`) | E0, Q2, Q3 | Assurance |
 | Q5 | Recovery: ACK ranges/delay, RTT/EWMA, loss detection, PTO, persistent congestion, NewReno, bytes-in-flight, anti-amplification; invariants plus a deterministic loss/reorder/time simulation. Pure single-space core delivered (`Quic/Ack`, `Quic/Recovery`, `Quic/Proof/Ack`, `Quic/Proof/Recovery`) with explicit-clock vector/contract checks; anti-amplification and connection-integrated simulation are delivered in the Q4 connection engine (`Quic.Connection.Engine.Recovery`, scripted exchange checks) | Q4 | Assurance |
-| Q6 | LeanIn carrier `packages/quic-leanin`: UDP loop, demux, timers, stream handles, connect and close; loopback exchange against an independent QUIC peer; owner-lane and deadline checks | Q4, Q5, LeanIn v0.24.0 | Assurance |
+| Q6 | LeanIn carrier `packages/leanin-quic`: UDP loop, demux, timers, stream handles, connect and close; loopback exchange against an independent QUIC peer; owner-lane and deadline checks | Q4, Q5, LeanIn v0.24.0 | Assurance |
 | H1 | HTTP/3 core in `sc-http-lean`: `Http.H3` framing, control stream, QPACK over an in-memory stream seam; vectors and malformed-input checks | stream seam agreed | Assurance |
 | H2 | H3 client adapter over `leanin-quic`; loopback interop with `nghttp3`/curl; H3 over LeanIn carrier | Q6, H1 | Assurance |
 | L1 | Server-side connection accept in the carrier (demux on one bound endpoint), server TLS role | Q6, E0 | Assurance |
@@ -650,7 +650,7 @@ independent and may land concurrently. TB depends on P2. The shared registry fil
 `tests/QuicCheck/Contracts.lean`) and status documentation (`README.md`, `AGENTS.md`,
 `ROADMAP.md`) are advisory shared surfaces: items add separate imports, entries, and prose,
 which are merged and re-gated. The crypto FFI adapter (`packages/quic-crypto`), the LeanIn
-carrier (`packages/quic-leanin`), and the TLS handshake adapter (`packages/quic-tls`) are
+carrier (`packages/leanin-quic`), and the TLS handshake adapter (`packages/quic-tls`) are
 delivered in Milestone 4; the loopback connection driver is delivered in Milestone 5 as
 `packages/quic-driver`, while HTTP/3 stays in `sc-http-lean`.
 
@@ -685,7 +685,7 @@ CE consumes the transport-parameter interface (`TP`) owned by PA, so the two ite
 PA's codec repair is delivered, and the connection engine is the only pure item that could
 follow without the runtime adapters; it is now delivered.
 
-The crypto FFI adapter (`packages/quic-crypto`), LeanIn carrier (`packages/quic-leanin`), and TLS
+The crypto FFI adapter (`packages/quic-crypto`), LeanIn carrier (`packages/leanin-quic`), and TLS
 handshake adapter (`packages/quic-tls`, pinned to `sc-tls-lean` v0.8.0) are delivered with
 injectable fake handshake and crypto seams; the loopback connection driver is delivered as
 `packages/quic-driver` in Milestone 5, while HTTP/3 remains in `sc-http-lean`.
@@ -694,7 +694,7 @@ injectable fake handshake and crypto seams; the loopback connection driver is de
 
 Milestone 3 delivered the pure connection engine. Milestone 4 adds the runtime package
 boundaries while keeping the `Quic` library FFI-free: the concrete crypto primitive adapter
-(`packages/quic-crypto`), the LeanIn UDP carrier (`packages/quic-leanin`), and the concrete TLS
+(`packages/quic-crypto`), the LeanIn UDP carrier (`packages/leanin-quic`), and the concrete TLS
 adapter (`packages/quic-tls`). Each is a separate Lake package under `packages/` pinning a
 published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.27.0; `sc-tls-lean` v0.8.0). All
 three adapter packages are delivered; the loopback connection driver (`packages/quic-driver`) is
@@ -721,14 +721,14 @@ delivered in Milestone 5 over them, and HTTP/3 stays in `sc-http-lean`.
   library remains FFI-free with AES-128-GCM and ChaCha20-Poly1305, and Retry (Appendix A.4)
   stays deferred.
 
-- **CA — LeanIn UDP carrier (delivered).** `packages/quic-leanin` requires the root `quic`
+- **CA — LeanIn UDP carrier (delivered).** `packages/leanin-quic` requires the root `quic`
   package and pins LeanIn v0.27.0 (git `https://github.com/scidonia/leanin.git`, rev
-  `f6d09dae536d347972850f9231f586212bb702a4`). Its `QuicLeanin` package runs the pure connection
+  `f6d09dae536d347972850f9231f586212bb702a4`). Its `LeaninQuic` package runs the pure connection
   engine over `Udp.PinnedClient` on one owner lane with explicit `Runtime.Clock` timers,
   datagram receive/send, destination-CID demux, and opaque connection and stream handles
   exposing `read`/`write`/`flush`/`close` plus `finish`/`reset`/`stopSending`, close, and typed
-  errors. `quic-leanin-check` covers deterministic fake handshake and crypto seams over a
-  loopback UDP exchange and pinned behavior contracts (1,573 cases including the package
+  errors. `leanin-quic-check` covers deterministic fake handshake and crypto seams over a
+  loopback UDP exchange and pinned behavior contracts (1,577 cases including the package
   boundary, pure-core boundary, and pinned-loopback client exchange groups); the root `Quic`
   library and root `lakefile.lean` remain free of LeanIn and FFI imports.
 
@@ -771,7 +771,7 @@ against an independent QUIC peer.
 
 - **E2E — Loopback connection driver (delivered, package `packages/quic-driver`).** The
   package requires the root `quic` core and the three delivered adapter packages by path
-  (`../quic-crypto`, `../quic-leanin`, `../quic-tls`) and pins `sc-crypto-ffi` v0.2.0, LeanIn
+  (`../quic-crypto`, `../leanin-quic`, `../quic-tls`) and pins `sc-crypto-ffi` v0.2.0, LeanIn
   v0.27.0, and `sc-tls-lean` v0.8.0 in its manifest, with three tracked offline dependency
   fixture bundles. Its `QuicDriver` library exposes typed `DriverError`, `TlsCredentials`,
   `ClientConfig`, `ServerConfig` (with deterministic `defaultMintConnectionId`),
@@ -843,9 +843,10 @@ client-facing seam for consumers such as `sc-http-lean`: a pinned owner-lane ses
 pure engine. H3 framing, QPACK and HTTP semantics stay in `sc-http-lean`; this repository exposes
 generic QUIC session and stream operations plus a synchronous owner-lane turn hook.
 
-- **RN — package rename.** Rename the LeanIn carrier package from `packages/quic-leanin` to
-  `packages/leanin-quic` (`LeaninQuic`, `leanin-quic-check`) and update all manifests, contracts,
-  documentation and the repository gate. RN is the first item; later items consume `PKG`.
+- **RN — package rename (delivered).** The LeanIn carrier package is delivered at
+  `packages/leanin-quic` as package `«leanin-quic»` (`LeaninQuic`, `leanin-quic-check`), with
+  all manifests, contracts, documentation and the repository gate updated. RN is the first item;
+  later items consume `PKG`.
 - **SD — owner-lane client session.** Replace the client driver's queued command and wait hot path
   with a serialized owner-lane session actor and a synchronous non-reentrant turn hook
   (bounded event batch, returned stream actions applied in the same turn, deferred outcomes

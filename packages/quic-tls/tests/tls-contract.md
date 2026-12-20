@@ -123,9 +123,9 @@ package with the adapter package present.
 - **Actor**: repository verifier or gate running
   `bash packages/quic-tls/tests/contract-root-ffi-free.sh` from the repository root.
 - **Boundary**: the combined root pure `Quic` package and coexisting `packages/quic-tls` adapter
-  package; observed through file search, comparison of the root paths against base revision
-  `b9ee97ebc3e44b9e5dffd35e4400e77a804d9648`, affirmative search controls, and root `lake build`
-  and `lake exe quic-check` exit status.
+  package; observed through file search, root `lakefile.lean` content assertions, comparison of
+  `Quic/` and `tests/` against base revision `b9ee97ebc3e44b9e5dffd35e4400e77a804d9648`,
+  affirmative search controls, and root `lake build` and `lake exe quic-check` exit status.
 - **Observable outcome**: the script resolves the repository root from its own path, changes to
   that root, and exits nonzero on any mismatch: `packages/quic-tls/lakefile.lean` exists and
   contains `sc-tls-lean`; `packages/quic-tls/QuicTls/Config.lean` (or
@@ -135,10 +135,19 @@ package with the adapter package present.
   no matches; affirmative controls in the same run find `import Tls.Handshake` in the adapter
   file through the same import/extern pattern, find `structure Handshake (S : Type) where` at
   `Quic/Handshake.lean:64`, and match `@[extern "probe"]` in a temporary file created under
-  `mktemp -d` and removed on exit; `git diff --exit-code b9ee97ebc3e44b9e5dffd35e4400e77a804d9648 -- Quic lakefile.lean tests`
-  exits 0 and `git status --porcelain -- Quic lakefile.lean tests` is empty; and
-  `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe quic-check'` exits 0, reporting
-  whether the root build state was clean or warmed.
+  `mktemp -d` and removed on exit; root `lakefile.lean` names `packages/leanin-quic`, its
+  `packages/<name>` path-token census yields only `packages/leanin-quic` while the same
+  detector reports `packages/probe-pkg` in a temporary probe file removed on exit, and
+  `lakefile.lean` still declares `package quic where`, `version := v!"0.1.0"`,
+  `description := "A pure, FFI-free QUIC protocol core for Lean 4; the LeanIn carrier is the separate package leanin-quic."`,
+  `keywords := #["quic", "transport", "leanin"]`, `license := "Apache-2.0"`,
+  `licenseFiles := #["LICENSE", "NOTICE"]`, `fixedToolchain := true`, `lean_lib Quic`,
+  `lean_lib QuicCheckSupport`, `lean_exe «quic-check» where`, `globs := #[.andSubmodules \`Quic]`,
+  `globs := #[.submodules \`QuicCheck]`, `root := \`QuicCheck`, `srcDir := "tests"`,
+  `supportInterpreter := true`, and `extraDepTargets := #[\`QuicCheckSupport]`; `git diff --exit-code
+  b9ee97ebc3e44b9e5dffd35e4400e77a804d9648 -- Quic tests` exits 0 and `git status --porcelain
+  -- Quic tests` is empty; and `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe
+  quic-check'` exits 0, reporting whether the root build state was clean or warmed.
 - **Focused command**:
   ```bash
   bash packages/quic-tls/tests/contract-root-ffi-free.sh

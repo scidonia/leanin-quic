@@ -651,14 +651,80 @@ scenario_IX5() {
   [[ -f packages/quic-interop/lakefile.lean ]] ||
     fail "packages/quic-interop/lakefile.lean is missing"
 
+  grep -Fq 'packages/leanin-quic' lakefile.lean ||
+    fail "lakefile.lean does not name packages/leanin-quic"
+
+  local -a root_pkg_tokens=()
+  mapfile -t root_pkg_tokens < <(grep -oE 'packages/[A-Za-z0-9][A-Za-z0-9_.-]*' lakefile.lean || true)
+  [[ "${#root_pkg_tokens[@]}" -gt 0 ]] ||
+    fail "lakefile.lean has no packages/<name> path token"
+  local token
+  for token in "${root_pkg_tokens[@]}"; do
+    [[ "$token" == "packages/leanin-quic" ]] ||
+      fail "lakefile.lean names another package path: $token"
+  done
+  printf '%s\n' 'The package lives under `packages/probe-pkg`.' > "$tmp/pkg-token-probe.lean"
+  local probe_tokens=""
+  probe_tokens="$(grep -oE 'packages/[A-Za-z0-9][A-Za-z0-9_.-]*' "$tmp/pkg-token-probe.lean" || true)"
+  [[ "$probe_tokens" == "packages/probe-pkg" ]] ||
+    fail "control failed: packages/<name> token detector did not report packages/probe-pkg"
+  rm -f "$tmp/pkg-token-probe.lean" || fail "could not remove the package-token probe file"
+
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'package quic where' ||
+    fail "lakefile.lean does not declare package quic where"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'version := v!"0.1.0"' ||
+    fail "lakefile.lean does not declare version := v!\"0.1.0\""
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'description := "A pure, FFI-free QUIC protocol core for Lean 4; the LeanIn carrier is the separate package leanin-quic."' ||
+    fail "lakefile.lean does not keep the package description"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'keywords := #["quic", "transport", "leanin"]' ||
+    fail "lakefile.lean does not keep the package keywords"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'license := "Apache-2.0"' ||
+    fail "lakefile.lean does not declare license := \"Apache-2.0\""
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'licenseFiles := #["LICENSE", "NOTICE"]' ||
+    fail "lakefile.lean does not declare licenseFiles := #[\"LICENSE\", \"NOTICE\"]"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'fixedToolchain := true' ||
+    fail "lakefile.lean does not set fixedToolchain := true"
+  grep -Eq '^[[:space:]]*lean_lib Quic([[:space:]]|$)' lakefile.lean ||
+    fail "lakefile.lean does not declare lean_lib Quic"
+  grep -Eq '^[[:space:]]*lean_lib QuicCheckSupport([[:space:]]|$)' lakefile.lean ||
+    fail "lakefile.lean does not declare lean_lib QuicCheckSupport"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'lean_exe «quic-check» where' ||
+    fail "lakefile.lean does not declare lean_exe «quic-check» where"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'globs := #[.andSubmodules `Quic]' ||
+    fail "lakefile.lean does not keep globs := #[.andSubmodules `Quic]"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'globs := #[.submodules `QuicCheck]' ||
+    fail "lakefile.lean does not keep globs := #[.submodules `QuicCheck]"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'root := `QuicCheck' ||
+    fail "lakefile.lean does not keep root := \`QuicCheck"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'srcDir := "tests"' ||
+    fail "lakefile.lean does not keep srcDir := \"tests\""
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'supportInterpreter := true' ||
+    fail "lakefile.lean does not keep supportInterpreter := true"
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' lakefile.lean |
+    grep -Fxq 'extraDepTargets := #[`QuicCheckSupport]' ||
+    fail "lakefile.lean does not keep extraDepTargets := #[\`QuicCheckSupport]"
+
   local diff_out="" diff_status=0
-  diff_out="$(git diff --exit-code "$base_rev" -- Quic lakefile.lean tests 2>&1)" || diff_status=$?
+  diff_out="$(git diff --exit-code "$base_rev" -- Quic tests 2>&1)" || diff_status=$?
   [[ "$diff_status" -eq 0 ]] ||
     fail "root paths differ from $base_rev (git diff exit $diff_status): $diff_out"
   [[ -z "$diff_out" ]] || fail "git diff produced output despite exit 0: $diff_out"
 
   local status_out
-  status_out="$(git status --porcelain -- Quic lakefile.lean tests)"
+  status_out="$(git status --porcelain -- Quic tests)"
   [[ -z "$status_out" ]] || fail "root paths have working-tree changes: $status_out"
 
   expect_grep_exit1 "root FFI search" -rnE \

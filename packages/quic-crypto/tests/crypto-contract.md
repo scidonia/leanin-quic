@@ -152,9 +152,10 @@ boundary, and the FFI-free root `Quic` package with the adapter package present.
 - **Actor**: repository verifier or gate running
   `bash packages/quic-crypto/tests/contract-root-ffi-free.sh` from the repository root.
 - **Boundary**: the combined root pure `Quic` package and coexisting
-  `packages/quic-crypto` FFI adapter package; observed through file search, comparison of the
-  root paths against base revision `d43648786d80dc439de1bab8f7471e6494efa739`, and root
-  `lake build` and `lake exe quic-check` exit status.
+  `packages/quic-crypto` FFI adapter package; observed through file search, root `lakefile.lean`
+  content assertions, comparison of `Quic/` and `tests/` against base revision
+  `d43648786d80dc439de1bab8f7471e6494efa739`, and root `lake build` and `lake exe quic-check`
+  exit status.
 - **Observable outcome**: the script resolves the repository root from its own path, changes
   to that root, and exits nonzero on any mismatch: the adapter package exists and
   `packages/quic-crypto/lakefile.lean` contains `sc-crypto-ffi` and
@@ -165,9 +166,21 @@ boundary, and the FFI-free root `Quic` package with the adapter package present.
   at `Quic/Crypto.lean:70`, find `import ScCrypto` in `packages/quic-crypto/QuicCrypto.lean`
   with the same import alternation, find `sc-crypto-ffi` in
   `packages/quic-crypto/lakefile.lean`, and match `@[extern "probe"]` in a temporary file
-  created under `mktemp -d` and removed on exit; `git diff --exit-code d43648786d80dc439de1bab8f7471e6494efa739 -- Quic lakefile.lean tests`
-  exits 0 and `git status --porcelain -- Quic lakefile.lean tests` is empty; and
-  `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe quic-check'` exits 0.
+  created under `mktemp -d` and removed on exit; root `lakefile.lean` names
+  `packages/leanin-quic`, its `packages/<name>` path-token census yields only
+  `packages/leanin-quic` while the same detector reports `packages/probe-pkg` in a temporary
+  probe file removed on exit, and `lakefile.lean` still declares `package quic where`,
+  `version := v!"0.1.0"`,
+  `description := "A pure, FFI-free QUIC protocol core for Lean 4; the LeanIn carrier is the separate package leanin-quic."`,
+  `keywords := #["quic", "transport", "leanin"]`,
+  `license := "Apache-2.0"`, `licenseFiles := #["LICENSE", "NOTICE"]`,
+  `fixedToolchain := true`, `lean_lib Quic`, `lean_lib QuicCheckSupport`, `lean_exe
+  «quic-check» where`, `globs := #[.andSubmodules \`Quic]`, `globs := #[.submodules \`QuicCheck]`,
+  `root := \`QuicCheck`, `srcDir := "tests"`, `supportInterpreter := true`, and
+  `extraDepTargets := #[\`QuicCheckSupport]`; `git diff --exit-code
+  d43648786d80dc439de1bab8f7471e6494efa739 -- Quic tests` exits 0 and `git status --porcelain
+  -- Quic tests` is empty; and `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe
+  quic-check'` exits 0.
 - **Focused command**:
   ```bash
   bash packages/quic-crypto/tests/contract-root-ffi-free.sh

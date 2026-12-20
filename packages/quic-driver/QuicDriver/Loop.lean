@@ -1,8 +1,8 @@
 import QuicDriver.Types
 import QuicDriver.Bridge
-import QuicLeanin.Endpoint
-import QuicLeanin.Demux
-import QuicLeanin.Driver
+import LeaninQuic.Endpoint
+import LeaninQuic.Demux
+import LeaninQuic.Driver
 import LeanIn
 import LeanIn.Net.Udp
 
@@ -17,7 +17,7 @@ receive as `.cancelled`; the loop then drains commands without losing the wakeup
 and endpoint closes happen only from this owner-lane loop.
 
 The client loop drives one connection over one endpoint; the server loop drives one endpoint with
-a table of connections routed by destination connection ID through `QuicLeanin.Demux`. Each
+a table of connections routed by destination connection ID through `LeaninQuic.Demux`. Each
 connection's native TLS session is managed by its `Bridge.Context` and freed exactly once when the
 connection reaches the closed state or the loop tears it down.
 
@@ -285,7 +285,7 @@ private structure Counters where
   bytesSent : Nat := 0
   bytesReceived : Nat := 0
 
-private def observationOf (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters) :
+private def observationOf (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) :
     ConnectionObservation :=
   { status := driver.state.status
     handshakeComplete := driver.state.handshakeComplete
@@ -299,8 +299,8 @@ private def observationOf (driver : QuicLeanin.DriverState Bridge.Trace) (counte
 private def driverOf (state : Quic.Connection.Engine.State Bridge.Trace)
     (peerAddr : Option Std.Net.SocketAddress)
     (actions : List Quic.Connection.Engine.Action) :
-    QuicLeanin.DriverState Bridge.Trace :=
-  let effects : QuicLeanin.Effects := { actions := actions }
+    LeaninQuic.DriverState Bridge.Trace :=
+  let effects : LeaninQuic.Effects := { actions := actions }
   let deadline :=
     match effects.armTimerDeadline with
     | some armed => some armed
@@ -312,8 +312,8 @@ private structure ProcessedActions where
   closed? : Option Quic.Connection.Engine.CloseInfo := none
   signals : StreamSignals := {}
 
-private partial def processActionsAux (endpoint : QuicLeanin.Endpoint)
-    (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters)
+private partial def processActionsAux (endpoint : LeaninQuic.Endpoint)
+    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
     (closed? : Option Quic.Connection.Engine.CloseInfo) (signals : StreamSignals)
     (actions : List Quic.Connection.Engine.Action) :
     LeanIn.Task.EAsync DriverError ProcessedActions := do
@@ -352,8 +352,8 @@ private partial def processActionsAux (endpoint : QuicLeanin.Endpoint)
           processActionsAux endpoint driver counters closed?
             { signals with stops := signals.stops ++ [(sid, code.value)] } rest
 
-private def processActions (endpoint : QuicLeanin.Endpoint)
-    (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters)
+private def processActions (endpoint : LeaninQuic.Endpoint)
+    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
     (actions : List Quic.Connection.Engine.Action) :
     LeanIn.Task.EAsync DriverError ProcessedActions :=
   processActionsAux endpoint driver counters none {} actions
@@ -1359,12 +1359,12 @@ end ServerHandle
 private structure LoopRuntime where
   crypto : Quic.CryptoPrimitives
   clock : LeanIn.Runtime.Clock
-  endpoint : QuicLeanin.Endpoint
+  endpoint : LeaninQuic.Endpoint
   bridge : Bridge.Context
   control : Control
 
 private def publishObservation (rt : LoopRuntime)
-    (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters) :
+    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) :
     LeanIn.Task.EAsync DriverError Unit := do
   let push ← sharedPushE
   let waiters ← liftIO (rt.control.publishObservation (observationOf driver counters))
@@ -1413,7 +1413,7 @@ private def applyClientSignals (rt : LoopRuntime) (signals : StreamSignals) :
     liftIO (resolveAllFor push reads (.ok (.stopped code)))
 
 private def applyClientEffects (rt : LoopRuntime)
-    (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters)
+    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
     (actions : List Quic.Connection.Engine.Action) :
     LeanIn.Task.EAsync DriverError (Counters × StreamSignals) := do
   let processed ← processActions rt.endpoint driver counters actions
@@ -1427,9 +1427,9 @@ private def applyClientEffects (rt : LoopRuntime)
   pure (processed.counters, processed.signals)
 
 private partial def processCommands (rt : LoopRuntime)
-    (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters)
+    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
     (commands : List Command) :
-    LeanIn.Task.EAsync DriverError (Option (QuicLeanin.DriverState Bridge.Trace × Counters)) := do
+    LeanIn.Task.EAsync DriverError (Option (LeaninQuic.DriverState Bridge.Trace × Counters)) := do
   match commands with
   | [] => pure (some (driver, counters))
   | command :: rest =>
@@ -1789,8 +1789,8 @@ private def deadlineOffset (now : Quic.Time) (deadline? : Option Quic.Time) :
       Std.Time.Millisecond.Offset.ofNat ((remaining + 999_999) / 1_000_000)
 
 private partial def retryClientAccepts (rt : LoopRuntime)
-    (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time) :
-    LeanIn.Task.EAsync DriverError (QuicLeanin.DriverState Bridge.Trace × Counters) := do
+    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time) :
+    LeanIn.Task.EAsync DriverError (LeaninQuic.DriverState Bridge.Trace × Counters) := do
   match ← liftIO (rt.control.pendingAcceptHead?) with
   | none => pure (driver, counters)
   | some reply =>
@@ -1816,10 +1816,10 @@ private partial def retryClientAccepts (rt : LoopRuntime)
           | [] => pure (driver, counters)
 
 private partial def retryClientReads (rt : LoopRuntime)
-    (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time)
+    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time)
     (pending : List PendingStreamRead) (resolvedIds : List Nat) :
     LeanIn.Task.EAsync DriverError
-      (QuicLeanin.DriverState Bridge.Trace × Counters × List Nat) := do
+      (LeaninQuic.DriverState Bridge.Trace × Counters × List Nat) := do
   match pending with
   | [] => pure (driver, counters, resolvedIds)
   | entry :: rest =>
@@ -1855,8 +1855,8 @@ private partial def retryClientReads (rt : LoopRuntime)
                   retryClientReads rt driver counters now rest resolvedIds
 
 private def retryClientWaiters (rt : LoopRuntime)
-    (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time) :
-    LeanIn.Task.EAsync DriverError (QuicLeanin.DriverState Bridge.Trace × Counters) := do
+    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time) :
+    LeanIn.Task.EAsync DriverError (LeaninQuic.DriverState Bridge.Trace × Counters) := do
   let (driver, counters) ← retryClientAccepts rt driver counters now
   let pending ← liftIO rt.control.pendingReadsSnapshot
   let (driver, counters, resolvedIds) ←
@@ -1867,7 +1867,7 @@ private def retryClientWaiters (rt : LoopRuntime)
 
 mutual
   private partial def clientLoopRun (rt : LoopRuntime)
-      (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters) :
+      (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) :
       LeanIn.Task.EAsync DriverError Unit := do
     let commands ← liftIO rt.control.takeCommands
     match ← processCommands rt driver counters commands with
@@ -1884,7 +1884,7 @@ mutual
         | none => parkOnce rt driver counters none
 
   private partial def advanceTimer (rt : LoopRuntime)
-      (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time) :
+      (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time) :
       LeanIn.Task.EAsync DriverError Unit := do
     match ← liftIO (Bridge.step rt.bridge rt.crypto now driver.state .timerExpired) with
     | .error error => throw error
@@ -1894,7 +1894,7 @@ mutual
         clientLoopRun rt driver' counters'
 
   private partial def parkOnce (rt : LoopRuntime)
-      (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters)
+      (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
       (deadline? : Option Quic.Time) :
       LeanIn.Task.EAsync DriverError Unit := do
     let scheduleNow ← liftIO rt.clock.now
@@ -1907,7 +1907,7 @@ mutual
     | none => parkClientReceive rt driver counters scheduleNow none
 
   private partial def parkClientReceive (rt : LoopRuntime)
-      (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time)
+      (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time)
       (deadline? : Option Quic.Time) :
       LeanIn.Task.EAsync DriverError Unit := do
     let stop ← liftIO newStopTask
@@ -1947,7 +1947,7 @@ mutual
 end
 
 private partial def clientLoopWithCatch (rt : LoopRuntime)
-    (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters) :
+    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) :
     LeanIn.Task.EAsync DriverError Unit := do
   try
     clientLoopRun rt driver counters
@@ -1959,7 +1959,7 @@ private partial def clientLoopWithCatch (rt : LoopRuntime)
 private structure ServerLoopRuntime where
   crypto : Quic.CryptoPrimitives
   clock : LeanIn.Runtime.Clock
-  endpoint : QuicLeanin.Endpoint
+  endpoint : LeaninQuic.Endpoint
   control : ServerControl
   engineConfig : Quic.Connection.Engine.Config
   credentials : TlsCredentials
@@ -1968,7 +1968,7 @@ private structure ServerLoopRuntime where
 
 private structure ServerConn where
   id : Nat
-  driver : QuicLeanin.DriverState Bridge.Trace
+  driver : LeaninQuic.DriverState Bridge.Trace
   bridge : Bridge.Context
   counters : Counters
 
@@ -1985,7 +1985,7 @@ private def freeServerBridge (rt : ServerLoopRuntime) (connId : Nat) : IO Unit :
     Bridge.freeSession bridge
 
 private def publishServerObservation (rt : ServerLoopRuntime)
-    (connId : Nat) (driver : QuicLeanin.DriverState Bridge.Trace) (counters : Counters) :
+    (connId : Nat) (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) :
     LeanIn.Task.EAsync DriverError Unit := do
   let push ← sharedPushE
   let waiters ← liftIO (rt.control.publishObservation connId (observationOf driver counters))
@@ -2032,7 +2032,7 @@ private def applyServerSignals (rt : ServerLoopRuntime) (connId : Nat)
     liftIO (resolveAllFor push reads (.ok (.stopped code)))
 
 private def applyServerEffects (rt : ServerLoopRuntime) (connId : Nat)
-    (driver : QuicLeanin.DriverState Bridge.Trace)
+    (driver : LeaninQuic.DriverState Bridge.Trace)
     (counters : Counters) (actions : List Quic.Connection.Engine.Action) :
     LeanIn.Task.EAsync DriverError (Counters × StreamSignals) := do
   let processed ← processActions rt.endpoint driver counters actions
@@ -2549,12 +2549,12 @@ private partial def processServerCommands (rt : ServerLoopRuntime)
                               connections
                           processServerCommands rt connections' nextId rest
 
-private def serverRoutes (connections : List ServerConn) : List QuicLeanin.LocalCid :=
+private def serverRoutes (connections : List ServerConn) : List LeaninQuic.LocalCid :=
   let indices := List.range connections.length
   indices.flatMap fun index =>
     match connections[index]? with
     | none => []
-    | some conn => QuicLeanin.routeEntries index conn.driver.state
+    | some conn => LeaninQuic.routeEntries index conn.driver.state
 
 private def serverDeadline (connections : List ServerConn) : Option Quic.Time :=
   connections.foldl
@@ -2681,7 +2681,7 @@ private partial def handleServerDatagram (rt : ServerLoopRuntime)
     LeanIn.Task.EAsync DriverError (List ServerConn × Nat) := do
   let bytes := received.payload.toList
   let routes := serverRoutes connections
-  match QuicLeanin.resolveRoute bytes routes with
+  match LeaninQuic.resolveRoute bytes routes with
   | .drop _ => pure (connections, nextId)
   | .existing index =>
       match connections[index]? with
@@ -2717,7 +2717,7 @@ private partial def handleServerDatagram (rt : ServerLoopRuntime)
       if routes.any (fun entry => entry.connectionId == localCid) then
         throw (.invalidConfiguration
           "minted connection ID duplicates an active connection ID")
-      let config := QuicLeanin.connectionConfigForInitial rt.engineConfig dcid localCid
+      let config := LeaninQuic.connectionConfigForInitial rt.engineConfig dcid localCid
       let bridge ← liftIO (Bridge.Context.new config rt.credentials)
       liftIO (trackServerBridge rt connId bridge)
       match ← liftIO (Bridge.create bridge rt.crypto) with
@@ -2839,7 +2839,7 @@ def startClientCarrier (config : ClientConfig) :
     throw (.invalidConfiguration "client engine config role must be .client")
   let endpoint ←
     match ← captureNet (LeanIn.Net.Udp.PinnedClient.«open» config.bindAddr) with
-    | .ok client => pure (QuicLeanin.Endpoint.pinnedClient client)
+    | .ok client => pure (LeaninQuic.Endpoint.pinnedClient client)
     | .error error => throw (.transport error)
   let address ←
     try
@@ -2903,7 +2903,7 @@ def startServerCarrier (config : ServerConfig) :
   | .ok () => pure ()
   let endpoint ←
     match ← captureNet (LeanIn.Net.Udp.PinnedClient.«open» config.bindAddr) with
-    | .ok client => pure (QuicLeanin.Endpoint.pinnedClient client)
+    | .ok client => pure (LeaninQuic.Endpoint.pinnedClient client)
     | .error error => throw (.transport error)
   let address ←
     try
