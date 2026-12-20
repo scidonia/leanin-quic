@@ -1000,6 +1000,44 @@ them and replaces the SD wake module and the ST write-view `close` mapping. The 
           "to": "QuicDriver stream handles expose explicit finish, reset(code), stopSending(code) and local release with deterministic repeated-read-after-FIN EOF and typed failure causes (peer reset, stopped, cancel or deadline, connection close, idle timeout, flow-control refusal); reads and opens are cancelable and deadline-bounded; openStream parks on peer MAX_STREAMS credit with a bounded FIFO and observable peer credit; per-stream send buffers are bounded with backpressure; directional ConnectedStream views are Awaitable and machine-compatible, letting LeanIn BufReader and BufferedWriter work over QUIC streams from compiled pinned-body machines as well as monadic task code, with write-half close or finish and typed errors pinned by contracts."
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "ST needs client stream-local buffers and command handling in QuicDriver/Session.lean, owned by merged SD; no other active writer",
+      "changes": [
+        {
+          "item": "ST",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/quic-driver/QuicDriver/Loop.lean",
+            "packages/quic-driver/QuicDriver/Types.lean",
+            "packages/quic-driver/QuicDriver/Stream.lean",
+            "packages/quic-driver/QuicDriver/ConnectedStream.lean",
+            "packages/quic-driver/check",
+            "packages/quic-driver/tests/driver-check.sh",
+            "packages/quic-driver/tests/driver-contract.md",
+            "README.md",
+            "AGENTS.md",
+            "ROADMAP.md"
+          ],
+          "to": [
+            "packages/quic-driver/QuicDriver/Loop.lean",
+            "packages/quic-driver/QuicDriver/Types.lean",
+            "packages/quic-driver/QuicDriver/Stream.lean",
+            "packages/quic-driver/QuicDriver/ConnectedStream.lean",
+            "packages/quic-driver/QuicDriver/Session.lean",
+            "packages/quic-driver/check",
+            "packages/quic-driver/tests/driver-check.sh",
+            "packages/quic-driver/tests/driver-contract.md",
+            "README.md",
+            "AGENTS.md",
+            "ROADMAP.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/m6-client-seam",
@@ -1114,7 +1152,8 @@ them and replaces the SD wake module and the ST write-view `close` mapping. The 
         "packages/quic-driver/QuicDriver/Types.lean",
         "packages/quic-driver/QuicDriver/Stream.lean",
         "packages/quic-driver/QuicDriver/ConnectedStream.lean",
-        "packages/quic-driver/check/",
+        "packages/quic-driver/QuicDriver/Session.lean",
+        "packages/quic-driver/check",
         "packages/quic-driver/tests/driver-check.sh",
         "packages/quic-driver/tests/driver-contract.md",
         "README.md",
