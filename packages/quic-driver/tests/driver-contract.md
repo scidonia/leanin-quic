@@ -522,7 +522,9 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   root `tests/`) and coexisting `packages/quic-driver` package; observed through file search,
   root `lakefile.lean` content assertions, required RT root path and registry assertions, an
   approved-path drift check over `Quic/` and `tests/` against base revision
-  `f008299c0f551cf6ef21d23bfc34255e683d3a21`, and the root `lake build` and `lake exe
+  `f008299c0f551cf6ef21d23bfc34255e683d3a21` with a same-run control exercising the complete
+  tracked+untracked inventory/filter path on temporary git repositories (tracked, untracked,
+  and approved-inventory controls), and the root `lake build` and `lake exe
   quic-check` exit status.
 - **Observable outcome**: the script resolves the repository root from its own path, changes
   to that root, exits nonzero on any mismatch, and prints `ok   FFI1:` only when every check
@@ -558,7 +560,12 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   `Quic/Connection/Engine/*`, `Quic/Error.lean`, `Quic/Proof/*`, `tests/QuicCheck/Vectors.lean`,
   `tests/QuicCheck/Contracts.lean`, `tests/QuicCheck/Vectors/*`, and
   `tests/QuicCheck/Contracts/*`, while an affirmative control in the same run accepts
-  `Quic/Connection/Engine/Retry.lean` and rejects `Quic/Packet.lean` on probe path strings;
+  `Quic/Connection/Engine/Retry.lean` and rejects `Quic/Packet.lean` on probe path strings; the
+  same-run inventory control exercises the complete tracked+untracked inventory/filter path
+  through that shared drift function on temporary git repositories, with a tracked control
+  staging `Quic/Packet.lean` that must be reported as drift, an untracked control leaving
+  `Quic/Stray.lean` untracked that must be reported as drift, and an approved-inventory control
+  staging `Quic/Connection/Engine/Retry.lean` that must report no violation;
   `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe quic-check'` exits 0 and the
   temporary probe directory is removed on exit.
 - **Focused command**:

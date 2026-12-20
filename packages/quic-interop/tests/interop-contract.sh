@@ -734,18 +734,108 @@ scenario_IX5() {
     fail "control failed: approved-path predicate accepted Quic/Packet.lean"
   fi
 
-  local drift_file="$tmp/root-drift.txt"
-  local drift_status=0
-  git diff --name-only "$base_rev" -- Quic tests > "$drift_file" 2>&1 || drift_status=$?
-  [[ "$drift_status" -eq 0 ]] ||
-    fail "approved-path drift check could not run (git diff exit $drift_status): $(cat "$drift_file")"
-  git ls-files --others --exclude-standard -- Quic tests >> "$drift_file"
-  local drift_path
-  while IFS= read -r drift_path; do
-    [[ -n "$drift_path" ]] || continue
-    approved_root_path "$drift_path" ||
-      fail "unauthorized root path drift: $drift_path (base $base_rev)"
-  done < "$drift_file"
+  check_approved_root_drift() {
+    local repo_dir="$1"
+    local base_ref="$2"
+    local drift_file
+    drift_file="$(mktemp "$tmp/root-drift.XXXXXX")" ||
+      fail "approved-path drift check could not create a temporary file"
+
+    local diff_output=""
+    local diff_status=0
+    diff_output="$(git -C "$repo_dir" diff --name-only "$base_ref" -- Quic tests 2>&1)" ||
+      diff_status=$?
+    if [[ "$diff_status" -ne 0 ]]; then
+      rm -f "$drift_file"
+      fail "approved-path drift check could not run (git diff exit $diff_status): $diff_output"
+    fi
+    printf '%s\n' "$diff_output" > "$drift_file"
+
+    local others_output=""
+    local others_status=0
+    others_output="$(git -C "$repo_dir" ls-files --others --exclude-standard -- Quic tests 2>&1)" ||
+      others_status=$?
+    if [[ "$others_status" -ne 0 ]]; then
+      rm -f "$drift_file"
+      fail "approved-path drift check could not run (git ls-files exit $others_status): $others_output"
+    fi
+    printf '%s\n' "$others_output" >> "$drift_file"
+
+    local drift_path
+    while IFS= read -r drift_path; do
+      [[ -n "$drift_path" ]] || continue
+      approved_root_path "$drift_path" || {
+        rm -f "$drift_file"
+        fail "unauthorized root path drift: $drift_path (base $base_ref)"
+      }
+    done < "$drift_file"
+    rm -f "$drift_file"
+  }
+
+  control_empty_tree() {
+    local repo_dir="$1"
+    local tree=""
+    tree="$(git -C "$repo_dir" mktree </dev/null)" || return 1
+    [[ "$tree" == "4b825dc642cb6eb9a060e54bf8d69288fbee4904" ]] || return 1
+    printf '%s\n' "$tree"
+  }
+
+  local tracked_control_repo="$tmp/control-tracked"
+  git init -q "$tracked_control_repo" ||
+    fail "control setup failed: could not initialize $tracked_control_repo"
+  mkdir -p "$tracked_control_repo/Quic"
+  printf '%s\n' 'theorem controlTracked : True := trivial' > "$tracked_control_repo/Quic/Packet.lean"
+  git -C "$tracked_control_repo" add Quic/Packet.lean ||
+    fail "control setup failed: could not stage Quic/Packet.lean"
+  local tracked_empty_tree=""
+  tracked_empty_tree="$(control_empty_tree "$tracked_control_repo")" ||
+    fail "control setup failed: could not compute the empty tree for $tracked_control_repo"
+  local tracked_output=""
+  local tracked_status=0
+  tracked_output="$(check_approved_root_drift "$tracked_control_repo" "$tracked_empty_tree" 2>&1)" ||
+    tracked_status=$?
+  [[ "$tracked_status" -ne 0 ]] ||
+    fail "control failed: tracked Quic/Packet.lean was not reported as unauthorized drift"
+  [[ "$tracked_output" == *"unauthorized root path drift: Quic/Packet.lean (base $tracked_empty_tree)"* ]] ||
+    fail "control failed: tracked drift output did not name Quic/Packet.lean and base $tracked_empty_tree: $tracked_output"
+
+  local untracked_control_repo="$tmp/control-untracked"
+  git init -q "$untracked_control_repo" ||
+    fail "control setup failed: could not initialize $untracked_control_repo"
+  mkdir -p "$untracked_control_repo/Quic"
+  printf '%s\n' 'theorem controlUntracked : True := trivial' > "$untracked_control_repo/Quic/Stray.lean"
+  local untracked_empty_tree=""
+  untracked_empty_tree="$(control_empty_tree "$untracked_control_repo")" ||
+    fail "control setup failed: could not compute the empty tree for $untracked_control_repo"
+  local untracked_output=""
+  local untracked_status=0
+  untracked_output="$(check_approved_root_drift "$untracked_control_repo" "$untracked_empty_tree" 2>&1)" ||
+    untracked_status=$?
+  [[ "$untracked_status" -ne 0 ]] ||
+    fail "control failed: untracked Quic/Stray.lean was not reported as unauthorized drift"
+  [[ "$untracked_output" == *"unauthorized root path drift: Quic/Stray.lean (base $untracked_empty_tree)"* ]] ||
+    fail "control failed: untracked drift output did not name Quic/Stray.lean and base $untracked_empty_tree: $untracked_output"
+
+  local approved_control_repo="$tmp/control-approved"
+  git init -q "$approved_control_repo" ||
+    fail "control setup failed: could not initialize $approved_control_repo"
+  mkdir -p "$approved_control_repo/Quic/Connection/Engine"
+  printf '%s\n' 'theorem controlApproved : True := trivial' > "$approved_control_repo/Quic/Connection/Engine/Retry.lean"
+  git -C "$approved_control_repo" add Quic/Connection/Engine/Retry.lean ||
+    fail "control setup failed: could not stage Quic/Connection/Engine/Retry.lean"
+  local approved_empty_tree=""
+  approved_empty_tree="$(control_empty_tree "$approved_control_repo")" ||
+    fail "control setup failed: could not compute the empty tree for $approved_control_repo"
+  local approved_output=""
+  local approved_status=0
+  approved_output="$(check_approved_root_drift "$approved_control_repo" "$approved_empty_tree" 2>&1)" ||
+    approved_status=$?
+  [[ "$approved_status" -eq 0 ]] ||
+    fail "control failed: approved inventory Quic/Connection/Engine/Retry.lean was reported as drift: $approved_output"
+  [[ -z "$approved_output" ]] ||
+    fail "control failed: approved inventory produced unexpected output: $approved_output"
+
+  check_approved_root_drift "$repo_root" "$base_rev"
 
   local required
   for required in \

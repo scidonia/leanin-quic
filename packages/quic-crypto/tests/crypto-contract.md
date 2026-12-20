@@ -155,7 +155,9 @@ boundary, and the FFI-free root `Quic` package with the adapter package present.
   `packages/quic-crypto` FFI adapter package; observed through file search, root `lakefile.lean`
   content assertions, required RT root path and registry assertions, an approved-path drift
   check over `Quic/` and `tests/` against base revision
-  `d43648786d80dc439de1bab8f7471e6494efa739`, and root `lake build` and `lake exe quic-check`
+  `d43648786d80dc439de1bab8f7471e6494efa739` with a same-run control exercising the complete
+  tracked+untracked inventory/filter path on temporary git repositories (tracked, untracked,
+  and approved-inventory controls), and root `lake build` and `lake exe quic-check`
   exit status.
 - **Observable outcome**: the script resolves the repository root from its own path, changes
   to that root, and exits nonzero on any mismatch: the adapter package exists and
@@ -191,7 +193,12 @@ boundary, and the FFI-free root `Quic` package with the adapter package present.
   `Quic/Connection/Engine/*`, `Quic/Error.lean`, `Quic/Proof/*`, `tests/QuicCheck/Vectors.lean`,
   `tests/QuicCheck/Contracts.lean`, `tests/QuicCheck/Vectors/*`, and
   `tests/QuicCheck/Contracts/*`, while an affirmative control in the same run accepts
-  `Quic/Connection/Engine/Retry.lean` and rejects `Quic/Packet.lean` on probe path strings; and
+  `Quic/Connection/Engine/Retry.lean` and rejects `Quic/Packet.lean` on probe path strings; the
+  same-run inventory control exercises the complete tracked+untracked inventory/filter path
+  through that shared drift function on temporary git repositories, with a tracked control
+  staging `Quic/Packet.lean` that must be reported as drift, an untracked control leaving
+  `Quic/Stray.lean` untracked that must be reported as drift, and an approved-inventory control
+  staging `Quic/Connection/Engine/Retry.lean` that must report no violation; and
   `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe quic-check'` exits 0.
 - **Focused command**:
   ```bash
