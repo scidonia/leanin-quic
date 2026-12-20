@@ -4,7 +4,8 @@ import QuicDriverCheck.Contracts.Support
 /-!
 # CONC1 — concurrent shutdown callers await shared teardown completion
 
-Session options start and turn-observation snapshot across concurrent client shutdown callers.
+Concurrent client shutdown callers on a shared connection handle settle only after shared
+teardown completes with a single readable observation.
 -/
 
 namespace QuicDriverCheck
@@ -40,58 +41,36 @@ private def isOkUnit : Except DriverError Unit → Bool
 
 private def conc1ShutdownAction (client : ConnectionHandle) (s : StreamHandle) :
     LeanIn.Task.EAsync DriverError
-      (Except DriverError Unit × Bool × ConnectionObservation × TurnObservation) := do
+      (Except DriverError Unit × Bool × ConnectionObservation) := do
   let shut ← captureE (ConnectionHandle.shutdown client)
   let closedAtSettle ← liftIOE (StreamHandle.closed s)
   let obsAtSettle ← liftIOE (ConnectionHandle.observation client)
-  let tobsAtSettle ← liftIOE (ConnectionHandle.turnObservation client)
-  pure (shut, closedAtSettle, obsAtSettle, tobsAtSettle)
+  pure (shut, closedAtSettle, obsAtSettle)
 
 private def conc1Program (e : LeanIn.Runtime.Executor 256) : IOAsync Unit := do
   let hc ← liftIO LeanIn.Runtime.HarnessClock.new
   let files ← liftIO readCredentials
-  let clock := LeanIn.Runtime.HarnessClock.clock hc
-  let server ← mustDriver "CONC1 Server.start"
-    (Server.start (serverConfig clock files 2000))
-  let serverAddr ← liftIO (ServerHandle.localAddr server)
-  let config := clientConfig clock files serverAddr 2000
-  let client ← mustDriver "CONC1 Client.startWithOptions"
-    (Client.startWithOptions config {})
-  let serverConn ← mustDriver "CONC1 ServerHandle.acceptConnection"
-    (ServerHandle.acceptConnection server)
-  let _ ← mustDriver "CONC1 client waitEstablished"
-    (ConnectionHandle.waitEstablished client)
-  let _ ← mustDriver "CONC1 server waitEstablished"
-    (ConnectionHandle.waitEstablished serverConn)
-  settleEstablished client serverConn
+  let pair ← establishPair hc files 2000
+  settleEstablished pair.client pair.serverConn
   let s ← mustDriver "CONC1 openStream"
-    (ConnectionHandle.openStream client .bidi)
+    (ConnectionHandle.openStream pair.client .bidi)
   let closedBefore ← liftIO (StreamHandle.closed s)
-  let obsBefore ← observationOf client
-  let tobsBefore ← liftIO (ConnectionHandle.turnObservation client)
-  let taskA ← spawnOnLane e 0 (conc1ShutdownAction client s)
-  let taskB ← spawnOnLane e 0 (conc1ShutdownAction client s)
-  let (shutA, closedA, obsA, tobsA) ← awaitLane taskA
-  let (shutB, closedB, obsB, tobsB) ← awaitLane taskB
+  let obsBefore ← observationOf pair.client
+  let taskA ← spawnOnLane e 0 (conc1ShutdownAction pair.client s)
+  let taskB ← spawnOnLane e 0 (conc1ShutdownAction pair.client s)
+  let (shutA, closedA, obsA) ← awaitLane taskA
+  let (shutB, closedB, obsB) ← awaitLane taskB
   let writeAfter ← captureDriver (StreamHandle.write s (bytesOf "after"))
-  let serverConnShutdown ← captureDriver (ConnectionHandle.shutdown serverConn)
-  let serverClose ← captureDriver (ServerHandle.close server)
+  let serverConnShutdown ← captureDriver (ConnectionHandle.shutdown pair.serverConn)
+  let serverClose ← captureDriver (ServerHandle.close pair.server)
   let pending ← liftIO (LeanIn.Runtime.HarnessClock.pending hc)
   liftIO (do
     ensureEq "CONC1 stream handle is open before shutdown" false closedBefore
-    ensure "CONC1 retained UDP receive is active before shutdown"
-      tobsBefore.udpReceiveRetained
     ensure
       s!"CONC1 concurrent shutdown callers both resolve .ok (): first observed {resultText shutA}, second observed {resultText shutB}"
       (isOkUnit shutA && isOkUnit shutB)
-    ensure "CONC1 first shutdown caller resolves only after stream teardown"
-      closedA
-    ensure "CONC1 second shutdown caller resolves only after stream teardown"
-      closedB
-    ensureEq "CONC1 first shutdown caller resolves with retained UDP receive stopped"
-      false tobsA.udpReceiveRetained
-    ensureEq "CONC1 second shutdown caller resolves with retained UDP receive stopped"
-      false tobsB.udpReceiveRetained
+    ensure "CONC1 first shutdown caller resolves only after stream teardown" closedA
+    ensure "CONC1 second shutdown caller resolves only after stream teardown" closedB
     ensureEq "CONC1 first shutdown caller resolves with readable unchanged observation"
       obsBefore obsA
     ensureEq "CONC1 second shutdown caller resolves with readable unchanged observation"

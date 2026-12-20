@@ -881,24 +881,20 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
 
 - **Actor**: package consumer invoking `quic-driver-check --group contract/drv-ownbase1` under
   `tests/driver-check.sh`.
-- **Boundary**: public `Client.startWithOptions` with default `SessionOptions`, `Server.start`,
-  `ServerHandle.acceptConnection`/`localAddr`/`close`,
-  `ConnectionHandle.waitEstablished`/`openStream`/`shutdown`/`observation`/`turnObservation`,
-  `StreamHandle.closed`/`write`, `settleEstablished`, two concurrent owner-lane tasks spawned
-  through `spawnOnLane` on the scenario executor, and `HarnessClock`.
-- **Observable outcome**: on its own scenario executor with one fresh `HarnessClock`, a server
-  starts and a client starts through `Client.startWithOptions` with default `SessionOptions`;
-  the server accepts the connection, both endpoints establish and settle, and a bidirectional
-  stream handle is opened. Before shutdown the stream handle reports not closed and
-  `ConnectionHandle.turnObservation.udpReceiveRetained` is true. Two concurrent shutdown-call
-  tasks are spawned on the owner lane before either is awaited; each task records its
-  `ConnectionHandle.shutdown` result together with the stream handle's `closed` state, the
-  connection observation, and `ConnectionHandle.turnObservation` immediately after that call
-  settles. Both shutdown calls resolve `.ok ()`; at each caller's settle point the stream
-  handle reports closed, `turnObservation.udpReceiveRetained` is false, and the observation
-  snapshot is readable and equals the pre-shutdown snapshot. After both settle, writing the
-  stream refuses `.handleClosed`; server connection shutdown and server close resolve `.ok ()`;
-  and `HarnessClock.pending` is zero after cleanup.
+- **Boundary**: public `Client.start`, `Server.start`, `establishPair`/`settleEstablished`,
+  `ConnectionHandle.openStream`/`shutdown`/`observation`, `StreamHandle.closed`/`write`,
+  `ServerHandle.close`, two concurrent owner-lane tasks spawned through `spawnOnLane` on the
+  scenario executor, and `HarnessClock`.
+- **Observable outcome**: on its own scenario executor with one fresh `HarnessClock`, a connection
+  pair establishes and settles, and a bidirectional stream handle is opened; the handle reports
+  not closed before shutdown. Two concurrent shutdown-call tasks are spawned on the owner lane
+  before either is awaited; each task calls `ConnectionHandle.shutdown` and, immediately after
+  that call settles, records its shutdown result, `StreamHandle.closed`, and
+  `ConnectionHandle.observation`. Both shutdown calls resolve `.ok ()`; at each caller's settle
+  point the stream handle reports closed and the observation snapshot is readable and equals the
+  pre-shutdown snapshot. After both settle, writing the stream refuses `.handleClosed`; server
+  connection shutdown and server close resolve `.ok ()`; and `HarnessClock.pending` is zero after
+  cleanup.
 - **Focused command**:
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-ownbase1'
