@@ -67,15 +67,21 @@ value, and the pure `Quic` library stays FFI-free. The delivered loopback connec
 path (`../quic-crypto`, `../leanin-quic`, `../quic-tls`) and pins `sc-crypto-ffi` v0.2.0,
 LeanIn v0.27.0, and `sc-tls-lean` v0.8.0 through its manifest. Its public `QuicDriver` module
 exposes typed `DriverError` (engine, transport, TLS, handle/stream closed, stream reset/stop
-codes, invalid configuration, endpoint failures, and the owner-lane and turn refusals
-`wrongLane`, `turnReentrant`, `ownerWakeUnavailable`, `ownerWakeRefused`), `TlsCredentials`,
-`ClientConfig`, `ServerConfig` (with `defaultMintConnectionId`), `ConnectionObservation`,
-`ReadResult`, the opaque `OwnerLane` (`OwnerLane.ofCurrent?`, `OwnerLane.same`; no token
-exposure), the turn seam (`TurnEvent`, `TurnAction`, `DeferCause`, `DeferredOutcome`,
-`TurnBatch`, `TurnConfig`, `TurnHook`, `TurnResponse`, `TurnObservation`, `SessionOptions`,
+codes, invalid configuration, endpoint failures, the owner-lane and turn refusals `wrongLane`,
+`turnReentrant`, `ownerWakeUnavailable`, `ownerWakeRefused`, and the stream lifecycle causes
+`cancelled`, `deadline`, `idleTimeout`, `admissionFull`, `sendBufferLimitExceeded`,
+`wrongDirection`; the nullary causes have identity-free `BEq`/`Repr`), `TlsCredentials`,
+`ClientConfig`, `ServerConfig` (with `defaultMintConnectionId`; both configuration types carry
+`maxSendBufferBytes`, default 16384, and `maxPendingOpens`, default 16),
+`ConnectionObservation` (with `peerStreamCreditBidi`, `peerStreamCreditUni`, and
+`pendingStreamOpens`), `ReadResult`, the opaque `OwnerLane` (`OwnerLane.ofCurrent?`,
+`OwnerLane.same`; no token exposure), the turn seam (`TurnEvent`, `TurnAction`, `DeferCause`,
+`DeferredOutcome`, `TurnBatch`, `TurnConfig`, `TurnHook`, `TurnResponse`, `TurnObservation`,
+`SessionOptions`,
 `TurnState`, `StepOutput`, `TurnApply`, `TurnApplication`), the deterministic pure `step` and
 generic `stepWith` turn core, the entry points `QuicDriver.Client.start`,
-`QuicDriver.Client.startWithOptions`, and `QuicDriver.Server.start`, and opaque
+`QuicDriver.Client.startWithOptions`, and `QuicDriver.Server.start`, directional
+`ConnectedStream` views `QuicDriver.readView` and `QuicDriver.writeView`, and opaque
 `ConnectionHandle`, `ServerHandle`, and `StreamHandle` types. Each connection drives a real
 LeanIn owner-pinned UDP endpoint through the pure engine, `QuicCrypto.primitives`, real
 `QuicTls.adapter` TLS 1.3 sessions with caller-selected credentials, and explicit
@@ -105,34 +111,69 @@ or timer side effects. On client handles, `openStream`, `acceptStream`, `step`, 
 owner-routed through the control ring and reply; `observation` and `turnObservation` read the
 owner-lane-published synchronous snapshots from any task without a control-queue round trip.
 Connection handles provide `localAddr`, `ownerLane`, `observation`, `turnObservation`, `step`,
-`waitEstablished`, `openStream`, `acceptStream`, `close`, `closeApplication`, `waitClosed`,
-and `shutdown`; `ConnectionHandle` is a shareable opaque handle whose close state is
-idempotent per handle, with endpoint close, native TLS free, pending-waiter failure, and wake
-retirement each guarded to run once (no live-lease count), and sequential, repeated, or
-concurrent `shutdown` callers share one owner-lane teardown, wait for it to complete before
-settling, and receive its outcome, preserving the typed failure when the loop or teardown
-fails (including a loop failure through a crypto refusal). Stream handles support `streamId`,
-`kind`, `closed`, bounded `read`, buffered `write` with `flush` and `finish`, `reset`,
-`stopSending`, and `close`, and observe `handleClosed`/`connectionClosed` after local or
-connection close; the server handle provides destination-CID demultiplexed
-`acceptConnection`. `quic-driver-check` links OpenSSL and libuv (`-lssl -lcrypto -luv`) and
-runs 14 real loopback behavior contract groups (51 cases, register `tests/driver-contract.md`)
-through `tests/driver-check.sh` with credentials generated at run time under a temporary
-directory (no committed private keys, no public network): the ten `DRV1`–`DRV10` groups (23
-cases) cover a real loopback client/server handshake, a client Retry handshake over a
-Retry-issuing peer, idle timeout, connection close, concurrent bidirectional and
-unidirectional streams with bounded reads and FIN, flow control and backpressure, stream
-reset/stop-sending lifecycle, server refusal isolation, configuration and credential
-refusals including mismatched ALPN and a peer-rejected handshake, and closing the server with
-pending accept and close waiters; `contract/drv-turn1` (15 cases, `TURN1`–`TURN7`) pins the
-deterministic turn seam, bounds, deferrals, owner-lane identity, and new error shapes;
-`contract/drv-session1` (5 cases, `SESS1`–`SESS5`) pins the live turn hook, retained receive,
-explicit-input step, zero-cap progress, and generic `stepWith`; and `contract/drv-owner1`
-(3 cases, `OWN1`–`OWN3`) and `contract/drv-ownbase1` (5 cases, `LANE1`, `IDEM1`, `WAIT1`,
-`CONC2`, `CONC1`) pin owner-lane affinity and wrong-lane refusal, unpinned owner-routed
-control and snapshot reads, strict `SharedWake` wakes, idempotent shared-handle close,
-pending-waiter failure, concurrent shutdown completion, and typed shutdown-failure
-preservation. The package's `packages/quic-driver/tests/contract-package.sh`
+`waitEstablished`, `openStream`, `openStream?`, `acceptStream`, `close`, `closeApplication`,
+`waitClosed`, and `shutdown`; `ConnectionHandle` is a shareable opaque handle whose close
+state is idempotent per handle, with endpoint close, native TLS free, pending-waiter failure,
+and wake retirement each guarded to run once (no live-lease count), and sequential, repeated,
+or concurrent `shutdown` callers share one owner-lane teardown, wait for it to complete
+before settling, and receive its outcome, preserving the typed failure when the loop or
+teardown fails (including a loop failure through a crypto refusal). Stream handles support
+`streamId`, `kind`, `closed`, bounded `read`, cancelable/deadline-bounded `read?`, buffered
+`write` with `flush` and `finish`, `reset`, `stopSending`, and local release `close`; a
+stream's local send buffer is bounded by `maxSendBufferBytes` with parked writers waking on
+flush acceptance, reset, release, or connection close, an oversized single write refused
+`.sendBufferLimitExceeded` without mutating the buffer, and a local `close` sending no wire
+frame. The stream lifecycle distinguishes `finish` (FIN), `reset(code)`, `stopSending(code)`,
+local release, deterministic repeated-read-after-FIN EOF, and typed causes: an idle-timeout
+connection close yields `.idleTimeout` on stream operations and parked waiters while other
+closes yield `.engine .connectionClosed`, and `DriverError.cancelled`/`.deadline` report
+withdrawn or expired waits. `openStream` parks after the peer's transport parameters are
+known when peer `MAX_STREAMS` credit is exhausted, in a single bounded mixed-kind FIFO
+(`maxPendingOpens`, default 16) that refuses `.admissionFull` when full; before peer
+transport parameters are known it keeps the immediate `.engine (.stream
+.streamLimitExceeded)` refusal. `ConnectionObservation` reports remaining peer credit in
+`peerStreamCreditBidi`/`peerStreamCreditUni` (`none` before peer transport parameters, `some
+remaining` after) and the FIFO depth in `pendingStreamOpens`. `read?` and `openStream?` take
+`(hooks, clock, stop, deadline)`, return `.cancelled` on a winning stop and `.deadline` on an
+expired deadline, and withdraw a pending read or parked open without consuming bytes or
+credit, leaving the handle and connection usable; the unbounded `read` and `openStream` keep
+their semantics. The directional views `readView`/`writeView` are
+`LeanIn.Net.ConnectedStream DriverError StreamHandle` values that work with LeanIn
+`BufReader`/`BufferedWriter`; every view operation is a `Task.EAsync` machine-op awaitable
+(as well as monadic), wrong-direction operations refuse `.wrongDirection`, the read view's
+`recv?` maps a winning stop to `none` and a deadline to `.deadline`, and the write view's
+`close` maps to `StreamHandle.finish` (write-half FIN) until LeanIn #284 supplies
+`ConnectedStream.finish`. Peer `MAX_STREAMS` credit-growth release after parking and the
+withdrawn parked-open kind's index observation are not scenario-covered by the current
+contracts. The server handle provides destination-CID demultiplexed `acceptConnection`.
+`quic-driver-check` links OpenSSL and libuv (`-lssl -lcrypto -luv`) and runs 22 real loopback
+behavior contract groups (215 cases, register `tests/driver-contract.md`) through
+`tests/driver-check.sh` with credentials generated at run time under a temporary directory
+(no committed private keys, no public network): the fourteen existing groups (51 cases) are
+the ten `DRV1`–`DRV10` groups (23 cases) covering a real loopback client/server handshake, a
+client Retry handshake over a Retry-issuing peer, idle timeout, connection close, concurrent
+bidirectional and unidirectional streams with bounded reads and FIN, flow control and
+backpressure, stream reset/stop-sending lifecycle, server refusal isolation, configuration
+and credential refusals including mismatched ALPN and a peer-rejected handshake, and closing
+the server with pending accept and close waiters; `contract/drv-turn1` (15 cases,
+`TURN1`–`TURN7`) pinning the deterministic turn seam, bounds, deferrals, owner-lane identity,
+and new error shapes; `contract/drv-session1` (5 cases, `SESS1`–`SESS5`) pinning the live
+turn hook, retained receive, explicit-input step, zero-cap progress, and generic `stepWith`;
+and `contract/drv-owner1` (3 cases, `OWN1`–`OWN3`) and `contract/drv-ownbase1` (5 cases,
+`LANE1`, `IDEM1`, `WAIT1`, `CONC2`, `CONC1`) pinning owner-lane affinity and wrong-lane
+refusal, unpinned owner-routed control and snapshot reads, strict `SharedWake` wakes,
+idempotent shared-handle close, pending-waiter failure, concurrent shutdown completion, and
+typed shutdown-failure preservation. The eight stream groups (164 cases, scenarios
+`ST1`–`ST17`) add `contract/drv-st-cause1` (2 cases, `ST1`), `contract/drv-st-cancel1` (3
+cases, `ST2`, `ST3`, `ST7`), `contract/drv-st-admission1` (4 cases, `ST4`–`ST6`),
+`contract/drv-st-backpressure1` (2 cases, `ST8`), `contract/drv-st-views1` (5 cases,
+`ST9`–`ST13`), `contract/drv-st-admission2` (2 cases, `ST14`, `ST15`),
+`contract/drv-st-errors1` (145 cases, `ST16`), and `contract/drv-st-machine1` (1 case,
+`ST17`), pinning typed causes, cancelable/deadline reads and opens, parked admission and
+credit observation, bounded send backpressure, directional views over `BufReader` and
+`BufferedWriter`, error-surface breadth, and a compiled pinned-body machine; the ST16 cases
+cover the new nullary causes' stable `Repr`/`BEq` and the ST17 machine check awaits the views
+as LeanIn machine operations. The package's `packages/quic-driver/tests/contract-package.sh`
 (PKG1) verifies its pinned manifest, tracked offline dependency fixture bundles, and a fresh
 offline loopback build and check, and
 `packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the FFI-free root
@@ -224,17 +265,24 @@ the three adapter packages by path (`../quic-crypto`, `../leanin-quic`, `../quic
 `sc-crypto-ffi` v0.2.0, LeanIn v0.27.0, and `sc-tls-lean` v0.8.0 in its manifest, and ships
 three tracked offline dependency fixture bundles under `tests/fixtures/`. Its `lake build`
 compiles the `QuicDriver` library, and `quic-driver-check` links OpenSSL and libuv
-(`-lssl -lcrypto -luv`) and runs 14 real loopback behavior contract groups (51 cases)
+(`-lssl -lcrypto -luv`) and runs 22 real loopback behavior contract groups (215 cases)
 through `tests/driver-check.sh` with credentials generated at run time under a temporary
 directory (no committed private keys, no public network): the ten `DRV` groups cover real
 handshake, a client Retry handshake over a Retry-issuing peer, idle timeout, connection
 close, concurrent streams, flow control, reset/stop-sending lifecycle, server refusal
-isolation, configuration/credential refusals, and server close with pending waiters, and the
-four new groups cover the owner-lane client session turn hook,
-bounded deterministic turn step seam, owner-lane affinity and wrong-lane refusal, unpinned
-owner-routed control and snapshot reads, strict `SharedWake` wakes, idempotent shared-handle
-close, pending-waiter failure, concurrent shutdown completion, and typed shutdown-failure
-preservation. The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies
+isolation, configuration/credential refusals, and server close with pending waiters; the
+four existing groups cover the owner-lane client session turn hook, bounded deterministic
+turn step seam, owner-lane affinity and wrong-lane refusal, unpinned owner-routed control
+and snapshot reads, strict `SharedWake` wakes, idempotent shared-handle close,
+pending-waiter failure, concurrent shutdown completion, and typed shutdown-failure
+preservation; and the eight stream groups (`contract/drv-st-cause1`,
+`contract/drv-st-cancel1`, `contract/drv-st-admission1`, `contract/drv-st-backpressure1`,
+`contract/drv-st-views1`, `contract/drv-st-admission2`, `contract/drv-st-errors1`, and
+`contract/drv-st-machine1`; 164 cases, `ST1`–`ST17`) cover stream lifecycle and typed
+causes, cancelable/deadline reads and opens, parked `MAX_STREAMS` admission and peer-credit
+observation, bounded send-buffer backpressure, directional `ConnectedStream` views with
+`BufReader`/`BufferedWriter`, error-surface breadth, and a compiled pinned-body machine
+check. The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies
 its pinned manifest, fixture bundles, and a fresh offline package build and check, and
 `packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the unchanged,
 FFI-free root `Quic` boundary with root `lake build` and `quic-check` green.
