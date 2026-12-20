@@ -87,6 +87,40 @@ which of the two ran.
   offline dependency fixture bundles, fresh offline package build and check) and
   `bash packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1: root paths unchanged and
   free of FFI imports or `@[extern]`, with root `lake build` and `quic-check` green).
+- `packages/quic-interop` is a separate Lake package that requires the root `quic` package and
+  `packages/quic-driver` by path (`../..`, `../quic-driver`), inherits the driver's pinned
+  `sc-crypto-ffi` v0.2.0, LeanIn v0.26.1, and `sc-tls-lean` v0.8.0 manifest pins, and carries
+  no separate `PKG1`/`FFI1` scripts or offline dependency fixture bundles: build and check it
+  with
+  `nix develop "path:$PWD" -c bash -c 'bash packages/quic-interop/interop.sh'`
+  (the script builds `quic-interop-server` with `lake build quic-interop-server`; the executable
+  links OpenSSL and libuv with `-lssl -lcrypto -luv`). The executable drives the delivered
+  `QuicDriver.Server.start` over loopback `127.0.0.1:0` with ALPN `h3`,
+  `QuicCrypto.primitives`, real `QuicTls.adapter`, live `LeanIn.Runtime.Clock.live`, and
+  environment-configured CA, server certificate/key, and client payload/reply; it accepts one
+  connection and stream, reads the exact expected client payload, writes the exact reply and
+  finishes the stream, closes the connection cleanly, and reports structured evidence from the
+  live driver observation. `interop.sh` generates temporary EC P-256 CA, `localhost` server
+  leaf, and clientAuth leaf credentials and per-run payloads under `mktemp -d`, drives the
+  server with OpenSSL 3.5.8
+  `openssl s_client -quic -connect 127.0.0.1:<port> -alpn h3 -ciphersuites
+  TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256 -CAfile <ca> -servername localhost
+  -verify_hostname localhost -verify_return_error -cert <client> -key <client> -brief -ign_eof`,
+  verifies the live server `established` observation, exact bidirectional payload bytes, and
+  client handshake lines (`CONNECTION ESTABLISHED`, `Protocol version: QUICv1`, `Verification:
+  OK`, `Verified peername: localhost`), and prints
+  `interop: ok client->server=<n> bytes server->client=<n> bytes` only after all checks pass.
+  Failures exit nonzero with stage-specific stderr diagnostics; SIGINT exits 130 with
+  `interop: signal: interrupted by SIGINT`, SIGTERM exits 143 with `interop: signal:
+  interrupted by SIGTERM`, and cleanup kills and waits for the server process and removes the
+  temporary directory. Its behavior contract `tests/interop-contract.md` pins `IX1`–`IX6`
+  (success and positive control, missing OpenSSL, untrusted CA, tampered reply, combined root
+  purity/coexistence and gate legs, and SIGTERM/143 and SIGINT/130 diagnostics with live
+  server-process cleanup), run with
+  `nix develop "path:$PWD" -c bash -c 'bash packages/quic-interop/tests/interop-contract.sh --scenario IXn'`
+  for `IX1`..`IX6`. The package's `interop.sh` is the last conditional clause of the
+  `ROADMAP.md` roadmap gate. The root `Quic` library and root `lakefile.lean` remain FFI-free
+  and unchanged and never require the package or its runtime imports.
 - `lake build` and `quic-check` are coding and check evidence only: neither performs an
   operational connection or exercises a socket; the pure engine's scripted peer exchanges are
   in-memory value checks, not a live peer or network. The package builds and
@@ -97,7 +131,10 @@ which of the two ran.
   exercises real client and server `QuicDriver` connections over loopback UDP (`127.0.0.1`)
   with real TLS 1.3 through `QuicTls.adapter` and `QuicCrypto.primitives`,
   runtime-generated temporary credentials, and an explicit runtime or harness clock, never a
-  public network.
+  public network. `packages/quic-interop/interop.sh` exercises the delivered loopback
+  `quic-interop-server` against OpenSSL's independent `openssl s_client -quic` client over
+  loopback UDP on `127.0.0.1` with runtime-generated temporary EC P-256 mTLS credentials and
+  the live clock, never a public network.
 - Status: the pure, FFI-free core delivers the Q1 wire core (variable-length integers,
   packet-number encoding and reconstruction, long and short packet headers, frames, transport
   parameters), the Q2 packet-protection layer (caller-supplied crypto primitive interface,
@@ -156,10 +193,17 @@ which of the two ran.
   write/flush/finish, reset/stop-sending, flow control, idle timeout, and connection close;
   `quic-driver-check` runs nine real loopback behavior contract groups (22 cases) with
   runtime-generated temporary credentials, and the package carries PKG1 and FFI1 boundary
-  checks. HTTP/3 (in `sc-http-lean`) and independent OpenSSL QUIC peer interop
-  (`packages/quic-interop`) remain unbuilt and planned; Retry,
-  pure-core AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and path
-  validation, and pure-core socket behavior remain deferred. The
+  checks. The delivered independent OpenSSL QUIC peer interop package
+  (`packages/quic-interop`) composes the delivered `QuicDriver.Server.start` with real
+  `QuicCrypto.primitives`, real `QuicTls.adapter`, and the live LeanIn clock on loopback with
+  ALPN `h3`, and its `interop.sh` check drives that server against OpenSSL 3.5.8's independent
+  `openssl s_client -quic` over loopback with runtime-generated temporary EC P-256 mTLS
+  credentials, per-run payloads, live server observation evidence, exact bidirectional byte
+  comparison, stage-specific failure and signal diagnostics, and server/temporary-directory
+  cleanup; its `IX1`–`IX6` behavior contract pins the success, positive control, failure, root
+  coexistence, gate, and interruption paths. HTTP/3 (in `sc-http-lean`) remains planned;
+  Retry, pure-core AES-256-GCM and `TLS_AES_256_GCM_SHA384`, 0-RTT, connection migration and
+  path validation, and pure-core socket behavior remain deferred. The
   `preferred_address` transport-parameter model includes the RFC 9000 §18.2 16-byte stateless
   reset token, encoded after the connection ID and decoded with exact trailing 16-byte parsing.
 
@@ -189,10 +233,15 @@ which of the two ran.
   check under its `tests/`; `packages/quic-driver/` is the delivered loopback connection
   driver package exposing `QuicDriver` over the pure engine, `QuicCrypto`, `QuicTls`, and the
   LeanIn UDP carrier, with opaque connection, server, and stream handles, typed errors, real
-  TLS 1.3 loopback behavior checks, and offline fixture bundles under its `tests/`.
+  TLS 1.3 loopback behavior checks, and offline fixture bundles under its `tests/`;
+  `packages/quic-interop/` is the delivered independent OpenSSL QUIC peer interop package
+  with a `quic-interop-server` executable over `QuicDriver.Server.start` and an executable
+  `interop.sh` check against `openssl s_client -quic` over loopback, with its `IX1`–`IX6`
+  behavior contract and OpenSSL wrapper fixture under `tests/`.
 - `tests/` holds the `quic-check` executable, vector checks, and contract checks, including
   scripted peer exchanges over the pure engine; loopback peer fixtures live in the carrier
-  package's own `tests/`, in `packages/quic-tls/tests/`, and in the driver package's `tests/`.
+  package's own `tests/`, in `packages/quic-tls/tests/`, in the driver package's `tests/`,
+  and in the interop package's `tests/`.
 - `ROADMAP.md` records the exploration, decisions, upstream requirements, and sequencing.
 
 ## Commits
