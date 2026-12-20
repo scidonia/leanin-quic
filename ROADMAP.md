@@ -847,20 +847,27 @@ generic QUIC session and stream operations plus a synchronous owner-lane turn ho
   `packages/leanin-quic` (`LeaninQuic`, `leanin-quic-check`) and update all manifests, contracts,
   documentation and the repository gate. RN is the first item; later items consume `PKG`.
 - **SD — owner-lane client session.** Replace the client driver's queued command and wait hot path
-  with a serialized owner-lane session actor and a synchronous non-reentrant turn hook
-  (bounded event batch, returned stream actions applied in the same turn, deferred outcomes
-  reported on the next turn, idle parking without busy-spin or per-command stop-token
-  cancellation). Add owner-lane affinity observation, typed wrong-lane refusal for data
-  operations, owner-routed close/shutdown/observation, and documented shared
-  `ConnectionHandle` ownership rules. A deterministic caller-driven step seam is included for
-  contracts; a later LeanIn arms release can replace the wake module without changing the seam.
+  with a serialized owner-lane session actor built on LeanIn's compiled pinned-body `async def`
+  machine path (protocol state in carried fields or parameters, static `callback` and
+  `Awaitable` boundaries, pinned-body machine-call invocation; `#188` machine-entry native
+  driver remains out of scope) and a synchronous non-reentrant turn hook (bounded event batch,
+  returned stream actions applied in the same turn, deferred outcomes reported on the next turn,
+  idle parking without busy-spin or per-command stop-token cancellation). Add owner-lane
+  affinity observation through `Task.Async.currentOwnerLane?`, typed wrong-lane refusal for data
+  operations, owner-routed close/shutdown/observation, cross-lane wakes through
+  `LaneHandoff.Mpsc`/`MpscControl`/`SharedWake`/`PinnedConn.attachWake` rather than
+  `resumeShared`, and documented shared `ConnectionHandle` ownership rules. A deterministic
+  caller-driven step seam callable inline from the machine is included for contracts; a later
+  LeanIn arms release can replace the wake module without changing the seam.
 - **ST — stream lifecycle, backpressure, admission and ConnectedStream.** Add explicit
   `finish`, `reset`, `stopSending`, local release, deterministic post-FIN EOF, cancelable and
   deadline-bounded reads and opens, parked `openStream` admission on peer `MAX_STREAMS` with a
   bounded FIFO and peer-credit observation, bounded per-stream send buffers with backpressure,
   and typed failure causes. Provide directional `ConnectedStream` adapters (read half and write
-  half) so existing LeanIn `BufReader` and `BufferedWriter` work over QUIC streams; until LeanIn
-  #284 lands the write view's `close` maps to finish.
+  half) so existing LeanIn `BufReader` and `BufferedWriter` work over QUIC streams; the adapter
+  operations are `Awaitable`/machine-compatible so they can be awaited from compiled pinned-body
+  machines as well as monadic task code; until LeanIn #284 lands the write view's `close` maps to
+  finish.
 - **RT — client Retry (core QUIC).** Implement client-side QUIC Retry in the pure engine:
   verify the Retry Integrity Tag against the original destination CID, adopt the Retry connection
   ID and token, derive new Initial keys, resend Initial with the token while preserving the
@@ -876,6 +883,60 @@ them and replaces the SD wake module and the ST write-view `close` mapping. The 
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#steering",
+      "reason": "Include LeanIn compiled pinned-body async def machine and Awaitable requirements in SD and ST; client turn seam must use LeanIn's intended owner-lane machine path and currentOwnerLane?/MpscControl primitives",
+      "changes": [
+        {
+          "item": "SD",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "turn hook contracts for bounded batches, single synchronous non-reentrant invocation, same-turn action application, idle parking without per-command stop-token cancellation and deferred outcomes on the next turn",
+            "owner-lane observation, typed wrong-lane refusal, owner-routed close/shutdown/observation from an unpinned task and shared ConnectionHandle close/refcount contracts",
+            "deterministic caller-driven step seam and full root and package gate green"
+          ],
+          "to": [
+            "compiled pinned-body async def or ParkedLane/MpscControl owner-actor shape and owner-lane turn seam verified by contracts, with no closure-CPS shim, dynamic callback-record machine-call syntax or #188 machine-entry dependency",
+            "turn hook contracts for bounded batches, single synchronous non-reentrant invocation, same-turn action application, idle parking without per-command stop-token cancellation, one retained UDP receive and deferred outcomes on the next turn",
+            "owner-lane observation, typed wrong-lane refusal, owner-routed close/shutdown/observation from an unpinned task, cross-lane wake through Mpsc/SharedWake and shared ConnectionHandle close/refcount contracts",
+            "deterministic caller-driven step seam and full root and package gate green"
+          ]
+        },
+        {
+          "item": "SD",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "QuicDriver.Client runs its connection as a serialized owner-lane session actor with a synchronous non-reentrant turn hook that delivers a bounded batch of packet, timer and stream events plus the owner-lane identity and applies returned stream actions in the same turn where credit and buffers allow; idle turns park without busy-spin or per-command stop-token cancellation; owner-lane affinity is observable and wrong-lane data operations are refused typed while close/shutdown/observation remain owner-routed; shared ConnectionHandle close/refcount ownership is documented and enforced; a deterministic caller-driven step seam is available for contracts.",
+          "to": "QuicDriver.Client runs its connection as a serialized owner-lane session actor built on LeanIn's compiled pinned-body async def machine path (protocol state in carried fields or parameters, static callback and Awaitable boundaries, direct pinned-body machine-call invocation; #188 machine-entry native driver remains out of scope) with a synchronous non-reentrant turn hook that delivers a bounded batch of packet, timer and stream events plus the owner-lane identity and applies returned stream actions in the same turn where credit and buffers allow; idle turns park without busy-spin or per-command stop-token cancellation; owner-lane affinity is observed through Task.Async.currentOwnerLane? and wrong-lane data operations are refused typed while close/shutdown/observation remain owner-routed; cross-lane wakes use LaneHandoff.Mpsc/MpscControl/SharedWake/PinnedConn.attachWake rather than resumeShared; shared ConnectionHandle close/refcount ownership is documented and enforced; a deterministic caller-driven step seam callable inline from the machine is available for contracts."
+        },
+        {
+          "item": "ST",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "contracts for FIN and repeated-read EOF, finish/reset/stopSending/release, cancelable and deadline-bounded reads and opens, parked MAX_STREAMS admission, bounded send backpressure and typed failures",
+            "BufReader and BufferedWriter over directional QUIC ConnectedStream views with write-half FIN and typed stream errors",
+            "full root and package gate green with existing contracts preserved"
+          ],
+          "to": [
+            "contracts for FIN and repeated-read EOF, finish/reset/stopSending/release, cancelable and deadline-bounded reads and opens, parked MAX_STREAMS admission, bounded send backpressure and typed failures",
+            "BufReader and BufferedWriter over directional Awaitable/machine-compatible QUIC ConnectedStream views with write-half FIN and typed stream errors, including a compiled pinned-body machine check",
+            "full root and package gate green with existing contracts preserved"
+          ]
+        },
+        {
+          "item": "ST",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "QuicDriver stream handles expose explicit finish, reset(code), stopSending(code) and local release with deterministic repeated-read-after-FIN EOF and typed failure causes (peer reset, stopped, cancel or deadline, connection close, idle timeout, flow-control refusal); reads and opens are cancelable and deadline-bounded; openStream parks on peer MAX_STREAMS credit with a bounded FIFO and observable peer credit; per-stream send buffers are bounded with backpressure; directional ConnectedStream views let LeanIn BufReader and BufferedWriter work over QUIC streams with write-half close or finish and typed errors, pinned by contracts.",
+          "to": "QuicDriver stream handles expose explicit finish, reset(code), stopSending(code) and local release with deterministic repeated-read-after-FIN EOF and typed failure causes (peer reset, stopped, cancel or deadline, connection close, idle timeout, flow-control refusal); reads and opens are cancelable and deadline-bounded; openStream parks on peer MAX_STREAMS credit with a bounded FIFO and observable peer credit; per-stream send buffers are bounded with backpressure; directional ConnectedStream views are Awaitable and machine-compatible, letting LeanIn BufReader and BufferedWriter work over QUIC streams from compiled pinned-body machines as well as monadic task code, with write-half close or finish and typed errors pinned by contracts."
+        }
+      ]
+    }
+  ],
   "collector": "dag/m6-client-seam",
   "base": "b6506b516ae0748e027b729184b664f0906d38fe",
   "merge": "merge",
@@ -935,9 +996,13 @@ them and replaces the SD wake module and the ST write-view `close` mapping. The 
     {
       "id": "SD",
       "title": "Owner-lane client session and turn seam",
-      "outcome": "QuicDriver.Client runs its connection as a serialized owner-lane session actor with a synchronous non-reentrant turn hook that delivers a bounded batch of packet, timer and stream events plus the owner-lane identity and applies returned stream actions in the same turn where credit and buffers allow; idle turns park without busy-spin or per-command stop-token cancellation; owner-lane affinity is observable and wrong-lane data operations are refused typed while close/shutdown/observation remain owner-routed; shared ConnectionHandle close/refcount ownership is documented and enforced; a deterministic caller-driven step seam is available for contracts.",
-      "dependsOn": ["RN"],
-      "consumes": ["PKG"],
+      "outcome": "QuicDriver.Client runs its connection as a serialized owner-lane session actor built on LeanIn's compiled pinned-body async def machine path (protocol state in carried fields or parameters, static callback and Awaitable boundaries, direct pinned-body machine-call invocation; #188 machine-entry native driver remains out of scope) with a synchronous non-reentrant turn hook that delivers a bounded batch of packet, timer and stream events plus the owner-lane identity and applies returned stream actions in the same turn where credit and buffers allow; idle turns park without busy-spin or per-command stop-token cancellation; owner-lane affinity is observed through Task.Async.currentOwnerLane? and wrong-lane data operations are refused typed while close/shutdown/observation remain owner-routed; cross-lane wakes use LaneHandoff.Mpsc/MpscControl/SharedWake/PinnedConn.attachWake rather than resumeShared; shared ConnectionHandle close/refcount ownership is documented and enforced; a deterministic caller-driven step seam callable inline from the machine is available for contracts.",
+      "dependsOn": [
+        "RN"
+      ],
+      "consumes": [
+        "PKG"
+      ],
       "ownedPaths": [
         "packages/quic-driver/QuicDriver/Loop.lean",
         "packages/quic-driver/QuicDriver/Carrier.lean",
@@ -957,8 +1022,9 @@ them and replaces the SD wake module and the ST write-view `close` mapping. The 
       "workflow": "build-first",
       "branch": "wi/sd-session-turn-seam",
       "evidence": [
-        "turn hook contracts for bounded batches, single synchronous non-reentrant invocation, same-turn action application, idle parking without per-command stop-token cancellation and deferred outcomes on the next turn",
-        "owner-lane observation, typed wrong-lane refusal, owner-routed close/shutdown/observation from an unpinned task and shared ConnectionHandle close/refcount contracts",
+        "compiled pinned-body async def or ParkedLane/MpscControl owner-actor shape and owner-lane turn seam verified by contracts, with no closure-CPS shim, dynamic callback-record machine-call syntax or #188 machine-entry dependency",
+        "turn hook contracts for bounded batches, single synchronous non-reentrant invocation, same-turn action application, idle parking without per-command stop-token cancellation, one retained UDP receive and deferred outcomes on the next turn",
+        "owner-lane observation, typed wrong-lane refusal, owner-routed close/shutdown/observation from an unpinned task, cross-lane wake through Mpsc/SharedWake and shared ConnectionHandle close/refcount contracts",
         "deterministic caller-driven step seam and full root and package gate green"
       ],
       "commit": "driver: add owner-lane client session turn seam"
@@ -966,9 +1032,13 @@ them and replaces the SD wake module and the ST write-view `close` mapping. The 
     {
       "id": "ST",
       "title": "Stream lifecycle, backpressure, admission and ConnectedStream views",
-      "outcome": "QuicDriver stream handles expose explicit finish, reset(code), stopSending(code) and local release with deterministic repeated-read-after-FIN EOF and typed failure causes (peer reset, stopped, cancel or deadline, connection close, idle timeout, flow-control refusal); reads and opens are cancelable and deadline-bounded; openStream parks on peer MAX_STREAMS credit with a bounded FIFO and observable peer credit; per-stream send buffers are bounded with backpressure; directional ConnectedStream views let LeanIn BufReader and BufferedWriter work over QUIC streams with write-half close or finish and typed errors, pinned by contracts.",
-      "dependsOn": ["SD"],
-      "consumes": ["SESS"],
+      "outcome": "QuicDriver stream handles expose explicit finish, reset(code), stopSending(code) and local release with deterministic repeated-read-after-FIN EOF and typed failure causes (peer reset, stopped, cancel or deadline, connection close, idle timeout, flow-control refusal); reads and opens are cancelable and deadline-bounded; openStream parks on peer MAX_STREAMS credit with a bounded FIFO and observable peer credit; per-stream send buffers are bounded with backpressure; directional ConnectedStream views are Awaitable and machine-compatible, letting LeanIn BufReader and BufferedWriter work over QUIC streams from compiled pinned-body machines as well as monadic task code, with write-half close or finish and typed errors pinned by contracts.",
+      "dependsOn": [
+        "SD"
+      ],
+      "consumes": [
+        "SESS"
+      ],
       "ownedPaths": [
         "packages/quic-driver/QuicDriver/Loop.lean",
         "packages/quic-driver/QuicDriver/Types.lean",
@@ -988,7 +1058,7 @@ them and replaces the SD wake module and the ST write-view `close` mapping. The 
       "branch": "wi/st-stream-lifecycle",
       "evidence": [
         "contracts for FIN and repeated-read EOF, finish/reset/stopSending/release, cancelable and deadline-bounded reads and opens, parked MAX_STREAMS admission, bounded send backpressure and typed failures",
-        "BufReader and BufferedWriter over directional QUIC ConnectedStream views with write-half FIN and typed stream errors",
+        "BufReader and BufferedWriter over directional Awaitable/machine-compatible QUIC ConnectedStream views with write-half FIN and typed stream errors, including a compiled pinned-body machine check",
         "full root and package gate green with existing contracts preserved"
       ],
       "commit": "driver: add stream lifecycle and ConnectedStream views"
@@ -997,8 +1067,12 @@ them and replaces the SD wake module and the ST write-view `close` mapping. The 
       "id": "RT",
       "title": "Client-side QUIC Retry handling",
       "outcome": "The pure Quic connection engine processes a server Retry packet for a client Initial: it verifies the Retry Integrity Tag against the original destination CID, adopts the Retry connection ID and token, derives new Initial keys, resends Initial with the token while preserving the original destination CID for transport-parameter validation, accepts at most one Retry, and rejects malformed or unexpected Retry with typed errors; engine vectors and contracts and a driver connection over a Retry-issuing peer prove the behavior.",
-      "dependsOn": ["RN"],
-      "consumes": ["PKG"],
+      "dependsOn": [
+        "RN"
+      ],
+      "consumes": [
+        "PKG"
+      ],
       "ownedPaths": [
         "Quic/Connection/Engine/",
         "Quic/Error.lean",
