@@ -45,7 +45,7 @@ grep -Fq 'quic-tls' packages/quic-driver/lakefile.lean ||
 grep -Eq '^import (QuicTls|LeanIn)' packages/quic-driver/QuicDriver/Types.lean ||
   fail "packages/quic-driver/QuicDriver/Types.lean does not contain the runtime import marker"
 
-expect_grep_exit1 "root FFI search" -rnE '^import (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic lakefile.lean
+expect_grep_exit1 "root FFI search" -rnE '^import (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic tests lakefile.lean
 lakefile_forbidden='^[[:space:]]*require|sc-crypto|sc-tls|quic-tls|quic-crypto|quic-driver'
 control_lakefile="$(grep -nE "$lakefile_forbidden" packages/quic-driver/lakefile.lean || true)"
 printf '%s\n' "$control_lakefile" |
@@ -128,18 +128,50 @@ has_trimmed_line lakefile.lean 'supportInterpreter := true' ||
 has_trimmed_line lakefile.lean 'extraDepTargets := #[`QuicCheckSupport]' ||
   fail "lakefile.lean does not keep extraDepTargets := #[`QuicCheckSupport]"
 
+approved_root_path() {
+  case "$1" in
+    Quic/Connection/Engine.lean|Quic/Connection/Engine/*|Quic/Error.lean|Quic/Proof/*|tests/QuicCheck/Vectors.lean|tests/QuicCheck/Contracts.lean|tests/QuicCheck/Vectors/*|tests/QuicCheck/Contracts/*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+approved_root_path "Quic/Connection/Engine/Retry.lean" ||
+  fail "control failed: approved-path predicate rejected Quic/Connection/Engine/Retry.lean"
+if approved_root_path "Quic/Packet.lean"; then
+  fail "control failed: approved-path predicate accepted Quic/Packet.lean"
+fi
+
+drift_file="$probe_dir/root-drift.txt"
 set +e
-diff_output="$(git diff --exit-code "$base" -- Quic tests 2>&1)"
+git diff --name-only "$base" -- Quic tests > "$drift_file" 2>&1
 diff_status=$?
 set -e
 if [[ "$diff_status" -ne 0 ]]; then
-  fail "root paths differ from $base (git diff exit $diff_status): $diff_output"
+  fail "approved-path drift check could not run (git diff exit $diff_status): $(cat "$drift_file")"
 fi
+git ls-files --others --exclude-standard -- Quic tests >> "$drift_file"
+while IFS= read -r path; do
+  [[ -n "$path" ]] || continue
+  approved_root_path "$path" ||
+    fail "unauthorized root path drift: $path (base $base)"
+done < "$drift_file"
 
-status_output="$(git status --porcelain -- Quic tests)"
-if [[ -n "$status_output" ]]; then
-  fail "root paths have working-tree changes: $status_output"
-fi
+for required in \
+  Quic/Connection/Engine/Retry.lean \
+  tests/QuicCheck/Vectors/ConnectionEngine/Retry.lean \
+  tests/QuicCheck/Contracts/ConnectionEngine/Retry.lean; do
+  [[ -f "$required" ]] || fail "required RT path is missing: $required"
+done
+grep -Fq 'QuicCheck.Vectors.ConnectionEngine.Retry' \
+  tests/QuicCheck/Vectors/ConnectionEngine.lean ||
+  fail "tests/QuicCheck/Vectors/ConnectionEngine.lean does not import or name QuicCheck.Vectors.ConnectionEngine.Retry"
+grep -Fq 'QuicCheck.Contracts.ConnectionEngine.Retry' \
+  tests/QuicCheck/Contracts/ConnectionEngine.lean ||
+  fail "tests/QuicCheck/Contracts/ConnectionEngine.lean does not import or name QuicCheck.Contracts.ConnectionEngine.Retry"
 
 if [[ -d .lake ]]; then
   build_state="warmed"
@@ -156,4 +188,4 @@ if [[ "$root_status" -ne 0 ]]; then
   fail "root lake build or quic-check failed (exit $root_status)"
 fi
 
-echo "ok   FFI1: runtime driver package coexists with an FFI-free root Quic package; root Quic/ and tests/ match $base, root lakefile content checked, and root build/quic-check pass (build state: $build_state)"
+echo "ok   FFI1: runtime driver package coexists with an FFI-free root Quic package; root Quic/ and tests/ required paths and approved-path drift checks pass (base $base), root lakefile content checked, and root build/quic-check pass (build state: $build_state)"

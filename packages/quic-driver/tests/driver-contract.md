@@ -467,15 +467,16 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   `bash packages/quic-driver/tests/contract-root-ffi-free.sh` from the repository root.
 - **Boundary**: combined root pure `Quic` package (`Quic/`, root `lakefile.lean` content,
   root `tests/`) and coexisting `packages/quic-driver` package; observed through file search,
-  root `lakefile.lean` content assertions, comparison of `Quic/` and `tests/` against base
-  revision `f008299c0f551cf6ef21d23bfc34255e683d3a21`, and the root `lake build` and `lake exe
+  root `lakefile.lean` content assertions, required RT root path and registry assertions, an
+  approved-path drift check over `Quic/` and `tests/` against base revision
+  `f008299c0f551cf6ef21d23bfc34255e683d3a21`, and the root `lake build` and `lake exe
   quic-check` exit status.
 - **Observable outcome**: the script resolves the repository root from its own path, changes
   to that root, exits nonzero on any mismatch, and prints `ok   FFI1:` only when every check
   passes: `packages/quic-driver/lakefile.lean` exists and references the runtime driver
   package (`quic-tls`), and `packages/quic-driver/QuicDriver/Types.lean` contains the
   runtime import marker `import QuicTls`/`import LeanIn`; `grep -rnE '^import
-  (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic lakefile.lean` produces no matches
+  (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic tests lakefile.lean` produces no matches
   (exit 1); `grep -nE '^[[:space:]]*require|sc-crypto|sc-tls|quic-tls|quic-crypto|quic-driver'
   lakefile.lean` produces no matches (exit 1); affirmative controls in the same run find
   `import Tls.Handshake` in `packages/quic-tls/QuicTls/Adapter.lean`, find `structure
@@ -490,10 +491,23 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   `licenseFiles := #["LICENSE", "NOTICE"]`, `fixedToolchain := true`, `lean_lib Quic`,
   `lean_lib QuicCheckSupport`, `lean_exe «quic-check» where`, `globs := #[.andSubmodules \`Quic]`,
   `globs := #[.submodules \`QuicCheck]`, `root := \`QuicCheck`, `srcDir := "tests"`,
-  `supportInterpreter := true`, and `extraDepTargets := #[\`QuicCheckSupport]`; `git diff --exit-code
-  f008299c0f551cf6ef21d23bfc34255e683d3a21 -- Quic tests` exits 0 and `git status --porcelain
-  -- Quic tests` is empty; `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe
-  quic-check'` exits 0 and the temporary probe directory is removed on exit.
+  `supportInterpreter := true`, and `extraDepTargets := #[\`QuicCheckSupport]`; required RT root
+  paths `Quic/Connection/Engine/Retry.lean`,
+  `tests/QuicCheck/Vectors/ConnectionEngine/Retry.lean`, and
+  `tests/QuicCheck/Contracts/ConnectionEngine/Retry.lean` exist as files while
+  `tests/QuicCheck/Vectors/ConnectionEngine.lean` imports or names
+  `QuicCheck.Vectors.ConnectionEngine.Retry` and
+  `tests/QuicCheck/Contracts/ConnectionEngine.lean` imports or names
+  `QuicCheck.Contracts.ConnectionEngine.Retry`; the approved-path drift check collects
+  `git diff --name-only f008299c0f551cf6ef21d23bfc34255e683d3a21 -- Quic tests` and
+  `git ls-files --others --exclude-standard -- Quic tests` and exits nonzero when any reported
+  path fails the approved root-path shell case globs `Quic/Connection/Engine.lean`,
+  `Quic/Connection/Engine/*`, `Quic/Error.lean`, `Quic/Proof/*`, `tests/QuicCheck/Vectors.lean`,
+  `tests/QuicCheck/Contracts.lean`, `tests/QuicCheck/Vectors/*`, and
+  `tests/QuicCheck/Contracts/*`, while an affirmative control in the same run accepts
+  `Quic/Connection/Engine/Retry.lean` and rejects `Quic/Packet.lean` on probe path strings;
+  `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe quic-check'` exits 0 and the
+  temporary probe directory is removed on exit.
 - **Focused command**:
   ```bash
   bash packages/quic-driver/tests/contract-root-ffi-free.sh

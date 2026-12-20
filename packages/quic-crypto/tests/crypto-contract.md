@@ -153,14 +153,15 @@ boundary, and the FFI-free root `Quic` package with the adapter package present.
   `bash packages/quic-crypto/tests/contract-root-ffi-free.sh` from the repository root.
 - **Boundary**: the combined root pure `Quic` package and coexisting
   `packages/quic-crypto` FFI adapter package; observed through file search, root `lakefile.lean`
-  content assertions, comparison of `Quic/` and `tests/` against base revision
+  content assertions, required RT root path and registry assertions, an approved-path drift
+  check over `Quic/` and `tests/` against base revision
   `d43648786d80dc439de1bab8f7471e6494efa739`, and root `lake build` and `lake exe quic-check`
   exit status.
 - **Observable outcome**: the script resolves the repository root from its own path, changes
   to that root, and exits nonzero on any mismatch: the adapter package exists and
   `packages/quic-crypto/lakefile.lean` contains `sc-crypto-ffi` and
   `packages/quic-crypto/QuicCrypto.lean` contains `import ScCrypto`, so the check is
-  non-vacuous; `grep -rnE '^import (ScCrypto|LeanIn|Std\.Async)|@\[extern' Quic lakefile.lean`
+  non-vacuous; `grep -rnE '^import (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic tests lakefile.lean`
   produces no matches (exit 1), and `grep -nE '^require|sc-crypto-ffi|quic-crypto' lakefile.lean`
   produces no matches; affirmative controls in the same run find `structure CryptoPrimitives`
   at `Quic/Crypto.lean:70`, find `import ScCrypto` in `packages/quic-crypto/QuicCrypto.lean`
@@ -177,10 +178,21 @@ boundary, and the FFI-free root `Quic` package with the adapter package present.
   `fixedToolchain := true`, `lean_lib Quic`, `lean_lib QuicCheckSupport`, `lean_exe
   «quic-check» where`, `globs := #[.andSubmodules \`Quic]`, `globs := #[.submodules \`QuicCheck]`,
   `root := \`QuicCheck`, `srcDir := "tests"`, `supportInterpreter := true`, and
-  `extraDepTargets := #[\`QuicCheckSupport]`; `git diff --exit-code
-  d43648786d80dc439de1bab8f7471e6494efa739 -- Quic tests` exits 0 and `git status --porcelain
-  -- Quic tests` is empty; and `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe
-  quic-check'` exits 0.
+  `extraDepTargets := #[\`QuicCheckSupport]`; required RT root paths
+  `Quic/Connection/Engine/Retry.lean`, `tests/QuicCheck/Vectors/ConnectionEngine/Retry.lean`,
+  and `tests/QuicCheck/Contracts/ConnectionEngine/Retry.lean` exist as files while
+  `tests/QuicCheck/Vectors/ConnectionEngine.lean` imports or names
+  `QuicCheck.Vectors.ConnectionEngine.Retry` and
+  `tests/QuicCheck/Contracts/ConnectionEngine.lean` imports or names
+  `QuicCheck.Contracts.ConnectionEngine.Retry`; the approved-path drift check collects
+  `git diff --name-only d43648786d80dc439de1bab8f7471e6494efa739 -- Quic tests` and
+  `git ls-files --others --exclude-standard -- Quic tests` and exits nonzero when any reported
+  path fails the approved root-path shell case globs `Quic/Connection/Engine.lean`,
+  `Quic/Connection/Engine/*`, `Quic/Error.lean`, `Quic/Proof/*`, `tests/QuicCheck/Vectors.lean`,
+  `tests/QuicCheck/Contracts.lean`, `tests/QuicCheck/Vectors/*`, and
+  `tests/QuicCheck/Contracts/*`, while an affirmative control in the same run accepts
+  `Quic/Connection/Engine/Retry.lean` and rejects `Quic/Packet.lean` on probe path strings; and
+  `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe quic-check'` exits 0.
 - **Focused command**:
   ```bash
   bash packages/quic-crypto/tests/contract-root-ffi-free.sh

@@ -30,6 +30,33 @@ def empty (space : PacketNumberSpace) (maxDatagramSize maxAckDelay ackDelayExpon
     sentFrames := []
     discarded := false }
 
+/-- Maximum ACK delay (nanoseconds) from the local transport parameters, defaulting to 25 ms. -/
+def configMaxAckDelay (config : Config) : Nat :=
+  let maxAckDelayMs :=
+    match config.localTransportParameters.maxAckDelay with
+    | some v => v.value
+    | none => 25
+  maxAckDelayMs * 1_000_000
+
+/-- ACK delay exponent from the local transport parameters, defaulting to 3. -/
+def configAckDelayExponent (config : Config) : Nat :=
+  match config.localTransportParameters.ackDelayExponent with
+  | some v => v.value
+  | none => 3
+
+/-- Fresh packet-number space for `space` using the configuration's maximum datagram size,
+maximum ACK delay, and ACK delay exponent. A client's recovery spaces start with peer address
+validation incomplete; a server's start without that client rule. -/
+def forConfig (config : Config) (space : PacketNumberSpace) : PacketSpace :=
+  let sp :=
+    empty space config.maxDatagramSize (configMaxAckDelay config)
+      (configAckDelayExponent config)
+  match config.role with
+  | .client =>
+      { sp with
+          recovery := { sp.recovery with peerCompletedAddressValidation := false } }
+  | .server => sp
+
 end PacketSpace
 
 namespace KeyTable

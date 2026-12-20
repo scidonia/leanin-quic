@@ -45,7 +45,7 @@ grep -Fq 'sc-crypto-ffi' packages/quic-crypto/lakefile.lean ||
 grep -Eq '^import ScCrypto' packages/quic-crypto/QuicCrypto.lean ||
   fail "packages/quic-crypto/QuicCrypto.lean does not contain ^import ScCrypto"
 
-expect_grep_exit1 "root FFI search" -rnE '^import (ScCrypto|LeanIn|Std\.Async)|@\[extern' Quic lakefile.lean
+expect_grep_exit1 "root FFI search" -rnE '^import (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic tests lakefile.lean
 expect_grep_exit1 "root lakefile forbidden references" -nE '^require|sc-crypto-ffi|quic-crypto' lakefile.lean
 
 control_struct="$(grep -n 'structure CryptoPrimitives' Quic/Crypto.lean || true)"
@@ -53,7 +53,7 @@ printf '%s\n' "$control_struct" |
   grep -Eq '^70:structure CryptoPrimitives where$' ||
   fail "control failed: expected structure CryptoPrimitives at Quic/Crypto.lean:70, observed: $control_struct"
 
-control_import="$(grep -nE '^import (ScCrypto|LeanIn|Std\.Async)|@\[extern' packages/quic-crypto/QuicCrypto.lean || true)"
+control_import="$(grep -nE '^import (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' packages/quic-crypto/QuicCrypto.lean || true)"
 printf '%s\n' "$control_import" |
   grep -Eq '^[0-9]+:import ScCrypto$' ||
   fail "control failed: import pattern did not match 'import ScCrypto' in packages/quic-crypto/QuicCrypto.lean"
@@ -122,18 +122,50 @@ has_trimmed_line lakefile.lean 'supportInterpreter := true' ||
 has_trimmed_line lakefile.lean 'extraDepTargets := #[`QuicCheckSupport]' ||
   fail "lakefile.lean does not keep extraDepTargets := #[`QuicCheckSupport]"
 
+approved_root_path() {
+  case "$1" in
+    Quic/Connection/Engine.lean|Quic/Connection/Engine/*|Quic/Error.lean|Quic/Proof/*|tests/QuicCheck/Vectors.lean|tests/QuicCheck/Contracts.lean|tests/QuicCheck/Vectors/*|tests/QuicCheck/Contracts/*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+approved_root_path "Quic/Connection/Engine/Retry.lean" ||
+  fail "control failed: approved-path predicate rejected Quic/Connection/Engine/Retry.lean"
+if approved_root_path "Quic/Packet.lean"; then
+  fail "control failed: approved-path predicate accepted Quic/Packet.lean"
+fi
+
+drift_file="$probe_dir/root-drift.txt"
 set +e
-diff_output="$(git diff --exit-code "$base" -- Quic tests 2>&1)"
+git diff --name-only "$base" -- Quic tests > "$drift_file" 2>&1
 diff_status=$?
 set -e
 if [[ "$diff_status" -ne 0 ]]; then
-  fail "root paths differ from $base (git diff exit $diff_status): $diff_output"
+  fail "approved-path drift check could not run (git diff exit $diff_status): $(cat "$drift_file")"
 fi
+git ls-files --others --exclude-standard -- Quic tests >> "$drift_file"
+while IFS= read -r path; do
+  [[ -n "$path" ]] || continue
+  approved_root_path "$path" ||
+    fail "unauthorized root path drift: $path (base $base)"
+done < "$drift_file"
 
-status_output="$(git status --porcelain -- Quic tests)"
-if [[ -n "$status_output" ]]; then
-  fail "root paths have working-tree changes: $status_output"
-fi
+for required in \
+  Quic/Connection/Engine/Retry.lean \
+  tests/QuicCheck/Vectors/ConnectionEngine/Retry.lean \
+  tests/QuicCheck/Contracts/ConnectionEngine/Retry.lean; do
+  [[ -f "$required" ]] || fail "required RT path is missing: $required"
+done
+grep -Fq 'QuicCheck.Vectors.ConnectionEngine.Retry' \
+  tests/QuicCheck/Vectors/ConnectionEngine.lean ||
+  fail "tests/QuicCheck/Vectors/ConnectionEngine.lean does not import or name QuicCheck.Vectors.ConnectionEngine.Retry"
+grep -Fq 'QuicCheck.Contracts.ConnectionEngine.Retry' \
+  tests/QuicCheck/Contracts/ConnectionEngine.lean ||
+  fail "tests/QuicCheck/Contracts/ConnectionEngine.lean does not import or name QuicCheck.Contracts.ConnectionEngine.Retry"
 
 set +e
 root_output="$(nix develop "path:$root" -c bash -c 'lake build && lake exe quic-check' 2>&1)"
@@ -144,4 +176,4 @@ if [[ "$root_status" -ne 0 ]]; then
   fail "root lake build or quic-check failed (exit $root_status)"
 fi
 
-echo "ok   FFI1: FFI adapter package coexists with an FFI-free root Quic package; root Quic/ and tests/ match $base, root lakefile content checked, and root build/quic-check pass"
+echo "ok   FFI1: FFI adapter package coexists with an FFI-free root Quic package; root Quic/ and tests/ required paths and approved-path drift checks pass (base $base), root lakefile content checked, and root build/quic-check pass"

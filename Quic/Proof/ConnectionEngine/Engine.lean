@@ -156,6 +156,12 @@ private theorem withPacketSpace_antiAmp {S : Type} (st : State S) (space : Packe
     (v : PacketSpace) : AntiAmp (State.withPacketSpace st space v) ↔ AntiAmp st := by
   cases space <;> simp [AntiAmp, State.withPacketSpace]
 
+private theorem noteInitialCrypto_antiAmp {S : Type} (st : State S)
+    (level : EncryptionLevel) (data : Bytes) :
+    AntiAmp (State.noteInitialCrypto st level data) ↔ AntiAmp st := by
+  unfold State.noteInitialCrypto
+  cases level <;> simp [AntiAmp]
+
 private theorem applyReceivedAck_antiAmp {S : Type} (state st' : State S)
     (space : PacketNumberSpace) (now : Time)
     (largestAcked ackDelayRaw firstAckRange : Nat) (ranges : List (Nat × Nat))
@@ -316,52 +322,54 @@ private theorem applyDecodedPacket_antiAmp {S : Type} (state st' : State S)
   let spAck := { sp0 with ack := sp0.ack.receive pkt.packetNumber now }
   let state1 := state0.withPacketSpace pkt.space spAck
   unfold applyDecodedPacket at h
-  dsimp only at h
   split at h
   · simp at h
-  · rename_i a next heq
-    change applyReceivedFramesAt now state1 pkt.space pkt.frames = .ok next at heq
-    have hAntiState1 : AntiAmp state1 := by
-      dsimp only [state1, state0]
-      cases pkt.headerType with
-      | none =>
-          exact (withPacketSpace_antiAmp state pkt.space _).mpr hA
-      | some ht =>
-          cases ht with
-          | initial =>
-              by_cases hsc : state.peerInitialScid = []
-              · simp only [hsc, ite_true]
-                have hs0 : AntiAmp
-                    { state with activeDcid := pkt.scid, peerInitialScid := pkt.scid } := by
-                  simpa [AntiAmp] using hA
-                exact (withPacketSpace_antiAmp
-                  { state with activeDcid := pkt.scid, peerInitialScid := pkt.scid }
-                  pkt.space _).mpr hs0
-              · simp only [hsc, ite_false]
-                exact (withPacketSpace_antiAmp state pkt.space _).mpr hA
-          | zeroRtt =>
-              exact (withPacketSpace_antiAmp state pkt.space _).mpr hA
-          | handshake =>
-              exact (withPacketSpace_antiAmp state pkt.space _).mpr hA
-          | retry =>
-              exact (withPacketSpace_antiAmp state pkt.space _).mpr hA
-    have hAntiNext : AntiAmp next :=
-      applyReceivedFramesAt_antiAmp now pkt.space pkt.frames state1 next heq hAntiState1
+  · dsimp only at h
     split at h
-    · split at h
-      · simp only [Except.ok.injEq] at h
-        subst st'
-        exact markPeerAddressValidated_antiAmp next hAntiNext
-      · simp only [Except.ok.injEq] at h
-        subst st'
-        exact hAntiNext
-    · split at h
-      · simp only [Except.ok.injEq] at h
-        subst st'
-        simp [AntiAmp]
-      · simp only [Except.ok.injEq] at h
-        subst st'
-        exact hAntiNext
+    · simp at h
+    · rename_i a next heq
+      change applyReceivedFramesAt now state1 pkt.space pkt.frames = .ok next at heq
+      have hAntiState1 : AntiAmp state1 := by
+        dsimp only [state1, state0]
+        cases pkt.headerType with
+        | none =>
+            exact (withPacketSpace_antiAmp state pkt.space _).mpr hA
+        | some ht =>
+            cases ht with
+            | initial =>
+                by_cases hsc : state.peerInitialScid = []
+                · simp only [hsc, ite_true]
+                  have hs0 : AntiAmp
+                      { state with activeDcid := pkt.scid, peerInitialScid := pkt.scid } := by
+                    simpa [AntiAmp] using hA
+                  exact (withPacketSpace_antiAmp
+                    { state with activeDcid := pkt.scid, peerInitialScid := pkt.scid }
+                    pkt.space _).mpr hs0
+                · simp only [hsc, ite_false]
+                  exact (withPacketSpace_antiAmp state pkt.space _).mpr hA
+            | zeroRtt =>
+                exact (withPacketSpace_antiAmp state pkt.space _).mpr hA
+            | handshake =>
+                exact (withPacketSpace_antiAmp state pkt.space _).mpr hA
+            | retry =>
+                exact (withPacketSpace_antiAmp state pkt.space _).mpr hA
+      have hAntiNext : AntiAmp next :=
+        applyReceivedFramesAt_antiAmp now pkt.space pkt.frames state1 next heq hAntiState1
+      split at h
+      · split at h
+        · simp only [Except.ok.injEq] at h
+          subst st'
+          exact markPeerAddressValidated_antiAmp next hAntiNext
+        · simp only [Except.ok.injEq] at h
+          subst st'
+          exact hAntiNext
+      · split at h
+        · simp only [Except.ok.injEq] at h
+          subst st'
+          simp [AntiAmp]
+        · simp only [Except.ok.injEq] at h
+          subst st'
+          exact hAntiNext
 
 private theorem foldHandshakeEvents_antiAmp {S : Type} (prim : CryptoPrimitives)
     (tlsConfig : TlsConfig) (st st' : State S) (events : List HandshakeEvent)
@@ -826,18 +834,43 @@ private theorem flushCryptoQueue_antiAmp {S : Type} (prim : CryptoPrimitives)
                           | antiAmplification =>
                               simp only [hb] at h
                               rcases h with ⟨rfl, _⟩
-                              simpa [AntiAmp] using hA
+                              have hHeld : AntiAmp (State.noteInitialCrypto
+                                  { st with
+                                      pendingCrypto := rest
+                                      heldSends := st.heldSends ++
+                                        [{ space := space
+                                           frames := [Frame.crypto ⟨(st.packetSpace space).cryptoSendOffset, by assumption⟩ data]
+                                           cryptoLevel := some level
+                                           cryptoLength := data.length }] }
+                                  level data) := by
+                                simpa [AntiAmp] using (noteInitialCrypto_antiAmp
+                                  { st with
+                                      pendingCrypto := rest
+                                      heldSends := st.heldSends ++
+                                        [{ space := space
+                                           frames := [Frame.crypto ⟨(st.packetSpace space).cryptoSendOffset, by assumption⟩ data]
+                                           cryptoLevel := some level
+                                           cryptoLength := data.length }] }
+                                  level data).mpr (by simpa [AntiAmp] using hA)
+                              simpa [AntiAmp] using hHeld
                       | ok p =>
                           rcases p with ⟨st1, datagram⟩
                           simp only [hb] at h
                           have hAnti1 := assembleDatagramBlocked_antiAmp prim st st1 space
                             [Frame.crypto ⟨(st.packetSpace space).cryptoSendOffset, by assumption⟩ data]
                             datagram hb
-                          have hAnti2 : AntiAmp (st1.withPacketSpace space
+                          have hAntiAdvanced : AntiAmp (st1.withPacketSpace space
                               { st1.packetSpace space with
                                 cryptoSendOffset :=
                                   (st.packetSpace space).cryptoSendOffset + data.length }) :=
                             (withPacketSpace_antiAmp st1 space _).mpr hAnti1
+                          have hAnti2 : AntiAmp (State.noteInitialCrypto
+                              (st1.withPacketSpace space
+                                { st1.packetSpace space with
+                                  cryptoSendOffset :=
+                                    (st.packetSpace space).cryptoSendOffset + data.length })
+                              level data) :=
+                            (noteInitialCrypto_antiAmp _ level data).mpr hAntiAdvanced
                           exact ih _ st' _ actions' h hAnti2
                 · simp at h
 
@@ -1150,55 +1183,99 @@ private theorem handleLocalClose_antiAmp {S : Type} (prim : CryptoPrimitives)
                       exact sendFramesInSpace_antiAmp prim now stAborted stSent space [frame] []
                         acts hsend (hAntiOpened frame (some space) stAborted hab)
 
+private theorem adoptRetryState_antiAmp {S : Type} (prim : CryptoPrimitives)
+    (state st' : State S) (header : LongHeader) (retryPacketNoTag : Bytes)
+    (h : adoptRetryState prim state header retryPacketNoTag = .ok st')
+    (hA : AntiAmp state) : AntiAmp st' := by
+  unfold adoptRetryState at h
+  cases hv : validateRetryPacket prim state header retryPacketNoTag with
+  | error e => simp [hv] at h
+  | ok _ =>
+      simp only [hv] at h
+      cases hk : KeyTable.withInitialKeys prim header.scid state.config.role with
+      | error e => simp [hk] at h
+      | ok fresh =>
+          simp only [hk, Except.ok.injEq] at h
+          subst st'
+          simpa [AntiAmp] using hA
+
+private theorem applyRetryPacket_antiAmp {S : Type} (prim : CryptoPrimitives)
+    (state st' : State S) (pkt : DecodedPacket) (actions' : List Action)
+    (h : applyRetryPacket prim state pkt = .ok (st', actions'))
+    (hA : AntiAmp state) : AntiAmp st' := by
+  unfold applyRetryPacket at h
+  cases hrh : pkt.retryHeader with
+  | none =>
+      cases hnt : pkt.retryPacketNoTag with
+      | none => simp [hrh, hnt] at h
+      | some noTag => simp [hrh, hnt] at h
+  | some header =>
+      cases hnt : pkt.retryPacketNoTag with
+      | none => simp [hrh, hnt] at h
+      | some noTag =>
+          simp only [hrh, hnt] at h
+          cases hadopt : adoptRetryState prim state header noTag with
+          | error e => simp [hadopt] at h
+          | ok adopted =>
+              simp only [hadopt] at h
+              exact flushPendingCrypto_antiAmp prim adopted st' actions' h
+                (adoptRetryState_antiAmp prim state adopted header noTag hadopt hA)
+
 private theorem applyOnePacket_antiAmp {S : Type} (prim : CryptoPrimitives)
     (handshake : Handshake S) (tlsConfig : TlsConfig) (now : Time)
     (state st' : State S) (pkt : DecodedPacket) (actions' : List Action)
     (h : applyOnePacket prim handshake tlsConfig now state pkt = .ok (st', actions'))
     (hA : AntiAmp state) : AntiAmp st' := by
   unfold applyOnePacket at h
-  cases hdec : applyDecodedPacket state now pkt with
-  | error e => simp [hdec] at h
-  | ok stApplied =>
-      simp only [hdec] at h
-      have hAntiApplied : AntiAmp stApplied :=
-        applyDecodedPacket_antiAmp state stApplied now pkt hdec hA
-      have hAntiApplied0 : AntiAmp { stApplied with pendingStreamActions := [] } := by
-        simpa [AntiAmp] using hAntiApplied
-      split at h
-      · cases hab : abortHandshakeSession handshake
-            { stApplied with pendingStreamActions := [] } with
-        | error e => simp [hab] at h
-        | ok stAborted =>
-            simp only [hab, Except.ok.injEq, Prod.mk.injEq] at h
-            rcases h with ⟨rfl, _⟩
-            exact abortHandshakeSession_antiAmp handshake _
-              stAborted hab hAntiApplied0
-      · cases hdrive : driveHandshakeLevels prim handshake tlsConfig
-            { stApplied with pendingStreamActions := [] } with
-        | error failure =>
-            simp only [hdrive, Except.ok.injEq, Prod.mk.injEq] at h
-            rcases h with ⟨rfl, _⟩
-            exact closeOnHandshakeFailure_antiAmp handshake _ failure hAntiApplied0
-        | ok stFed =>
-            simp only [hdrive] at h
-            have hAntiFed := driveHandshakeLevels_antiAmp prim handshake tlsConfig _
-              stFed hdrive hAntiApplied0
-            have hAntiFedR := refreshRecoveryForPeerParams_antiAmp stFed hAntiFed
-            cases hflush : flushPendingCrypto prim (refreshRecoveryForPeerParams stFed) with
-            | error e => simp [hflush] at h
-            | ok p =>
-                rcases p with ⟨stFlushed, acts⟩
-                simp only [hflush] at h
-                have hAntiFlushed := flushPendingCrypto_antiAmp prim
-                  (refreshRecoveryForPeerParams stFed) stFlushed acts hflush hAntiFedR
-                cases hret : flushAllRetransmits prim now stFlushed acts with
-                | error e => simp [hret] at h
-                | ok p2 =>
-                    rcases p2 with ⟨stEnd, datagramActs⟩
-                    simp only [hret, Except.ok.injEq, Prod.mk.injEq] at h
-                    rcases h with ⟨rfl, _⟩
-                    exact flushAllRetransmits_antiAmp prim now stFlushed stEnd acts
-                      datagramActs hret hAntiFlushed
+  cases hrh : pkt.retryHeader with
+  | some _ =>
+      simp only [hrh] at h
+      exact applyRetryPacket_antiAmp prim state st' pkt actions' h hA
+  | none =>
+      simp only [hrh] at h
+      cases hdec : applyDecodedPacket state now pkt with
+      | error e => simp [hdec] at h
+      | ok stApplied =>
+          simp only [hdec] at h
+          have hAntiApplied : AntiAmp stApplied :=
+            applyDecodedPacket_antiAmp state stApplied now pkt hdec hA
+          have hAntiApplied0 : AntiAmp { stApplied with pendingStreamActions := [] } := by
+            simpa [AntiAmp] using hAntiApplied
+          split at h
+          · cases hab : abortHandshakeSession handshake
+                { stApplied with pendingStreamActions := [] } with
+            | error e => simp [hab] at h
+            | ok stAborted =>
+                simp only [hab, Except.ok.injEq, Prod.mk.injEq] at h
+                rcases h with ⟨rfl, _⟩
+                exact abortHandshakeSession_antiAmp handshake _
+                  stAborted hab hAntiApplied0
+          · cases hdrive : driveHandshakeLevels prim handshake tlsConfig
+                { stApplied with pendingStreamActions := [] } with
+            | error failure =>
+                simp only [hdrive, Except.ok.injEq, Prod.mk.injEq] at h
+                rcases h with ⟨rfl, _⟩
+                exact closeOnHandshakeFailure_antiAmp handshake _ failure hAntiApplied0
+            | ok stFed =>
+                simp only [hdrive] at h
+                have hAntiFed := driveHandshakeLevels_antiAmp prim handshake tlsConfig _
+                  stFed hdrive hAntiApplied0
+                have hAntiFedR := refreshRecoveryForPeerParams_antiAmp stFed hAntiFed
+                cases hflush : flushPendingCrypto prim (refreshRecoveryForPeerParams stFed) with
+                | error e => simp [hflush] at h
+                | ok p =>
+                    rcases p with ⟨stFlushed, acts⟩
+                    simp only [hflush] at h
+                    have hAntiFlushed := flushPendingCrypto_antiAmp prim
+                      (refreshRecoveryForPeerParams stFed) stFlushed acts hflush hAntiFedR
+                    cases hret : flushAllRetransmits prim now stFlushed acts with
+                    | error e => simp [hret] at h
+                    | ok p2 =>
+                        rcases p2 with ⟨stEnd, datagramActs⟩
+                        simp only [hret, Except.ok.injEq, Prod.mk.injEq] at h
+                        rcases h with ⟨rfl, _⟩
+                        exact flushAllRetransmits_antiAmp prim now stFlushed stEnd acts
+                          datagramActs hret hAntiFlushed
 
 private theorem processDecodedPacketList_antiAmp {S : Type} (prim : CryptoPrimitives)
     (handshake : Handshake S) (tlsConfig : TlsConfig) (now : Time) :

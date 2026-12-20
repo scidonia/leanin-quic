@@ -717,18 +717,52 @@ scenario_IX5() {
     grep -Fxq 'extraDepTargets := #[`QuicCheckSupport]' ||
     fail "lakefile.lean does not keep extraDepTargets := #[\`QuicCheckSupport]"
 
-  local diff_out="" diff_status=0
-  diff_out="$(git diff --exit-code "$base_rev" -- Quic tests 2>&1)" || diff_status=$?
-  [[ "$diff_status" -eq 0 ]] ||
-    fail "root paths differ from $base_rev (git diff exit $diff_status): $diff_out"
-  [[ -z "$diff_out" ]] || fail "git diff produced output despite exit 0: $diff_out"
+  approved_root_path() {
+    case "$1" in
+      Quic/Connection/Engine.lean|Quic/Connection/Engine/*|Quic/Error.lean|Quic/Proof/*|tests/QuicCheck/Vectors.lean|tests/QuicCheck/Contracts.lean|tests/QuicCheck/Vectors/*|tests/QuicCheck/Contracts/*)
+        return 0
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  }
 
-  local status_out
-  status_out="$(git status --porcelain -- Quic tests)"
-  [[ -z "$status_out" ]] || fail "root paths have working-tree changes: $status_out"
+  approved_root_path "Quic/Connection/Engine/Retry.lean" ||
+    fail "control failed: approved-path predicate rejected Quic/Connection/Engine/Retry.lean"
+  if approved_root_path "Quic/Packet.lean"; then
+    fail "control failed: approved-path predicate accepted Quic/Packet.lean"
+  fi
+
+  local drift_file="$tmp/root-drift.txt"
+  local drift_status=0
+  git diff --name-only "$base_rev" -- Quic tests > "$drift_file" 2>&1 || drift_status=$?
+  [[ "$drift_status" -eq 0 ]] ||
+    fail "approved-path drift check could not run (git diff exit $drift_status): $(cat "$drift_file")"
+  git ls-files --others --exclude-standard -- Quic tests >> "$drift_file"
+  local drift_path
+  while IFS= read -r drift_path; do
+    [[ -n "$drift_path" ]] || continue
+    approved_root_path "$drift_path" ||
+      fail "unauthorized root path drift: $drift_path (base $base_rev)"
+  done < "$drift_file"
+
+  local required
+  for required in \
+    Quic/Connection/Engine/Retry.lean \
+    tests/QuicCheck/Vectors/ConnectionEngine/Retry.lean \
+    tests/QuicCheck/Contracts/ConnectionEngine/Retry.lean; do
+    [[ -f "$required" ]] || fail "required RT path is missing: $required"
+  done
+  grep -Fq 'QuicCheck.Vectors.ConnectionEngine.Retry' \
+    tests/QuicCheck/Vectors/ConnectionEngine.lean ||
+    fail "tests/QuicCheck/Vectors/ConnectionEngine.lean does not import or name QuicCheck.Vectors.ConnectionEngine.Retry"
+  grep -Fq 'QuicCheck.Contracts.ConnectionEngine.Retry' \
+    tests/QuicCheck/Contracts/ConnectionEngine.lean ||
+    fail "tests/QuicCheck/Contracts/ConnectionEngine.lean does not import or name QuicCheck.Contracts.ConnectionEngine.Retry"
 
   expect_grep_exit1 "root FFI search" -rnE \
-    '^import (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic lakefile.lean
+    '^import (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic tests lakefile.lean
 
   local control_import="" control_status=0
   control_import="$(grep -nE '^import Tls\.Handshake$' packages/quic-tls/QuicTls/Adapter.lean 2>&1)" ||

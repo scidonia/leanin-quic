@@ -135,7 +135,8 @@ the roadmap gate.
 - **Boundary**: repository gate and root boundary with the interop package present:
   executable/presence of `packages/quic-interop/interop.sh` and
   `packages/quic-interop/lakefile.lean`, root `Quic/`, root `lakefile.lean` content assertions,
-  and root `tests/` against base revision `3d16d1e7fdbabd0e97940c78b7fde31b7bb91793`, the root
+  required RT root path and registry assertions, an approved-path drift check over `Quic/` and
+  `tests/` against base revision `3d16d1e7fdbabd0e97940c78b7fde31b7bb91793`, the root
   FFI-free and dependency-free source searches with same-detector affirmative controls, and the
   roadmap gate command from the `"gate"` entry in `ROADMAP.md`, located by content (root `lake
   build` and `quic-check`, existing package
@@ -154,10 +155,22 @@ the roadmap gate.
   `fixedToolchain := true`, `lean_lib Quic`, `lean_lib QuicCheckSupport`, `lean_exe
   «quic-check» where`, `globs := #[.andSubmodules \`Quic]`, `globs := #[.submodules \`QuicCheck]`,
   `root := \`QuicCheck`, `srcDir := "tests"`, `supportInterpreter := true`, and
-  `extraDepTargets := #[\`QuicCheckSupport]`. `git diff --exit-code
-  3d16d1e7fdbabd0e97940c78b7fde31b7bb91793 -- Quic tests` exits 0 with empty
-  output and `git status --porcelain -- Quic tests` is empty. The root FFI search
-  `grep -rnE '^import (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic lakefile.lean`
+  `extraDepTargets := #[\`QuicCheckSupport]`. Required RT root paths
+  `Quic/Connection/Engine/Retry.lean`, `tests/QuicCheck/Vectors/ConnectionEngine/Retry.lean`,
+  and `tests/QuicCheck/Contracts/ConnectionEngine/Retry.lean` exist as files while
+  `tests/QuicCheck/Vectors/ConnectionEngine.lean` imports or names
+  `QuicCheck.Vectors.ConnectionEngine.Retry` and
+  `tests/QuicCheck/Contracts/ConnectionEngine.lean` imports or names
+  `QuicCheck.Contracts.ConnectionEngine.Retry`; the approved-path drift check collects
+  `git diff --name-only 3d16d1e7fdbabd0e97940c78b7fde31b7bb91793 -- Quic tests` and
+  `git ls-files --others --exclude-standard -- Quic tests` and exits nonzero when any reported
+  path fails the approved root-path shell case globs `Quic/Connection/Engine.lean`,
+  `Quic/Connection/Engine/*`, `Quic/Error.lean`, `Quic/Proof/*`, `tests/QuicCheck/Vectors.lean`,
+  `tests/QuicCheck/Contracts.lean`, `tests/QuicCheck/Vectors/*`, and
+  `tests/QuicCheck/Contracts/*`, while an affirmative control in the same run accepts
+  `Quic/Connection/Engine/Retry.lean` and rejects `Quic/Packet.lean` on probe path strings. The
+  root FFI search
+  `grep -rnE '^import (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic tests lakefile.lean`
   produces no matches with grep exit 1, while in the same run the same import/FFI pattern
   matches `^import Tls\.Handshake$` in `packages/quic-tls/QuicTls/Adapter.lean` and matches a
   temporary probe file containing `@[extern "probe"]`. The root lakefile search `require|
