@@ -15,7 +15,10 @@ namespace QuicDriver
 
 /-- Typed failures reported by the driver. Engine refusals preserve the pure engine's
 `Quic.ConnectionError`, transport failures preserve LeanIn's typed `LeanIn.Net.Error`, and TLS
-refusals preserve `QuicTls.Error`. No error carries a connection ID, token, or identity bytes. -/
+refusals preserve `QuicTls.Error`. `wrongLane` reports an owner-lane data operation invoked
+from another lane or with no lane identity; `turnReentrant` reports a nested turn entry;
+`ownerWakeUnavailable` and `ownerWakeRefused` report a missing, refused, or non-strict owner
+wake route. No error carries a connection ID, token, worker index, or identity bytes. -/
 inductive DriverError where
   | engine (cause : Quic.ConnectionError)
   | transport (cause : LeanIn.Net.Error)
@@ -26,6 +29,10 @@ inductive DriverError where
   | streamStopped (code : Nat)
   | invalidConfiguration (reason : String)
   | endpoint (message : String)
+  | wrongLane
+  | turnReentrant
+  | ownerWakeUnavailable
+  | ownerWakeRefused
 
 namespace DriverError
 
@@ -60,6 +67,10 @@ instance : BEq DriverError where
     | .streamStopped x, .streamStopped y => x == y
     | .invalidConfiguration x, .invalidConfiguration y => x == y
     | .endpoint x, .endpoint y => x == y
+    | .wrongLane, .wrongLane => true
+    | .turnReentrant, .turnReentrant => true
+    | .ownerWakeUnavailable, .ownerWakeUnavailable => true
+    | .ownerWakeRefused, .ownerWakeRefused => true
     | _, _ => false
 
 instance : Repr DriverError where
@@ -74,6 +85,10 @@ instance : Repr DriverError where
     | .streamStopped code => s!"DriverError.streamStopped {code}"
     | .invalidConfiguration reason => s!"DriverError.invalidConfiguration {reprStr reason}"
     | .endpoint message => s!"DriverError.endpoint {reprStr message}"
+    | .wrongLane => "DriverError.wrongLane"
+    | .turnReentrant => "DriverError.turnReentrant"
+    | .ownerWakeUnavailable => "DriverError.ownerWakeUnavailable"
+    | .ownerWakeRefused => "DriverError.ownerWakeRefused"
 
 end DriverError
 

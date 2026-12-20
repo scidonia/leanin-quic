@@ -1,5 +1,6 @@
 import QuicDriver.Types
 import QuicDriver.Bridge
+import QuicDriver.Session
 import LeaninQuic.Endpoint
 import LeaninQuic.Demux
 import LeaninQuic.Driver
@@ -7,26 +8,29 @@ import LeanIn
 import LeanIn.Net.Udp
 
 /-!
-# Owner-lane connection driver loop and opaque handles
+# Server owner-lane loop and opaque handles
 
-The loop runs on the same LeanIn owner lane that opened the endpoint. Each iteration drains queued
-handle commands, advances a due engine deadline, or parks one controlled receive on the endpoint
+The server loop runs on the same LeanIn owner lane that opened its endpoint. Each iteration
+drains queued server commands, advances due engine deadlines, or parks one controlled receive
 with the earliest connection deadline rounded up to a millisecond offset and a fresh stop handle.
 A command enqueued while the receive is parked cancels that stop handle, waking the owner-lane
 receive as `.cancelled`; the loop then drains commands without losing the wakeup. Datagram sends
 and endpoint closes happen only from this owner-lane loop.
 
-The client loop drives one connection over one endpoint; the server loop drives one endpoint with
-a table of connections routed by destination connection ID through `LeaninQuic.Demux`. Each
-connection's native TLS session is managed by its `Bridge.Context` and freed exactly once when the
-connection reaches the closed state or the loop tears it down.
+The client path is delegated to `QuicDriver.Session`, whose owner-lane actor retains one UDP
+receive, parks on its strict owner wake, and runs the deterministic turn seam. The server loop
+drives one endpoint with a table of connections routed by destination connection ID through
+`LeaninQuic.Demux`. Each connection's native TLS session is managed by its `Bridge.Context` and
+freed exactly once when the connection reaches the closed state or the loop tears it down.
 
 `ConnectionHandle`, `ServerHandle`, and `StreamHandle` are opaque: their private implementations
-wrap the shared command and observation state, the bound local address, and one stream's local
-buffer and lifecycle flags, with no public fields, constructor, or eliminator.
+wrap the session or server control, the bound local address, and one stream's local buffer and
+lifecycle flags, with no public fields, constructor, or eliminator.
 -/
 
 namespace QuicDriver
+
+/-! ## Private server-path driver helpers -/
 
 private def liftIO {ε α : Type} (action : IO α) : LeanIn.Task.EAsync ε α :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)
@@ -55,7 +59,7 @@ private def loopFailureWithCloseResult (error : DriverError)
 
 private def sharedPushE :
     LeanIn.Task.EAsync DriverError (LeanIn.Task.Item → BaseIO Unit) :=
-  LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.resumeShared
+  LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
 
 private def awaitResult {α : Type} (join : LeanIn.Task.Join (Except DriverError α)) :
     LeanIn.Task.EAsync DriverError α :=
@@ -75,11 +79,6 @@ private def resolveAll (push : LeanIn.Task.Item → BaseIO Unit)
     (result : Except DriverError Unit) : IO Unit :=
   resolveAllFor push joins result
 
-private def newStopTask : IO (LeanIn.Task.Task Unit) := do
-  let cell ← LeanIn.Task.Join.new
-  let token ← LeanIn.Task.Cancel.new
-  pure (LeanIn.Task.Task.mk cell token)
-
 /-- Preserve engine refusals as typed driver errors; an engine report that the stream is
 absent maps to the driver's closed-stream refusal. -/
 private def mapEngineError : Quic.ConnectionError → DriverError
@@ -93,12 +92,12 @@ private def varintOfCode (code : Nat) : Except DriverError Quic.Varint :=
   | .ok value => .ok value
   | .error error => .error (.engine (.codec error))
 
-private structure StreamLocalState where
+private structure ServerStreamLocalState where
   /-- Bytes written locally and not yet accepted by a flush submission. -/
   buffer : Quic.Bytes := []
   /-- Whether this handle can no longer be used (local close, shutdown, or connection close). -/
   closed : Bool := false
-  /-- Whether this handle was released locally, or its driver loop shut down. -/
+  /-- Whether this handle was closed locally, or its server loop shut down. -/
   localClosed : Bool := false
   /-- Whether the owning connection closed by protocol close, peer close, or idle timeout. -/
   connectionClosed : Bool := false
@@ -109,16 +108,38 @@ private structure StreamLocalState where
   /-- Whether this handle has already delivered the peer's FIN to its caller. -/
   finDelivered : Bool := false
 
-/-- Mutable local state shared by one stream handle and the owner-lane loop. -/
-private structure StreamLocal where
-  state : Std.Mutex StreamLocalState
+namespace ServerStreamLocal
 
-namespace StreamLocal
+private structure Impl where
+  state : Std.Mutex ServerStreamLocalState
 
-private def new : IO StreamLocal := do
-  pure { state := ← Std.Mutex.new ({} : StreamLocalState) }
+private structure Spec where
+  ty : Type
+  ofImpl : Impl → ty
+  toImpl : ty → Impl
 
-private def checkOpen (st : StreamLocalState) : Except DriverError Unit :=
+private def specImpl : Spec where
+  ty := Impl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end ServerStreamLocal
+
+/-- Opaque server-path local stream state. It is file-private; no public constructor, field, or
+eliminator exposes the mutex or state record. -/
+private def ServerStreamLocal : Type := (ServerStreamLocal.spec).ty
+
+namespace ServerStreamLocal
+
+private def ofImpl (impl : Impl) : ServerStreamLocal := (spec).ofImpl impl
+private def toImpl (streamLocal : ServerStreamLocal) : Impl := (spec).toImpl streamLocal
+
+private def new : IO ServerStreamLocal := do
+  pure (ofImpl { state := ← Std.Mutex.new ({} : ServerStreamLocalState) })
+
+private def checkOpen (st : ServerStreamLocalState) : Except DriverError Unit :=
   if st.localClosed then
     .error .handleClosed
   else if st.connectionClosed then
@@ -131,9 +152,9 @@ private def checkOpen (st : StreamLocalState) : Except DriverError Unit :=
         | some code => .error (.streamStopped code)
         | none => .ok ()
 
-private def write (streamLocal : StreamLocal) (bytes : Quic.Bytes) :
+private def write (streamLocal : ServerStreamLocal) (bytes : Quic.Bytes) :
     IO (Except DriverError Unit) :=
-  streamLocal.state.atomically do
+  (toImpl streamLocal).state.atomically do
     let st ← get
     match checkOpen st with
     | .error error => pure (.error error)
@@ -141,9 +162,9 @@ private def write (streamLocal : StreamLocal) (bytes : Quic.Bytes) :
         set { st with buffer := st.buffer ++ bytes }
         pure (.ok ())
 
-private def flushSnapshot (streamLocal : StreamLocal) :
+private def flushSnapshot (streamLocal : ServerStreamLocal) :
     IO (Except DriverError (Option Quic.Bytes)) :=
-  streamLocal.state.atomically do
+  (toImpl streamLocal).state.atomically do
     let st ← get
     match checkOpen st with
     | .error error => pure (.error error)
@@ -151,53 +172,57 @@ private def flushSnapshot (streamLocal : StreamLocal) :
         if st.buffer.isEmpty then pure (.ok none)
         else pure (.ok (some st.buffer))
 
-private def clearFlush (streamLocal : StreamLocal) (data : Quic.Bytes) : IO Unit :=
-  streamLocal.state.atomically do
+private def clearFlush (streamLocal : ServerStreamLocal) (data : Quic.Bytes) : IO Unit :=
+  (toImpl streamLocal).state.atomically do
     let st ← get
     if st.buffer.length >= data.length && st.buffer.take data.length == data then
       set { st with buffer := st.buffer.drop data.length }
     else
       pure ()
 
-private def clearBuffer (streamLocal : StreamLocal) : IO Unit :=
-  streamLocal.state.atomically do
+private def clearBuffer (streamLocal : ServerStreamLocal) : IO Unit :=
+  (toImpl streamLocal).state.atomically do
     modify fun st => { st with buffer := [] }
 
-private def precheck (streamLocal : StreamLocal) : IO (Except DriverError Unit) :=
-  streamLocal.state.atomically do
+private def precheck (streamLocal : ServerStreamLocal) : IO (Except DriverError Unit) :=
+  (toImpl streamLocal).state.atomically do
     pure (checkOpen (← get))
 
-private def close (streamLocal : StreamLocal) : IO Unit :=
-  streamLocal.state.atomically do
+private def close (streamLocal : ServerStreamLocal) : IO Bool :=
+  (toImpl streamLocal).state.atomically do
+    let st ← get
+    if st.closed then pure false
+    else
+      set { st with closed := true, localClosed := true }
+      pure true
+
+private def markClosed (streamLocal : ServerStreamLocal) : IO Unit :=
+  (toImpl streamLocal).state.atomically do
     modify fun st => { st with closed := true, localClosed := true }
 
-private def markClosed (streamLocal : StreamLocal) : IO Unit :=
-  streamLocal.state.atomically do
-    modify fun st => { st with closed := true, localClosed := true }
-
-private def markConnectionClosed (streamLocal : StreamLocal) : IO Unit :=
-  streamLocal.state.atomically do
+private def markConnectionClosed (streamLocal : ServerStreamLocal) : IO Unit :=
+  (toImpl streamLocal).state.atomically do
     modify fun st => { st with closed := true, connectionClosed := true }
 
-private def markReset (streamLocal : StreamLocal) (code : Nat) : IO Unit :=
-  streamLocal.state.atomically do
+private def markReset (streamLocal : ServerStreamLocal) (code : Nat) : IO Unit :=
+  (toImpl streamLocal).state.atomically do
     modify fun st => { st with peerReset := some code }
 
-private def markStopped (streamLocal : StreamLocal) (code : Nat) : IO Unit :=
-  streamLocal.state.atomically do
+private def markStopped (streamLocal : ServerStreamLocal) (code : Nat) : IO Unit :=
+  (toImpl streamLocal).state.atomically do
     modify fun st => { st with peerStopped := some code }
 
-private def markFinDelivered (streamLocal : StreamLocal) : IO Unit :=
-  streamLocal.state.atomically do
+private def markFinDelivered (streamLocal : ServerStreamLocal) : IO Unit :=
+  (toImpl streamLocal).state.atomically do
     modify fun st => { st with finDelivered := true }
 
-private def isClosed (streamLocal : StreamLocal) : IO Bool :=
-  streamLocal.state.atomically do
+private def isClosed (streamLocal : ServerStreamLocal) : IO Bool :=
+  (toImpl streamLocal).state.atomically do
     pure (← get).closed
 
-private def readPrecheck (streamLocal : StreamLocal) :
+private def readPrecheck (streamLocal : ServerStreamLocal) :
     IO (Except DriverError (Option ReadResult)) :=
-  streamLocal.state.atomically do
+  (toImpl streamLocal).state.atomically do
     let st ← get
     if st.localClosed then pure (.error .handleClosed)
     else if st.connectionClosed then pure (.error (.engine .connectionClosed))
@@ -213,7 +238,7 @@ private def readPrecheck (streamLocal : StreamLocal) :
               else
                 pure (.ok none)
 
-end StreamLocal
+end ServerStreamLocal
 
 private structure PendingStreamRead where
   id : Nat
@@ -221,11 +246,11 @@ private structure PendingStreamRead where
   maxBytes : Nat
   reply : LeanIn.Task.Join (Except DriverError ReadResult)
 
-/-- Per-connection stream bookkeeping held by the owner-lane loop: local handle states,
-pending stream accept/read waiters, and received peer reset/stop notifications. -/
+/-- Per-server-connection stream bookkeeping: local handle states, pending stream accept/read
+waiters, and received peer reset/stop notifications. -/
 private structure StreamSideState where
   nextReadId : Nat := 0
-  locals : List (Quic.StreamId × StreamLocal) := []
+  locals : List (Quic.StreamId × ServerStreamLocal) := []
   pendingReads : List PendingStreamRead := []
   pendingAccepts : List (LeanIn.Task.Join (Except DriverError Quic.StreamId)) := []
   resets : List (Quic.StreamId × Nat) := []
@@ -234,7 +259,7 @@ private structure StreamSideState where
 namespace StreamSideState
 
 private def findLocal? (streams : StreamSideState) (sid : Quic.StreamId) :
-    Option StreamLocal :=
+    Option ServerStreamLocal :=
   (streams.locals.find? (fun entry => entry.1 == sid)).map Prod.snd
 
 private def terminal? (streams : StreamSideState) (sid : Quic.StreamId) :
@@ -253,13 +278,13 @@ private def appendCode (entries : List (Quic.StreamId × Nat))
 
 end StreamSideState
 
-/-- Waiter groups failed together when a connection or loop stops. -/
+/-- Waiter groups failed together when a server connection or loop stops. -/
 private structure WaiterGroups where
   unitJoins : List (LeanIn.Task.Join (Except DriverError Unit)) := []
   connectionJoins : List (LeanIn.Task.Join (Except DriverError Nat)) := []
   streamJoins : List (LeanIn.Task.Join (Except DriverError Quic.StreamId)) := []
   readJoins : List (LeanIn.Task.Join (Except DriverError ReadResult)) := []
-  locals : List StreamLocal := []
+  locals : List ServerStreamLocal := []
 
 private def resolveStreamGroups (push : LeanIn.Task.Item → BaseIO Unit)
     (groups : WaiterGroups) (error : DriverError) : IO Unit := do
@@ -312,7 +337,7 @@ private structure ProcessedActions where
   closed? : Option Quic.Connection.Engine.CloseInfo := none
   signals : StreamSignals := {}
 
-private partial def processActionsAux (endpoint : LeaninQuic.Endpoint)
+private partial def processActionsAux (send : Bool) (endpoint : LeaninQuic.Endpoint)
     (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
     (closed? : Option Quic.Connection.Engine.CloseInfo) (signals : StreamSignals)
     (actions : List Quic.Connection.Engine.Action) :
@@ -322,372 +347,61 @@ private partial def processActionsAux (endpoint : LeaninQuic.Endpoint)
   | action :: rest =>
       match action with
       | .sendDatagram bytes =>
-          match driver.peerAddr with
-          | none =>
-              throw (.endpoint "connection has no peer address for sendDatagram")
-          | some target =>
-              let payload := ByteArray.mk bytes.toArray
-              match ← captureNet (endpoint.sendTo payload target) with
-              | .ok () =>
-                  processActionsAux endpoint driver
-                    { counters with
-                        datagramsSent := counters.datagramsSent + 1
-                        bytesSent := counters.bytesSent + bytes.length }
-                    closed? signals rest
-              | .error error => throw (.transport error)
+          if !send then
+            processActionsAux send endpoint driver counters closed? signals rest
+          else
+            match driver.peerAddr with
+            | none =>
+                throw (.endpoint "connection has no peer address for sendDatagram")
+            | some target =>
+                let payload := ByteArray.mk bytes.toArray
+                match ← captureNet (endpoint.sendTo payload target) with
+                | .ok () =>
+                    processActionsAux send endpoint driver
+                      { counters with
+                          datagramsSent := counters.datagramsSent + 1
+                          bytesSent := counters.bytesSent + bytes.length }
+                      closed? signals rest
+                | .error error => throw (.transport error)
       | .connectionClosed info =>
-          processActionsAux endpoint driver counters (some info) signals rest
+          processActionsAux send endpoint driver counters (some info) signals rest
       | .armTimer _ =>
-          processActionsAux endpoint driver counters closed? signals rest
+          processActionsAux send endpoint driver counters closed? signals rest
       | .streamAccepted sid =>
-          processActionsAux endpoint driver counters closed?
+          processActionsAux send endpoint driver counters closed?
             { signals with accepted := signals.accepted ++ [sid] } rest
       | .streamData sid data fin =>
-          processActionsAux endpoint driver counters closed?
+          processActionsAux send endpoint driver counters closed?
             { signals with datas := signals.datas ++ [(sid, data, fin)] } rest
       | .streamReset sid code =>
-          processActionsAux endpoint driver counters closed?
+          processActionsAux send endpoint driver counters closed?
             { signals with resets := signals.resets ++ [(sid, code.value)] } rest
       | .streamStopped sid code =>
-          processActionsAux endpoint driver counters closed?
+          processActionsAux send endpoint driver counters closed?
             { signals with stops := signals.stops ++ [(sid, code.value)] } rest
 
 private def processActions (endpoint : LeaninQuic.Endpoint)
     (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
     (actions : List Quic.Connection.Engine.Action) :
     LeanIn.Task.EAsync DriverError ProcessedActions :=
-  processActionsAux endpoint driver counters none {} actions
+  processActionsAux true endpoint driver counters none {} actions
 
-/-! ## Client control state -/
-
-private inductive Command where
-  | waitEstablished (reply : LeanIn.Task.Join (Except DriverError Unit))
-  | waitClosed (reply : LeanIn.Task.Join (Except DriverError Unit))
-  | closeConnection (application : Bool) (code : Nat) (reason : Quic.Bytes)
-      (reply : LeanIn.Task.Join (Except DriverError Unit))
-  | shutdown (reply : LeanIn.Task.Join (Except DriverError Unit))
-  | openStream (kind : Quic.StreamType)
-      (reply : LeanIn.Task.Join (Except DriverError Quic.StreamId))
-  | acceptStream (reply : LeanIn.Task.Join (Except DriverError Quic.StreamId))
-  | flushStream (sid : Quic.StreamId)
-      (reply : LeanIn.Task.Join (Except DriverError Unit))
-  | finishStream (sid : Quic.StreamId)
-      (reply : LeanIn.Task.Join (Except DriverError Unit))
-  | resetStream (sid : Quic.StreamId) (code : Nat)
-      (reply : LeanIn.Task.Join (Except DriverError Unit))
-  | stopSending (sid : Quic.StreamId) (code : Nat)
-      (reply : LeanIn.Task.Join (Except DriverError Unit))
-  | readStream (sid : Quic.StreamId) (maxBytes : Nat)
-      (reply : LeanIn.Task.Join (Except DriverError ReadResult))
-
-private structure ControlState where
-  commands : List Command := []
-  stop? : Option (LeanIn.Task.Task Unit) := none
-  observation : ConnectionObservation := {}
-  establishedWaiters : List (LeanIn.Task.Join (Except DriverError Unit)) := []
-  closedWaiters : List (LeanIn.Task.Join (Except DriverError Unit)) := []
-  stopped : Bool := false
-  failure : Option DriverError := none
-  streams : StreamSideState := {}
-
-private structure Control where
-  state : Std.Mutex ControlState
-
-private def Control.new : IO Control := do
-  let state ← Std.Mutex.new ({} : ControlState)
-  pure { state := state }
-
-private inductive EnqueueOutcome where
-  | queued (stop? : Option (LeanIn.Task.Task Unit))
-  | stopped (error : DriverError)
-
-private def resolveCommandError (push : LeanIn.Task.Item → BaseIO Unit)
-    (command : Command) (error : DriverError) : IO Unit :=
-  match command with
-  | .waitEstablished reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-  | .waitClosed reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-  | .closeConnection _ _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-  | .shutdown reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-  | .openStream _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-  | .acceptStream reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-  | .flushStream _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-  | .finishStream _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-  | .resetStream _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-  | .stopSending _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-  | .readStream _ _ reply => LeanIn.Task.Join.resolveFirst reply push (.error error)
-
-private def resolveCommandsError (push : LeanIn.Task.Item → BaseIO Unit)
-    (commands : List Command) (error : DriverError) : IO Unit := do
-  for command in commands do
-    resolveCommandError push command error
-
-private def Control.enqueue (control : Control) (command : Command)
-    (push : LeanIn.Task.Item → BaseIO Unit) : IO Unit := do
-  let outcome : EnqueueOutcome ← control.state.atomically do
-    let state ← get
-    if state.stopped then
-      pure (.stopped (state.failure.getD .handleClosed))
+/-- Convert an engine deadline into a millisecond delay rounded up relative to `now`. -/
+private def deadlineOffset (now : Quic.Time) (deadline? : Option Quic.Time) :
+    Option Std.Time.Millisecond.Offset :=
+  deadline?.map fun deadline =>
+    if deadline ≤ now then
+      Std.Time.Millisecond.Offset.ofNat 0
     else
-      let stop? := state.stop?
-      set { state with commands := state.commands ++ [command], stop? := none }
-      pure (.queued stop?)
-  match outcome with
-  | .stopped error => resolveCommandError push command error
-  | .queued stop? =>
-      match stop? with
-      | some stop => LeanIn.Task.Task.cancel stop push ()
-      | none => pure ()
+      let remaining := deadline - now
+      Std.Time.Millisecond.Offset.ofNat ((remaining + 999_999) / 1_000_000)
 
-private def Control.takeCommands (control : Control) : IO (List Command) :=
-  control.state.atomically do
-    let state ← get
-    set { state with commands := [] }
-    pure state.commands
+/-! ## Server control state -/
 
-private def Control.installStop (control : Control) (stop : LeanIn.Task.Task Unit) : IO Bool :=
-  control.state.atomically do
-    let state ← get
-    if state.stopped || !state.commands.isEmpty then pure false
-    else
-      set { state with stop? := some stop }
-      pure true
-
-private def Control.clearStop (control : Control) : IO Unit :=
-  control.state.atomically do
-    modify fun state => { state with stop? := none }
-
-private def Control.setObservation (control : Control)
-    (observation : ConnectionObservation) : IO Unit :=
-  control.state.atomically do
-    modify fun state => { state with observation := observation }
-
-private def Control.publishObservation (control : Control)
-    (observation : ConnectionObservation) :
-    IO (List (LeanIn.Task.Join (Except DriverError Unit))) :=
-  control.state.atomically do
-    let state ← get
-    let established := observation.status == .established
-    let waiters := if established then state.establishedWaiters else []
-    set { state with
-          observation := observation
-          establishedWaiters :=
-            if established then [] else state.establishedWaiters }
-    pure waiters
-
-private inductive WaiterOutcome where
-  | resolved (result : Except DriverError Unit)
-  | parked
-
-private def Control.registerEstablished (control : Control)
-    (reply : LeanIn.Task.Join (Except DriverError Unit)) : IO WaiterOutcome :=
-  control.state.atomically do
-    let state ← get
-    if state.observation.status == .established then
-      pure (.resolved (.ok ()))
-    else if state.stopped then
-      pure (.resolved (.error .handleClosed))
-    else if state.observation.status == .closing ||
-        state.observation.status == .closed then
-      pure (.resolved (.error (.engine .connectionClosed)))
-    else
-      set { state with establishedWaiters := reply :: state.establishedWaiters }
-      pure .parked
-
-private def Control.registerClosed (control : Control)
-    (reply : LeanIn.Task.Join (Except DriverError Unit)) : IO WaiterOutcome :=
-  control.state.atomically do
-    let state ← get
-    if state.observation.status == .closed then
-      pure (.resolved (.ok ()))
-    else if state.stopped then
-      pure (.resolved (.error .handleClosed))
-    else
-      set { state with closedWaiters := reply :: state.closedWaiters }
-      pure .parked
-
-private def Control.takeClosedWaiters (control : Control) :
-    IO (List (LeanIn.Task.Join (Except DriverError Unit))) :=
-  control.state.atomically do
-    let state ← get
-    let waiters := state.closedWaiters
-    set { state with closedWaiters := [] }
-    pure waiters
-
-/-- Take every parked protocol-level waiter on a connection that reached a terminal protocol
-state: established waiters, pending stream accepts, pending stream reads, and the stream handle
-locals that must observe the connection close. The pending lists are cleared. -/
-private def Control.failConnectionWaiters (control : Control) : IO WaiterGroups :=
-  control.state.atomically do
-    let state ← get
-    let streams := state.streams
-    let groups : WaiterGroups :=
-      { unitJoins := state.establishedWaiters
-        streamJoins := streams.pendingAccepts
-        readJoins := streams.pendingReads.map (fun entry => entry.reply)
-        locals := streams.locals.map Prod.snd }
-    set { state with
-          establishedWaiters := []
-          streams := { streams with pendingAccepts := [], pendingReads := [] } }
-    pure groups
-
-private def Control.failAll (control : Control) (error : DriverError) :
-    IO WaiterGroups :=
-  control.state.atomically do
-    let state ← get
-    let mut groups : WaiterGroups := {}
-    groups := { groups with unitJoins := state.establishedWaiters ++ state.closedWaiters }
-    for command in state.commands do
-      match command with
-      | .waitEstablished reply =>
-          groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
-      | .waitClosed reply =>
-          groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
-      | .closeConnection _ _ _ reply =>
-          groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
-      | .shutdown reply =>
-          groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
-      | .openStream _ reply =>
-          groups := { groups with streamJoins := groups.streamJoins ++ [reply] }
-      | .acceptStream reply =>
-          groups := { groups with streamJoins := groups.streamJoins ++ [reply] }
-      | .flushStream _ reply =>
-          groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
-      | .finishStream _ reply =>
-          groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
-      | .resetStream _ _ reply =>
-          groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
-      | .stopSending _ _ reply =>
-          groups := { groups with unitJoins := groups.unitJoins ++ [reply] }
-      | .readStream _ _ reply =>
-          groups := { groups with readJoins := groups.readJoins ++ [reply] }
-    groups := { groups with
-      streamJoins := groups.streamJoins ++ state.streams.pendingAccepts
-      readJoins := groups.readJoins ++
-        state.streams.pendingReads.map (fun entry => entry.reply)
-      locals := state.streams.locals.map Prod.snd }
-    set { state with
-          stopped := true
-          failure := some error
-          commands := []
-          stop? := none
-          establishedWaiters := []
-          closedWaiters := []
-          streams := {} }
-    pure groups
-
-private def Control.registerStreamLocal (control : Control) (sid : Quic.StreamId) :
-    IO StreamLocal := do
-  let streamLocal ← StreamLocal.new
-  let (codes, stopped, connectionClosed) ← control.state.atomically do
-    let state ← get
-    let streams := state.streams
-    set { state with
-          streams := { streams with locals := streams.locals ++ [(sid, streamLocal)] } }
-    pure (streams.terminal? sid, state.stopped,
-      state.observation.status == .closing || state.observation.status == .closed)
-  if stopped then
-    streamLocal.markClosed
-  else if connectionClosed then
-    streamLocal.markConnectionClosed
-  else
-    match codes with
-    | some (.reset code) => streamLocal.markReset code
-    | some (.stopped code) => streamLocal.markStopped code
-    | _ => pure ()
-  pure streamLocal
-
-private def Control.streamTerminal (control : Control) (sid : Quic.StreamId) :
-    IO (Option ReadResult) :=
-  control.state.atomically do
-    let state ← get
-    pure (state.streams.terminal? sid)
-
-private def Control.streamLocal? (control : Control) (sid : Quic.StreamId) :
-    IO (Option StreamLocal) :=
-  control.state.atomically do
-    let state ← get
-    pure (state.streams.findLocal? sid)
-
-private def Control.recordReset (control : Control) (sid : Quic.StreamId) (code : Nat) :
-    IO (Option StreamLocal × List (LeanIn.Task.Join (Except DriverError ReadResult))) :=
-  control.state.atomically do
-    let state ← get
-    let streams := state.streams
-    let reads := streams.pendingReads.filter (fun entry => entry.sid == sid)
-    let remaining := streams.pendingReads.filter (fun entry => entry.sid != sid)
-    set { state with
-      streams := { streams with
-        pendingReads := remaining
-        resets := StreamSideState.appendCode streams.resets sid code } }
-    pure (streams.findLocal? sid, reads.map (fun entry => entry.reply))
-
-private def Control.recordStop (control : Control) (sid : Quic.StreamId) (code : Nat) :
-    IO (Option StreamLocal × List (LeanIn.Task.Join (Except DriverError ReadResult))) :=
-  control.state.atomically do
-    let state ← get
-    let streams := state.streams
-    let reads := streams.pendingReads.filter (fun entry => entry.sid == sid)
-    let remaining := streams.pendingReads.filter (fun entry => entry.sid != sid)
-    set { state with
-      streams := { streams with
-        pendingReads := remaining
-        stops := StreamSideState.appendCode streams.stops sid code } }
-    pure (streams.findLocal? sid, reads.map (fun entry => entry.reply))
-
-private def Control.addPendingRead (control : Control) (sid : Quic.StreamId)
-    (maxBytes : Nat)
-    (reply : LeanIn.Task.Join (Except DriverError ReadResult)) : IO Unit :=
-  control.state.atomically do
-    let state ← get
-    let streams := state.streams
-    let id := streams.nextReadId
-    set { state with
-          streams := { streams with
-            nextReadId := id + 1
-            pendingReads := streams.pendingReads ++
-              [({ id := id, sid := sid, maxBytes := maxBytes, reply := reply } :
-                PendingStreamRead)] } }
-
-private def Control.pendingReadsSnapshot (control : Control) :
-    IO (List PendingStreamRead) :=
-  control.state.atomically do
-    pure (← get).streams.pendingReads
-
-private def Control.removePendingReads (control : Control) (ids : List Nat) : IO Unit :=
-  control.state.atomically do
-    let state ← get
-    let streams := state.streams
-    set { state with
-          streams := { streams with
-            pendingReads :=
-              streams.pendingReads.filter (fun entry => !ids.contains entry.id) } }
-
-private def Control.addPendingAccept (control : Control)
-    (reply : LeanIn.Task.Join (Except DriverError Quic.StreamId)) : IO Unit :=
-  control.state.atomically do
-    let state ← get
-    let streams := state.streams
-    set { state with
-          streams := { streams with
-            pendingAccepts := streams.pendingAccepts ++ [reply] } }
-
-private def Control.pendingAcceptHead? (control : Control) :
-    IO (Option (LeanIn.Task.Join (Except DriverError Quic.StreamId))) :=
-  control.state.atomically do
-    let state ← get
-    match state.streams.pendingAccepts with
-    | [] => pure none
-    | reply :: _ => pure (some reply)
-
-private def Control.dropPendingAccept (control : Control) : IO Unit :=
-  control.state.atomically do
-    let state ← get
-    let streams := state.streams
-    set { state with
-          streams := { streams with
-            pendingAccepts := match streams.pendingAccepts with
-              | [] => []
-              | _ :: rest => rest } }
+private def newStopTask : IO (LeanIn.Task.Task Unit) := do
+  let cell ← LeanIn.Task.Join.new
+  let token ← LeanIn.Task.Cancel.new
+  pure (LeanIn.Task.Task.mk cell token)
 
 /-! ## Server control state -/
 
@@ -766,15 +480,16 @@ private structure ServerControlState where
   failure : Option DriverError := none
 
 private structure ServerControl where
+  ownerLane : OwnerLane
   state : Std.Mutex ServerControlState
 
 private inductive ServerEnqueueOutcome where
   | queued (stop? : Option (LeanIn.Task.Task Unit))
   | stopped (error : DriverError)
 
-private def ServerControl.new : IO ServerControl := do
+private def ServerControl.new (ownerLane : OwnerLane) : IO ServerControl := do
   let state ← Std.Mutex.new ({} : ServerControlState)
-  pure { state := state }
+  pure { ownerLane := ownerLane, state := state }
 
 private def ServerControl.enqueue (control : ServerControl) (command : ServerCommand)
     (push : LeanIn.Task.Item → BaseIO Unit) : IO Unit := do
@@ -985,7 +700,7 @@ private structure ServerDeactivated where
   closedWaiters : List (LeanIn.Task.Join (Except DriverError Unit)) := []
   streamJoins : List (LeanIn.Task.Join (Except DriverError Quic.StreamId)) := []
   readJoins : List (LeanIn.Task.Join (Except DriverError ReadResult)) := []
-  locals : List StreamLocal := []
+  locals : List ServerStreamLocal := []
 
 private def ServerControl.deactivateConnection (control : ServerControl) (connId : Nat) :
     IO ServerDeactivated :=
@@ -1103,8 +818,8 @@ private def ServerControl.failAll (control : ServerControl) (error : DriverError
     pure groups
 
 private def ServerControl.registerStreamLocal (control : ServerControl) (connId : Nat)
-    (sid : Quic.StreamId) : IO (Option StreamLocal) := do
-  let streamLocal ← StreamLocal.new
+    (sid : Quic.StreamId) : IO (Option ServerStreamLocal) := do
+  let streamLocal ← ServerStreamLocal.new
   let result ← control.state.atomically do
     let state ← get
     match state.connections.find? (fun (id, _) => id == connId) with
@@ -1140,7 +855,7 @@ private def ServerControl.streamTerminal (control : ServerControl) (connId : Nat
     | some (_, entry) => pure (entry.streams.terminal? sid)
 
 private def ServerControl.streamLocal? (control : ServerControl) (connId : Nat)
-    (sid : Quic.StreamId) : IO (Option StreamLocal) :=
+    (sid : Quic.StreamId) : IO (Option ServerStreamLocal) :=
   control.state.atomically do
     let state ← get
     match state.connections.find? (fun (id, _) => id == connId) with
@@ -1149,7 +864,7 @@ private def ServerControl.streamLocal? (control : ServerControl) (connId : Nat)
 
 private def ServerControl.recordReset (control : ServerControl) (connId : Nat)
     (sid : Quic.StreamId) (code : Nat) :
-    IO (Option StreamLocal × List (LeanIn.Task.Join (Except DriverError ReadResult))) :=
+    IO (Option ServerStreamLocal × List (LeanIn.Task.Join (Except DriverError ReadResult))) :=
   control.state.atomically do
     let state ← get
     match state.connections.find? (fun (id, _) => id == connId) with
@@ -1168,7 +883,7 @@ private def ServerControl.recordReset (control : ServerControl) (connId : Nat)
 
 private def ServerControl.recordStop (control : ServerControl) (connId : Nat)
     (sid : Quic.StreamId) (code : Nat) :
-    IO (Option StreamLocal × List (LeanIn.Task.Join (Except DriverError ReadResult))) :=
+    IO (Option ServerStreamLocal × List (LeanIn.Task.Join (Except DriverError ReadResult))) :=
   control.state.atomically do
     let state ← get
     match state.connections.find? (fun (id, _) => id == connId) with
@@ -1259,15 +974,18 @@ private def ServerControl.dropPendingAccept (control : ServerControl) (connId : 
 /-! ## Opaque handles -/
 
 private inductive ConnBackend where
-  | client (control : Control)
+  | client (control : ClientControl)
   | server (control : ServerControl) (connId : Nat)
 
 namespace StreamHandle
 
+private inductive StreamBackend where
+  | client (control : ClientControl) (streamLocal : StreamLocal)
+  | server (control : ServerControl) (connId : Nat) (streamLocal : ServerStreamLocal)
+
 private structure Impl where
-  backend : ConnBackend
+  backend : StreamBackend
   id : Quic.StreamId
-  streamLocal : StreamLocal
 
 private structure Spec where
   ty : Type
@@ -1353,606 +1071,6 @@ private def ofImpl (impl : Impl) : ServerHandle := (spec).ofImpl impl
 private def toImpl (handle : ServerHandle) : Impl := (spec).toImpl handle
 
 end ServerHandle
-
-/-! ## Client loop -/
-
-private structure LoopRuntime where
-  crypto : Quic.CryptoPrimitives
-  clock : LeanIn.Runtime.Clock
-  endpoint : LeaninQuic.Endpoint
-  bridge : Bridge.Context
-  control : Control
-
-private def publishObservation (rt : LoopRuntime)
-    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) :
-    LeanIn.Task.EAsync DriverError Unit := do
-  let push ← sharedPushE
-  let waiters ← liftIO (rt.control.publishObservation (observationOf driver counters))
-  liftIO (resolveAll push waiters (.ok ()))
-
-private def failClientConnectionWaiters (rt : LoopRuntime) :
-    LeanIn.Task.EAsync DriverError Unit := do
-  let push ← sharedPushE
-  let groups ← liftIO rt.control.failConnectionWaiters
-  for streamLocal in groups.locals do
-    liftIO (streamLocal.markConnectionClosed)
-  let error : DriverError := .engine .connectionClosed
-  liftIO (resolveStreamGroups push groups error)
-
-private def notifyClientClosed (rt : LoopRuntime) :
-    LeanIn.Task.EAsync DriverError Unit := do
-  let push ← sharedPushE
-  let waiters ← liftIO rt.control.takeClosedWaiters
-  liftIO (resolveAll push waiters (.ok ()))
-
-private def failLoop (rt : LoopRuntime) (error : DriverError) :
-    LeanIn.Task.EAsync DriverError Unit := do
-  let closeResult ← captureNet rt.endpoint.close
-  let reported := loopFailureWithCloseResult error closeResult
-  let push ← sharedPushE
-  let groups ← liftIO (rt.control.failAll reported)
-  for streamLocal in groups.locals do
-    liftIO (streamLocal.markClosed)
-  liftIO (Bridge.freeSession rt.bridge)
-  liftIO (resolveAllGroups push groups reported)
-
-private def applyClientSignals (rt : LoopRuntime) (signals : StreamSignals) :
-    LeanIn.Task.EAsync DriverError Unit := do
-  let push ← sharedPushE
-  for (sid, code) in signals.resets do
-    let (found?, reads) ← liftIO (rt.control.recordReset sid code)
-    match found? with
-    | some streamLocal => liftIO (streamLocal.markReset code)
-    | none => pure ()
-    liftIO (resolveAllFor push reads (.ok (.reset code)))
-  for (sid, code) in signals.stops do
-    let (found?, reads) ← liftIO (rt.control.recordStop sid code)
-    match found? with
-    | some streamLocal => liftIO (streamLocal.markStopped code)
-    | none => pure ()
-    liftIO (resolveAllFor push reads (.ok (.stopped code)))
-
-private def applyClientEffects (rt : LoopRuntime)
-    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
-    (actions : List Quic.Connection.Engine.Action) :
-    LeanIn.Task.EAsync DriverError (Counters × StreamSignals) := do
-  let processed ← processActions rt.endpoint driver counters actions
-  applyClientSignals rt processed.signals
-  publishObservation rt driver processed.counters
-  if processed.closed?.isSome || driver.state.status == .closed then
-    failClientConnectionWaiters rt
-  if driver.state.status == .closed then
-    liftIO (Bridge.freeSession rt.bridge)
-    notifyClientClosed rt
-  pure (processed.counters, processed.signals)
-
-private partial def processCommands (rt : LoopRuntime)
-    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
-    (commands : List Command) :
-    LeanIn.Task.EAsync DriverError (Option (LeaninQuic.DriverState Bridge.Trace × Counters)) := do
-  match commands with
-  | [] => pure (some (driver, counters))
-  | command :: rest =>
-      match command with
-      | .waitEstablished reply =>
-          let push ← sharedPushE
-          match ← liftIO (rt.control.registerEstablished reply) with
-          | .resolved result =>
-              liftIO (LeanIn.Task.Join.resolveFirst reply push result)
-              processCommands rt driver counters rest
-          | .parked =>
-              processCommands rt driver counters rest
-      | .waitClosed reply =>
-          let push ← sharedPushE
-          match ← liftIO (rt.control.registerClosed reply) with
-          | .resolved result =>
-              liftIO (LeanIn.Task.Join.resolveFirst reply push result)
-              processCommands rt driver counters rest
-          | .parked =>
-              processCommands rt driver counters rest
-      | .closeConnection application code reason reply =>
-          let now ← liftIO rt.clock.now
-          let event : Quic.Connection.Engine.Event :=
-            if application then .closeApplication code reason
-            else .close code reason
-          match ← liftIO (Bridge.step rt.bridge rt.crypto now driver.state event) with
-          | .error error =>
-              let push ← sharedPushE
-              match error with
-              | .engine _ =>
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                  processCommands rt driver counters rest
-              | _ =>
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                  liftIO (resolveCommandsError push rest error)
-                  throw error
-          | .ok (state', actions) =>
-              let driver' := driverOf state' driver.peerAddr actions
-              let effectsResult ←
-                try
-                  let result ← applyClientEffects rt driver' counters actions
-                  pure (.ok result : Except DriverError (Counters × StreamSignals))
-                catch error =>
-                  pure (.error (error : DriverError))
-              match effectsResult with
-              | .error error =>
-                  let push ← sharedPushE
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                  liftIO (resolveCommandsError push rest error)
-                  throw error
-              | .ok (counters', _) =>
-                  let push ← sharedPushE
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
-                  processCommands rt driver' counters' rest
-      | .shutdown reply =>
-          let closeResult ← captureNet rt.endpoint.close
-          let push ← sharedPushE
-          let groups ← liftIO (rt.control.failAll .handleClosed)
-          for streamLocal in groups.locals do
-            liftIO (streamLocal.markClosed)
-          liftIO (Bridge.freeSession rt.bridge)
-          liftIO (resolveAllGroups push groups .handleClosed)
-          let result : Except DriverError Unit :=
-            match closeResult with
-            | .ok () => .ok ()
-            | .error error => .error (.transport error)
-          liftIO (LeanIn.Task.Join.resolveFirst reply push result)
-          pure none
-      | .openStream kind reply =>
-          let now ← liftIO rt.clock.now
-          match ← liftIO (Bridge.step rt.bridge rt.crypto now driver.state (.openStream kind)) with
-          | .error error =>
-              let push ← sharedPushE
-              let mapped :=
-                match error with
-                | .engine cause => mapEngineError cause
-                | other => other
-              liftIO (LeanIn.Task.Join.resolveFirst reply push (.error mapped))
-              match error with
-              | .engine _ => processCommands rt driver counters rest
-              | _ =>
-                  liftIO (resolveCommandsError push rest error)
-                  throw error
-          | .ok (state', actions) =>
-              let driver' := driverOf state' driver.peerAddr actions
-              let effectsResult ←
-                try
-                  let result ← applyClientEffects rt driver' counters actions
-                  pure (.ok result : Except DriverError (Counters × StreamSignals))
-                catch error =>
-                  pure (.error (error : DriverError))
-              match effectsResult with
-              | .error error =>
-                  let push ← sharedPushE
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                  liftIO (resolveCommandsError push rest error)
-                  throw error
-              | .ok (counters', signals) =>
-                  let push ← sharedPushE
-                  let result : Except DriverError Quic.StreamId :=
-                    match signals.accepted with
-                    | sid :: _ => .ok sid
-                    | [] => .error (.engine .invalidState)
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push result)
-                  processCommands rt driver' counters' rest
-      | .acceptStream reply =>
-          liftIO (rt.control.addPendingAccept reply)
-          processCommands rt driver counters rest
-      | .flushStream sid reply =>
-          let push ← sharedPushE
-          match ← liftIO (rt.control.streamLocal? sid) with
-          | none =>
-              liftIO (LeanIn.Task.Join.resolveFirst reply push (.error .handleClosed))
-              processCommands rt driver counters rest
-          | some streamLocal =>
-              match ← liftIO streamLocal.flushSnapshot with
-              | .error error =>
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                  processCommands rt driver counters rest
-              | .ok none =>
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
-                  processCommands rt driver counters rest
-              | .ok (some data) =>
-                  let now ← liftIO rt.clock.now
-                  match ← liftIO (Bridge.step rt.bridge rt.crypto now driver.state
-                      (.writeStream sid data false)) with
-                  | .error error =>
-                      let mapped :=
-                        match error with
-                        | .engine cause => mapEngineError cause
-                        | other => other
-                      liftIO (LeanIn.Task.Join.resolveFirst reply push (.error mapped))
-                      match error with
-                      | .engine _ => processCommands rt driver counters rest
-                      | _ =>
-                          liftIO (resolveCommandsError push rest error)
-                          throw error
-                  | .ok (state', actions) =>
-                      let driver' := driverOf state' driver.peerAddr actions
-                      let effectsResult ←
-                        try
-                          let result ← applyClientEffects rt driver' counters actions
-                          pure (.ok result : Except DriverError (Counters × StreamSignals))
-                        catch error =>
-                          pure (.error (error : DriverError))
-                      match effectsResult with
-                      | .error error =>
-                          let push ← sharedPushE
-                          liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                          liftIO (resolveCommandsError push rest error)
-                          throw error
-                      | .ok (counters', _) =>
-                          liftIO (streamLocal.clearFlush data)
-                          liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
-                          processCommands rt driver' counters' rest
-      | .finishStream sid reply =>
-          let push ← sharedPushE
-          match ← liftIO (rt.control.streamLocal? sid) with
-          | none =>
-              liftIO (LeanIn.Task.Join.resolveFirst reply push (.error .handleClosed))
-              processCommands rt driver counters rest
-          | some streamLocal =>
-              match ← liftIO streamLocal.flushSnapshot with
-              | .error error =>
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                  processCommands rt driver counters rest
-              | .ok snapshot =>
-                  let now ← liftIO rt.clock.now
-                  let event : Quic.Connection.Engine.Event :=
-                    match snapshot with
-                    | some data => .writeStream sid data true
-                    | none => .finishStream sid
-                  match ← liftIO (Bridge.step rt.bridge rt.crypto now driver.state event) with
-                  | .error error =>
-                      let mapped :=
-                        match error with
-                        | .engine cause => mapEngineError cause
-                        | other => other
-                      liftIO (LeanIn.Task.Join.resolveFirst reply push (.error mapped))
-                      match error with
-                      | .engine _ => processCommands rt driver counters rest
-                      | _ =>
-                          liftIO (resolveCommandsError push rest error)
-                          throw error
-                  | .ok (state', actions) =>
-                      let driver' := driverOf state' driver.peerAddr actions
-                      let effectsResult ←
-                        try
-                          let result ← applyClientEffects rt driver' counters actions
-                          pure (.ok result : Except DriverError (Counters × StreamSignals))
-                        catch error =>
-                          pure (.error (error : DriverError))
-                      match effectsResult with
-                      | .error error =>
-                          let push ← sharedPushE
-                          liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                          liftIO (resolveCommandsError push rest error)
-                          throw error
-                      | .ok (counters', _) =>
-                          match snapshot with
-                          | some data => liftIO (streamLocal.clearFlush data)
-                          | none => pure ()
-                          liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
-                          processCommands rt driver' counters' rest
-      | .resetStream sid code reply =>
-          let push ← sharedPushE
-          match ← liftIO (rt.control.streamTerminal sid) with
-          | some (.reset peerCode) =>
-              liftIO (LeanIn.Task.Join.resolveFirst reply push (.error (.streamReset peerCode)))
-              processCommands rt driver counters rest
-          | some (.stopped peerCode) =>
-              liftIO (LeanIn.Task.Join.resolveFirst reply push (.error (.streamStopped peerCode)))
-              processCommands rt driver counters rest
-          | _ =>
-              match varintOfCode code with
-              | .error error =>
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                  processCommands rt driver counters rest
-              | .ok varint =>
-                  let now ← liftIO rt.clock.now
-                  match ← liftIO (Bridge.step rt.bridge rt.crypto now driver.state
-                      (.resetStream sid varint)) with
-                  | .error error =>
-                      let mapped :=
-                        match error with
-                        | .engine cause => mapEngineError cause
-                        | other => other
-                      liftIO (LeanIn.Task.Join.resolveFirst reply push (.error mapped))
-                      match error with
-                      | .engine _ => processCommands rt driver counters rest
-                      | _ =>
-                          liftIO (resolveCommandsError push rest error)
-                          throw error
-                  | .ok (state', actions) =>
-                      let driver' := driverOf state' driver.peerAddr actions
-                      let effectsResult ←
-                        try
-                          let result ← applyClientEffects rt driver' counters actions
-                          pure (.ok result : Except DriverError (Counters × StreamSignals))
-                        catch error =>
-                          pure (.error (error : DriverError))
-                      match effectsResult with
-                      | .error error =>
-                          let push ← sharedPushE
-                          liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                          liftIO (resolveCommandsError push rest error)
-                          throw error
-                      | .ok (counters', _) =>
-                          match ← liftIO (rt.control.streamLocal? sid) with
-                          | some streamLocal => liftIO streamLocal.clearBuffer
-                          | none => pure ()
-                          liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
-                          processCommands rt driver' counters' rest
-      | .stopSending sid code reply =>
-          let push ← sharedPushE
-          match ← liftIO (rt.control.streamTerminal sid) with
-          | some (.reset peerCode) =>
-              liftIO (LeanIn.Task.Join.resolveFirst reply push (.error (.streamReset peerCode)))
-              processCommands rt driver counters rest
-          | some (.stopped peerCode) =>
-              liftIO (LeanIn.Task.Join.resolveFirst reply push (.error (.streamStopped peerCode)))
-              processCommands rt driver counters rest
-          | _ =>
-              match varintOfCode code with
-              | .error error =>
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                  processCommands rt driver counters rest
-              | .ok varint =>
-                  let now ← liftIO rt.clock.now
-                  match ← liftIO (Bridge.step rt.bridge rt.crypto now driver.state
-                      (.stopSending sid varint)) with
-                  | .error error =>
-                      let mapped :=
-                        match error with
-                        | .engine cause => mapEngineError cause
-                        | other => other
-                      liftIO (LeanIn.Task.Join.resolveFirst reply push (.error mapped))
-                      match error with
-                      | .engine _ => processCommands rt driver counters rest
-                      | _ =>
-                          liftIO (resolveCommandsError push rest error)
-                          throw error
-                  | .ok (state', actions) =>
-                      let driver' := driverOf state' driver.peerAddr actions
-                      let effectsResult ←
-                        try
-                          let result ← applyClientEffects rt driver' counters actions
-                          pure (.ok result : Except DriverError (Counters × StreamSignals))
-                        catch error =>
-                          pure (.error (error : DriverError))
-                      match effectsResult with
-                      | .error error =>
-                          let push ← sharedPushE
-                          liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                          liftIO (resolveCommandsError push rest error)
-                          throw error
-                      | .ok (counters', _) =>
-                          liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
-                          processCommands rt driver' counters' rest
-      | .readStream sid maxBytes reply =>
-          let now ← liftIO rt.clock.now
-          match ← liftIO (rt.control.streamTerminal sid) with
-          | some result =>
-              let push ← sharedPushE
-              liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok result))
-              processCommands rt driver counters rest
-          | none =>
-              match ← liftIO (Bridge.step rt.bridge rt.crypto now driver.state
-                  (.readStream sid maxBytes)) with
-              | .error error =>
-                  let push ← sharedPushE
-                  let mapped :=
-                    match error with
-                    | .engine cause => mapEngineError cause
-                    | other => other
-                  liftIO (LeanIn.Task.Join.resolveFirst reply push (.error mapped))
-                  match error with
-                  | .engine _ => processCommands rt driver counters rest
-                  | _ =>
-                      liftIO (resolveCommandsError push rest error)
-                      throw error
-              | .ok (state', actions) =>
-                  let driver' := driverOf state' driver.peerAddr actions
-                  let effectsResult ←
-                    try
-                      let result ← applyClientEffects rt driver' counters actions
-                      pure (.ok result : Except DriverError (Counters × StreamSignals))
-                    catch error =>
-                      pure (.error (error : DriverError))
-                  match effectsResult with
-                  | .error error =>
-                      let push ← sharedPushE
-                      liftIO (LeanIn.Task.Join.resolveFirst reply push (.error error))
-                      liftIO (resolveCommandsError push rest error)
-                      throw error
-                  | .ok (counters', signals) =>
-                      match signals.datas.find? (fun entry => entry.1 == sid) with
-                      | some (_, data, fin) =>
-                          if data.length > 0 || fin || maxBytes == 0 then
-                            let push ← sharedPushE
-                            liftIO (LeanIn.Task.Join.resolveFirst reply push
-                              (.ok (.data data fin)))
-                          else
-                            liftIO (rt.control.addPendingRead sid maxBytes reply)
-                      | none =>
-                          liftIO (rt.control.addPendingRead sid maxBytes reply)
-                      processCommands rt driver' counters' rest
-
-/-- Convert an engine deadline into a millisecond delay rounded up relative to `now`. -/
-private def deadlineOffset (now : Quic.Time) (deadline? : Option Quic.Time) :
-    Option Std.Time.Millisecond.Offset :=
-  deadline?.map fun deadline =>
-    if deadline ≤ now then
-      Std.Time.Millisecond.Offset.ofNat 0
-    else
-      let remaining := deadline - now
-      Std.Time.Millisecond.Offset.ofNat ((remaining + 999_999) / 1_000_000)
-
-private partial def retryClientAccepts (rt : LoopRuntime)
-    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time) :
-    LeanIn.Task.EAsync DriverError (LeaninQuic.DriverState Bridge.Trace × Counters) := do
-  match ← liftIO (rt.control.pendingAcceptHead?) with
-  | none => pure (driver, counters)
-  | some reply =>
-      match ← liftIO (Bridge.step rt.bridge rt.crypto now driver.state .acceptStream) with
-      | .error error =>
-          liftIO (rt.control.dropPendingAccept)
-          let push ← sharedPushE
-          let mapped :=
-            match error with
-            | .engine cause => mapEngineError cause
-            | other => other
-          liftIO (LeanIn.Task.Join.resolveFirst reply push (.error mapped))
-          retryClientAccepts rt driver counters now
-      | .ok (state', actions) =>
-          let driver' := driverOf state' driver.peerAddr actions
-          let (counters', signals) ← applyClientEffects rt driver' counters actions
-          match signals.accepted with
-          | sid :: _ =>
-              liftIO (rt.control.dropPendingAccept)
-              let push ← sharedPushE
-              liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok sid))
-              retryClientAccepts rt driver' counters' now
-          | [] => pure (driver, counters)
-
-private partial def retryClientReads (rt : LoopRuntime)
-    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time)
-    (pending : List PendingStreamRead) (resolvedIds : List Nat) :
-    LeanIn.Task.EAsync DriverError
-      (LeaninQuic.DriverState Bridge.Trace × Counters × List Nat) := do
-  match pending with
-  | [] => pure (driver, counters, resolvedIds)
-  | entry :: rest =>
-      match ← liftIO (rt.control.streamTerminal entry.sid) with
-      | some result =>
-          let push ← sharedPushE
-          liftIO (LeanIn.Task.Join.resolveFirst entry.reply push (.ok result))
-          retryClientReads rt driver counters now rest (entry.id :: resolvedIds)
-      | none =>
-          match ← liftIO (Bridge.step rt.bridge rt.crypto now driver.state
-              (.readStream entry.sid entry.maxBytes)) with
-          | .error error =>
-              let push ← sharedPushE
-              let mapped :=
-                match error with
-                | .engine cause => mapEngineError cause
-                | other => other
-              liftIO (LeanIn.Task.Join.resolveFirst entry.reply push (.error mapped))
-              retryClientReads rt driver counters now rest (entry.id :: resolvedIds)
-          | .ok (state', actions) =>
-              let driver' := driverOf state' driver.peerAddr actions
-              let (counters', signals) ← applyClientEffects rt driver' counters actions
-              match signals.datas.find? (fun item => item.1 == entry.sid) with
-              | some (_, data, fin) =>
-                  if data.length > 0 || fin || entry.maxBytes == 0 then
-                    let push ← sharedPushE
-                    liftIO (LeanIn.Task.Join.resolveFirst entry.reply push
-                      (.ok (.data data fin)))
-                    retryClientReads rt driver' counters' now rest (entry.id :: resolvedIds)
-                  else
-                    retryClientReads rt driver counters now rest resolvedIds
-              | none =>
-                  retryClientReads rt driver counters now rest resolvedIds
-
-private def retryClientWaiters (rt : LoopRuntime)
-    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time) :
-    LeanIn.Task.EAsync DriverError (LeaninQuic.DriverState Bridge.Trace × Counters) := do
-  let (driver, counters) ← retryClientAccepts rt driver counters now
-  let pending ← liftIO rt.control.pendingReadsSnapshot
-  let (driver, counters, resolvedIds) ←
-    retryClientReads rt driver counters now pending []
-  if !resolvedIds.isEmpty then
-    liftIO (rt.control.removePendingReads resolvedIds)
-  pure (driver, counters)
-
-mutual
-  private partial def clientLoopRun (rt : LoopRuntime)
-      (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) :
-      LeanIn.Task.EAsync DriverError Unit := do
-    let commands ← liftIO rt.control.takeCommands
-    match ← processCommands rt driver counters commands with
-    | none => pure ()
-    | some (driver, counters) =>
-        let now ← liftIO rt.clock.now
-        let (driver, counters) ← retryClientWaiters rt driver counters now
-        match driver.deadline with
-        | some deadline =>
-            if deadline ≤ now then
-              advanceTimer rt driver counters now
-            else
-              parkOnce rt driver counters (some deadline)
-        | none => parkOnce rt driver counters none
-
-  private partial def advanceTimer (rt : LoopRuntime)
-      (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time) :
-      LeanIn.Task.EAsync DriverError Unit := do
-    match ← liftIO (Bridge.step rt.bridge rt.crypto now driver.state .timerExpired) with
-    | .error error => throw error
-    | .ok (state', actions) =>
-        let driver' := driverOf state' driver.peerAddr actions
-        let (counters', _) ← applyClientEffects rt driver' counters actions
-        clientLoopRun rt driver' counters'
-
-  private partial def parkOnce (rt : LoopRuntime)
-      (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
-      (deadline? : Option Quic.Time) :
-      LeanIn.Task.EAsync DriverError Unit := do
-    let scheduleNow ← liftIO rt.clock.now
-    match deadline? with
-    | some deadline =>
-        if deadline ≤ scheduleNow then
-          clientLoopRun rt driver counters
-        else
-          parkClientReceive rt driver counters scheduleNow deadline?
-    | none => parkClientReceive rt driver counters scheduleNow none
-
-  private partial def parkClientReceive (rt : LoopRuntime)
-      (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) (now : Quic.Time)
-      (deadline? : Option Quic.Time) :
-      LeanIn.Task.EAsync DriverError Unit := do
-    let stop ← liftIO newStopTask
-    let parked ← liftIO (rt.control.installStop stop)
-    if !parked then
-      clientLoopRun rt driver counters
-    else
-      let controls : LeanIn.Net.Udp.RecvFromControls :=
-        { maxSize := 65536, deadline := deadlineOffset now deadline?, stop := some stop }
-      let result ← captureNet (rt.endpoint.recvFromWith? rt.clock controls)
-      liftIO (rt.control.clearStop)
-      match result with
-      | .ok received =>
-          let bytes := received.payload.toList
-          let counters := { counters with
-            datagramsReceived := counters.datagramsReceived + 1
-            bytesReceived := counters.bytesReceived + bytes.length }
-          let observeNow ← liftIO rt.clock.now
-          match ← liftIO (Bridge.step rt.bridge rt.crypto observeNow driver.state
-              (.receiveDatagram bytes)) with
-          | .error error =>
-              match error with
-              | .engine _ =>
-                  publishObservation rt driver counters
-                  clientLoopRun rt driver counters
-              | _ => throw error
-          | .ok (state', actions) =>
-              let driver' := driverOf state' driver.peerAddr actions
-              let (counters', _) ← applyClientEffects rt driver' counters actions
-              clientLoopRun rt driver' counters'
-      | .error .deadline =>
-          let observeNow ← liftIO rt.clock.now
-          advanceTimer rt driver counters observeNow
-      | .error .cancelled => clientLoopRun rt driver counters
-      | .error .closed => throw (.transport .closed)
-      | .error error => throw (.transport error)
-end
-
-private partial def clientLoopWithCatch (rt : LoopRuntime)
-    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) :
-    LeanIn.Task.EAsync DriverError Unit := do
-  try
-    clientLoopRun rt driver counters
-  catch error =>
-    failLoop rt (error : DriverError)
 
 /-! ## Server loop -/
 
@@ -2833,50 +1951,14 @@ private partial def serverLoopWithCatch (rt : ServerLoopRuntime) :
 
 /-! ## Entry points and handle operations -/
 
-def startClientCarrier (config : ClientConfig) :
+def startClientCarrierWithOptions (config : ClientConfig) (options : SessionOptions) :
     LeanIn.Task.EAsync DriverError ConnectionHandle := do
-  if config.engineConfig.role != .client then
-    throw (.invalidConfiguration "client engine config role must be .client")
-  let endpoint ←
-    match ← captureNet (LeanIn.Net.Udp.PinnedClient.«open» config.bindAddr) with
-    | .ok client => pure (LeaninQuic.Endpoint.pinnedClient client)
-    | .error error => throw (.transport error)
-  let address ←
-    try
-      liftIOEndpoint endpoint.localAddr
-    catch error =>
-      let _ ← captureNet endpoint.close
-      throw (error : DriverError)
-  let bridge ← liftIO (Bridge.Context.new config.engineConfig config.credentials)
-  let (state, actions) ←
-    match ← liftIO (Bridge.create bridge config.crypto) with
-    | .ok result => pure result
-    | .error error =>
-        let _ ← captureNet endpoint.close
-        liftIO (Bridge.freeSession bridge)
-        throw error
-  let driver := driverOf state (some config.remoteAddr) actions
-  let control ← liftIO Control.new
-  let rt : LoopRuntime :=
-    { crypto := config.crypto
-      clock := config.clock
-      endpoint := endpoint
-      bridge := bridge
-      control := control }
-  let initial ←
-    try
-      processActions rt.endpoint driver {} actions
-    catch error =>
-      let _ ← captureNet endpoint.close
-      liftIO (Bridge.freeSession bridge)
-      throw (error : DriverError)
-  liftIO (control.setObservation (observationOf driver initial.counters))
-  if driver.state.status == .closed then
-    liftIO (Bridge.freeSession bridge)
-  let handle := ConnectionHandle.ofImpl
-    { backend := .client control, address := address }
-  let _ ← LeanIn.Task.MonadAsync.spawn (clientLoopWithCatch rt driver initial.counters)
-  pure handle
+  let (control, address) ← ClientControl.start config options
+  pure (ConnectionHandle.ofImpl { backend := .client control, address := address })
+
+def startClientCarrier (config : ClientConfig) :
+    LeanIn.Task.EAsync DriverError ConnectionHandle :=
+  startClientCarrierWithOptions config {}
 
 private def validateServerTemplate (config : Quic.Connection.Engine.Config) :
     Except DriverError Unit :=
@@ -2901,6 +1983,10 @@ def startServerCarrier (config : ServerConfig) :
   match validateServerTemplate config.engineConfig with
   | .error error => throw error
   | .ok () => pure ()
+  let lane? ← OwnerLane.ofCurrent?
+  let ownerLane ← match lane? with
+    | some lane => pure lane
+    | none => throw .wrongLane
   let endpoint ←
     match ← captureNet (LeanIn.Net.Udp.PinnedClient.«open» config.bindAddr) with
     | .ok client => pure (LeaninQuic.Endpoint.pinnedClient client)
@@ -2911,7 +1997,7 @@ def startServerCarrier (config : ServerConfig) :
     catch error =>
       let _ ← captureNet endpoint.close
       throw (error : DriverError)
-  let control ← liftIO ServerControl.new
+  let control ← liftIO (ServerControl.new ownerLane)
   let bridges ← liftIO (IO.mkRef ([] : List (Nat × Bridge.Context)))
   let rt : ServerLoopRuntime :=
     { crypto := config.crypto
@@ -2932,12 +2018,18 @@ namespace ConnectionHandle
 def localAddr (handle : ConnectionHandle) : IO Std.Net.SocketAddress :=
   pure (toImpl handle).address
 
-/-- Read-only snapshot of this connection's protocol status and driver counters. -/
+/-- The owner lane this connection's session runs on. -/
+def ownerLane (handle : ConnectionHandle) : IO OwnerLane :=
+  match (toImpl handle).backend with
+  | .client control => ClientControl.ownerLane control
+  | .server control _ => pure control.ownerLane
+
+/-- Read the owner-lane-published snapshot of this connection's protocol status and driver
+counters. Safe to call from any lane or an unpinned task without a control-queue round trip;
+the synchronous `IO` signature is preserved. -/
 def observation (handle : ConnectionHandle) : IO ConnectionObservation :=
   match (toImpl handle).backend with
-  | .client control =>
-      control.state.atomically do
-        pure (← get).observation
+  | .client control => ClientControl.observation control
   | .server control connId =>
       control.state.atomically do
         let state ← get
@@ -2945,20 +2037,37 @@ def observation (handle : ConnectionHandle) : IO ConnectionObservation :=
         | some (_, entry) => pure entry.observation
         | none => pure {}
 
+/-- Read the owner-lane-published turn and carrier counter snapshot for this connection. Safe
+to call from any lane or an unpinned task without a control-queue round trip; the synchronous
+`IO` signature is preserved. -/
+def turnObservation (handle : ConnectionHandle) : IO TurnObservation :=
+  match (toImpl handle).backend with
+  | .client control => ClientControl.turnObservation control
+  | .server _ _ => pure {}
+
+/-- Run one deterministic owner-lane turn over explicit `now` and `events` with no clock read,
+UDP operation, or timer arm. Only client connection handles support this seam. -/
+def step (handle : ConnectionHandle) (now : Quic.Time) (events : List TurnEvent) :
+    LeanIn.Task.EAsync DriverError StepOutput := do
+  match (toImpl handle).backend with
+  | .client control => ClientControl.step control now events
+  | .server _ _ =>
+      throw (.invalidConfiguration
+        "ConnectionHandle.step is only supported for client connection handles")
+
 /-- Wait until the connection's handshake completes and its engine status becomes established.
 Fails with the loop's typed error if the driver stops or a TLS refusal occurs before
 establishment. -/
 def waitEstablished (handle : ConnectionHandle) :
     LeanIn.Task.EAsync DriverError Unit := do
-  let reply ← liftIO
-    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
-  let push ← sharedPushE
   match (toImpl handle).backend with
-  | .client control =>
-      liftIO (control.enqueue (.waitEstablished reply) push)
+  | .client control => ClientControl.waitEstablished control
   | .server control connId =>
+      let reply ← liftIO
+        (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
+      let push ← sharedPushE
       liftIO (control.enqueue (.waitEstablished connId reply) push)
-  awaitResult reply
+      awaitResult reply
 
 /-- Request a transport connection close with error code `code` and `reason`, mapping to the
 engine `close` event. The engine sends its CONNECTION_CLOSE frame when a usable packet space
@@ -2967,15 +2076,14 @@ timer; the returned result is `.ok ()` once the close frame has been emitted or 
 `waitClosed` to await the terminal closed state. -/
 def close (handle : ConnectionHandle) (code : Nat) (reason : Quic.Bytes := []) :
     LeanIn.Task.EAsync DriverError Unit := do
-  let reply ← liftIO
-    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
-  let push ← sharedPushE
   match (toImpl handle).backend with
-  | .client control =>
-      liftIO (control.enqueue (.closeConnection false code reason reply) push)
+  | .client control => ClientControl.close control code reason
   | .server control connId =>
+      let reply ← liftIO
+        (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
+      let push ← sharedPushE
       liftIO (control.enqueue (.closeConnection connId false code reason reply) push)
-  awaitResult reply
+      awaitResult reply
 
 /-- Request an application connection close with application error code `code` and `reason`,
 mapping to the engine `closeApplication` event. The engine requires usable 1-RTT send keys to
@@ -2984,57 +2092,57 @@ and starts the closing drain timer; a refused request leaves the connection unch
 def closeApplication (handle : ConnectionHandle) (code : Nat)
     (reason : Quic.Bytes := []) :
     LeanIn.Task.EAsync DriverError Unit := do
-  let reply ← liftIO
-    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
-  let push ← sharedPushE
   match (toImpl handle).backend with
-  | .client control =>
-      liftIO (control.enqueue (.closeConnection true code reason reply) push)
+  | .client control => ClientControl.closeApplication control code reason
   | .server control connId =>
+      let reply ← liftIO
+        (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
+      let push ← sharedPushE
       liftIO (control.enqueue (.closeConnection connId true code reason reply) push)
-  awaitResult reply
+      awaitResult reply
 
 /-- Wait until this connection's engine status reaches the terminal closed state: after a local
 close's closing drain deadline expires, or immediately after a peer close frame or idle timeout
 closes the connection. Fails with the loop's typed error if the driver stops first. -/
 def waitClosed (handle : ConnectionHandle) : LeanIn.Task.EAsync DriverError Unit := do
-  let reply ← liftIO
-    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
-  let push ← sharedPushE
   match (toImpl handle).backend with
-  | .client control =>
-      liftIO (control.enqueue (.waitClosed reply) push)
+  | .client control => ClientControl.waitClosed control
   | .server control connId =>
+      let reply ← liftIO
+        (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
+      let push ← sharedPushE
       liftIO (control.enqueue (.waitClosed connId reply) push)
-  awaitResult reply
+      awaitResult reply
 
 /-- Stop the driver loop and close its endpoint, waiting for the loop to finish. On a client
-connection this stops the client loop; on a server-accepted connection it removes that
-connection from the server loop without closing the shared endpoint. Pending waiters fail with
-`handleClosed`. -/
+connection, concurrent and repeated shutdown callers share one owner-lane teardown (endpoint
+close, native TLS session free, waiter failure, and wake retirement) exactly once, wait for it
+to complete before settling, and observe its outcome: `.ok ()` on success, or the typed failure
+preserved when endpoint close or loop failure fails teardown; no caller returns `.ok ()` before
+teardown completes. On a server-accepted connection it removes that connection from the server
+loop without closing the shared endpoint. Pending client waiters fail with `handleClosed`. -/
 def shutdown (handle : ConnectionHandle) : LeanIn.Task.EAsync DriverError Unit := do
-  let reply ← liftIO
-    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
-  let push ← sharedPushE
   match (toImpl handle).backend with
-  | .client control =>
-      liftIO (control.enqueue (.shutdown reply) push)
+  | .client control => ClientControl.shutdown control
   | .server control connId =>
+      let reply ← liftIO
+        (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
+      let push ← sharedPushE
       liftIO (control.enqueue (.stopConnection connId reply) push)
-  awaitResult reply
+      awaitResult reply
 
 private def makeStreamHandle (backend : ConnBackend) (sid : Quic.StreamId) :
     LeanIn.Task.EAsync DriverError StreamHandle := do
   match backend with
   | .client control =>
-      let streamLocal ← liftIO (control.registerStreamLocal sid)
+      let streamLocal ← liftIO (ClientControl.registerStreamLocal control sid)
       pure (StreamHandle.ofImpl
-        { backend := backend, id := sid, streamLocal := streamLocal })
+        { backend := .client control streamLocal, id := sid })
   | .server control connId =>
       match ← liftIO (control.registerStreamLocal connId sid) with
       | some streamLocal =>
           pure (StreamHandle.ofImpl
-            { backend := backend, id := sid, streamLocal := streamLocal })
+            { backend := .server control connId streamLocal, id := sid })
       | none => throw .handleClosed
 
 /-- Open a locally initiated stream of `kind` on this connection. Returns an opaque stream
@@ -3042,32 +2150,30 @@ handle once the engine accepts the stream open; an engine refusal (such as exhau
 `MAX_STREAMS` credit) is returned as a typed `DriverError.engine`. -/
 def openStream (handle : ConnectionHandle) (kind : Quic.StreamType) :
     LeanIn.Task.EAsync DriverError StreamHandle := do
-  let reply ← liftIO
-    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Quic.StreamId)))
-  let push ← sharedPushE
   let impl := toImpl handle
-  match impl.backend with
-  | .client control =>
-      liftIO (control.enqueue (.openStream kind reply) push)
-  | .server control connId =>
-      liftIO (control.enqueue (.openStream connId kind reply) push)
-  let sid ← awaitResult reply
+  let sid ← match impl.backend with
+    | .client control => ClientControl.openStream control kind
+    | .server control connId =>
+        let reply ← liftIO
+          (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Quic.StreamId)))
+        let push ← sharedPushE
+        liftIO (control.enqueue (.openStream connId kind reply) push)
+        awaitResult reply
   makeStreamHandle impl.backend sid
 
 /-- Accept the next peer-initiated stream on this connection. Waits until the peer opens a
 stream; returns an opaque stream handle for the accepted stream. -/
 def acceptStream (handle : ConnectionHandle) :
     LeanIn.Task.EAsync DriverError StreamHandle := do
-  let reply ← liftIO
-    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Quic.StreamId)))
-  let push ← sharedPushE
   let impl := toImpl handle
-  match impl.backend with
-  | .client control =>
-      liftIO (control.enqueue (.acceptStream reply) push)
-  | .server control connId =>
-      liftIO (control.enqueue (.acceptStream connId reply) push)
-  let sid ← awaitResult reply
+  let sid ← match impl.backend with
+    | .client control => ClientControl.acceptStream control
+    | .server control connId =>
+        let reply ← liftIO
+          (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Quic.StreamId)))
+        let push ← sharedPushE
+        liftIO (control.enqueue (.acceptStream connId reply) push)
+        awaitResult reply
   makeStreamHandle impl.backend sid
 
 end ConnectionHandle
@@ -3084,16 +2190,22 @@ def kind (handle : StreamHandle) : Quic.StreamType :=
 
 /-- Whether this local stream handle has been closed. -/
 def closed (handle : StreamHandle) : IO Bool :=
-  (toImpl handle).streamLocal.isClosed
+  match (toImpl handle).backend with
+  | .client control streamLocal => ClientControl.streamClosed control streamLocal
+  | .server _ _ streamLocal => streamLocal.isClosed
 
 /-- Buffer bytes for later submission on this stream. Nothing is sent to the engine or the
 network until `flush`; the buffer is local to the handle. Refuses a locally closed handle, an
 owning connection that closed, or a peer reset/stop notification with its typed error code. -/
 def write (handle : StreamHandle) (bytes : Quic.Bytes) :
     LeanIn.Task.EAsync DriverError Unit := do
-  match ← liftIO ((toImpl handle).streamLocal.write bytes) with
-  | .ok () => pure ()
-  | .error error => throw error
+  let impl := toImpl handle
+  match impl.backend with
+  | .client control streamLocal => ClientControl.writeStream control streamLocal bytes
+  | .server _ _ streamLocal =>
+      match ← liftIO (streamLocal.write bytes) with
+      | .ok () => pure ()
+      | .error error => throw error
 
 /-- Submit the buffered bytes with an engine `writeStream` (`fin = false`) event and clear the
 submitted prefix only when the engine accepts it. The owner-lane loop takes the buffer snapshot
@@ -3103,18 +2215,17 @@ buffer intact so the caller may retry. Refuses a locally closed handle, a closed
 or a peer reset/stop notification with its typed error code. -/
 def flush (handle : StreamHandle) : LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl handle
-  match ← liftIO impl.streamLocal.precheck with
-  | .error error => throw error
-  | .ok () =>
-      let reply ← liftIO
-        (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
-      let push ← sharedPushE
-      match impl.backend with
-      | .client control =>
-          liftIO (control.enqueue (.flushStream impl.id reply) push)
-      | .server control connId =>
+  match impl.backend with
+  | .client control streamLocal => ClientControl.flushStream control impl.id streamLocal
+  | .server control connId streamLocal =>
+      match ← liftIO streamLocal.precheck with
+      | .error error => throw error
+      | .ok () =>
+          let reply ← liftIO
+            (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
+          let push ← sharedPushE
           liftIO (control.enqueue (.flushStream connId impl.id reply) push)
-      awaitResult reply
+          awaitResult reply
 
 /-- Finish this stream's sending half. The owner-lane loop snapshots the current local buffer
 when it processes the queued command: a non-empty buffer is submitted with FIN in one engine
@@ -3124,18 +2235,17 @@ connection, or a peer reset/stop notification with its typed error code. A refus
 leaves the buffer intact so the caller may retry. -/
 def finish (handle : StreamHandle) : LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl handle
-  match ← liftIO impl.streamLocal.precheck with
-  | .error error => throw error
-  | .ok () =>
-      let reply ← liftIO
-        (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
-      let push ← sharedPushE
-      match impl.backend with
-      | .client control =>
-          liftIO (control.enqueue (.finishStream impl.id reply) push)
-      | .server control connId =>
+  match impl.backend with
+  | .client control streamLocal => ClientControl.finishStream control impl.id streamLocal
+  | .server control connId streamLocal =>
+      match ← liftIO streamLocal.precheck with
+      | .error error => throw error
+      | .ok () =>
+          let reply ← liftIO
+            (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
+          let push ← sharedPushE
           liftIO (control.enqueue (.finishStream connId impl.id reply) push)
-      awaitResult reply
+          awaitResult reply
 
 /-- Reset this stream's sending half with application error code `code`, mapping to the engine
 `resetStream` event. A locally closed handle or peer reset/stop notification refuses before the
@@ -3144,18 +2254,18 @@ Engine refusals, including a repeated reset, are preserved. On an accepted reset
 buffered unsent bytes are discarded; a refused reset leaves them intact. -/
 def reset (handle : StreamHandle) (code : Nat) : LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl handle
-  match ← liftIO impl.streamLocal.precheck with
-  | .error error => throw error
-  | .ok () =>
-      let reply ← liftIO
-        (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
-      let push ← sharedPushE
-      match impl.backend with
-      | .client control =>
-          liftIO (control.enqueue (.resetStream impl.id code reply) push)
-      | .server control connId =>
+  match impl.backend with
+  | .client control streamLocal =>
+      ClientControl.resetStream control impl.id streamLocal code
+  | .server control connId streamLocal =>
+      match ← liftIO streamLocal.precheck with
+      | .error error => throw error
+      | .ok () =>
+          let reply ← liftIO
+            (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
+          let push ← sharedPushE
           liftIO (control.enqueue (.resetStream connId impl.id code reply) push)
-      awaitResult reply
+          awaitResult reply
 
 /-- Ask the peer to stop sending on this stream by sending `stopSending` with application
 error code `code`, mapping to the engine `stopSending` event. Refuses a locally closed handle,
@@ -3164,18 +2274,18 @@ refusal), or an engine stream refusal. Local buffered bytes are unaffected. -/
 def stopSending (handle : StreamHandle) (code : Nat) :
     LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl handle
-  match ← liftIO impl.streamLocal.precheck with
-  | .error error => throw error
-  | .ok () =>
-      let reply ← liftIO
-        (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
-      let push ← sharedPushE
-      match impl.backend with
-      | .client control =>
-          liftIO (control.enqueue (.stopSending impl.id code reply) push)
-      | .server control connId =>
+  match impl.backend with
+  | .client control streamLocal =>
+      ClientControl.stopSending control impl.id streamLocal code
+  | .server control connId streamLocal =>
+      match ← liftIO streamLocal.precheck with
+      | .error error => throw error
+      | .ok () =>
+          let reply ← liftIO
+            (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
+          let push ← sharedPushE
           liftIO (control.enqueue (.stopSending connId impl.id code reply) push)
-      awaitResult reply
+          awaitResult reply
 
 /-- Read up to `maxBytes` contiguous bytes from this stream. Waits while no data, FIN, reset, or
 stop-sending outcome is available; a zero-byte bound returns the current engine read result
@@ -3185,29 +2295,34 @@ receive credit frames. -/
 def read (handle : StreamHandle) (maxBytes : Nat) :
     LeanIn.Task.EAsync DriverError ReadResult := do
   let impl := toImpl handle
-  match ← liftIO impl.streamLocal.readPrecheck with
-  | .error error => throw error
-  | .ok (some result) => pure result
-  | .ok none =>
-      let reply ← liftIO
-        (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError ReadResult)))
-      let push ← sharedPushE
-      match impl.backend with
-      | .client control =>
-          liftIO (control.enqueue (.readStream impl.id maxBytes reply) push)
-      | .server control connId =>
+  match impl.backend with
+  | .client control streamLocal =>
+      ClientControl.readStream control impl.id streamLocal maxBytes
+  | .server control connId streamLocal =>
+      match ← liftIO streamLocal.readPrecheck with
+      | .error error => throw error
+      | .ok (some result) => pure result
+      | .ok none =>
+          let reply ← liftIO
+            (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError ReadResult)))
+          let push ← sharedPushE
           liftIO (control.enqueue (.readStream connId impl.id maxBytes reply) push)
-      let result ← awaitResult reply
-      match result with
-      | .data _ true => liftIO impl.streamLocal.markFinDelivered
-      | _ => pure ()
-      pure result
+          let result ← awaitResult reply
+          match result with
+          | .data _ true => liftIO streamLocal.markFinDelivered
+          | _ => pure ()
+          pure result
 
 /-- Release this local handle idempotently. No FIN, RESET_STREAM, or STOP_SENDING frame is
 sent and the engine's stream state is untouched; later operations on the handle refuse with
 `DriverError.handleClosed`. -/
 def close (handle : StreamHandle) : LeanIn.Task.EAsync DriverError Unit := do
-  liftIO ((toImpl handle).streamLocal.close)
+  let impl := toImpl handle
+  match impl.backend with
+  | .client control streamLocal => liftIO (ClientControl.closeStream control streamLocal)
+  | .server _ _ streamLocal =>
+      let _ ← liftIO streamLocal.close
+      pure ()
 
 end StreamHandle
 

@@ -351,5 +351,90 @@ def runScenario (name : String) (program : IOAsync Unit) : IO (Except String Uni
       | some (.error message) => pure (.error s!"{name}: {message}")
       | none => pure (.error s!"{name}: check produced no result")
 
+/-- Run one scenario on a LeanIn carrier executor, passing the created executor to the
+scenario program. -/
+def runScenarioWithExecutor (name : String)
+    (program : LeanIn.Runtime.Executor 256 → IOAsync Unit) : IO (Except String Unit) := do
+  let e : LeanIn.Runtime.Executor 256 ←
+    LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let carriers ← LeanIn.Runtime.startCarriers e 2
+  let done ← Latch.new
+  let resultRef ← IO.mkRef (none : Option (Except String Unit))
+  let runProgram : IOAsync Unit := do
+    try
+      program e
+      liftIO (resultRef.set (some (.ok ())))
+    catch error =>
+      liftIO (resultRef.set (some (.error (toString error))))
+    liftIO done.signal
+  let _ ← LeanIn.Runtime.Spawn.spawnCallerLane e runProgram
+  done.wait
+  let teardown ←
+    try
+      LeanIn.Runtime.Carriers.stop carriers
+      LeanIn.Runtime.Carriers.join carriers
+      pure (none : Option IO.Error)
+    catch error =>
+      pure (some error)
+  match teardown with
+  | some error =>
+      pure (.error s!"{name}: runtime teardown failed: {error}")
+  | none =>
+      match ← resultRef.get with
+      | some (.ok ()) => pure (.ok ())
+      | some (.error message) => pure (.error s!"{name}: {message}")
+      | none => pure (.error s!"{name}: check produced no result")
+
+/-- Spawn one typed driver action on a chosen worker's pinned lane of the scenario executor.
+Refuses loudly when the lane does not admit the item. -/
+def spawnOnLane {α : Type} (e : LeanIn.Runtime.Executor 256) (worker : Nat)
+    (action : LeanIn.Task.EAsync DriverError α) :
+    IOAsync (LeanIn.Task.Task (Except IO.Error (Except DriverError α))) := do
+  let cell ← liftIO (LeanIn.Task.Join.new :
+    IO (LeanIn.Task.Join (Except IO.Error (Except DriverError α))))
+  let cancel ← liftIO LeanIn.Task.Cancel.new
+  let wrapped : LeanIn.Task.Async (Except IO.Error (Except DriverError α)) :=
+    ⟨fun k ctx => do
+      try
+        action.step (fun value ctx' => k (.ok value) ctx') ctx
+      catch error =>
+        k (.error error) ctx⟩
+  let item := LeanIn.Task.Item.ofIndexed (some cancel)
+    (LeanIn.Runtime.fired cancel e wrapped
+      (fun value ctx => LeanIn.Task.settleCompleted ⟨cell, cancel⟩ ctx.resume value))
+  match ← liftIO (LeanIn.Sched.Executor.tryPushPinnedRaw e worker
+      (LeanIn.Task.Item.sendable item).val) with
+  | .accepted => pure ⟨cell, cancel⟩
+  | .refused => throw (.userError s!"spawnOnLane: worker {worker} refused the item")
+
+/-- Spawn one typed driver action on a task whose context is ownerless (`Task.Ctx.unbound`: no
+executor token, owner wake, worker identity, or owner lane) and whose result returns to the
+scenario owner lane. The root item enters through the executor's shared route so any carrier can
+take it; its continuations retain the ownerless context. Result delivery tries worker 0's pinned
+lane; if that lane refuses admission the result is injected through the executor's shared route
+instead, so a completion is not silently dropped and an admitted carrier's drain can deliver it. -/
+def spawnUnpinned {α : Type} (e : LeanIn.Runtime.Executor 256)
+    (action : LeanIn.Task.EAsync DriverError α) :
+    IOAsync (LeanIn.Task.Task (Except IO.Error (Except DriverError α))) := do
+  let cell ← liftIO (LeanIn.Task.Join.new :
+    IO (LeanIn.Task.Join (Except IO.Error (Except DriverError α))))
+  let cancel ← liftIO LeanIn.Task.Cancel.new
+  let shared := LeanIn.Runtime.sharedPush e
+  let ownerPush : LeanIn.Task.Item → BaseIO Unit := fun it => do
+    match ← LeanIn.Sched.Executor.tryPushPinnedRaw e 0 (LeanIn.Task.Item.sendable it).val with
+    | .accepted => pure ()
+    | .refused => LeanIn.Runtime.sharedPush e it
+  let rootCtx := LeanIn.Task.Ctx.unbound cancel shared
+  let root := LeanIn.Task.Item.ofIndexed (some cancel) (fun _ => do
+    try
+      action.step
+        (fun value _ctx =>
+          LeanIn.Task.settleCompleted ⟨cell, cancel⟩ ownerPush (.ok value))
+        rootCtx
+    catch error =>
+      LeanIn.Task.settleCompleted ⟨cell, cancel⟩ ownerPush (.error error))
+  let _ ← liftM (shared root)
+  pure ⟨cell, cancel⟩
+
 end Contracts
 end QuicDriverCheck
