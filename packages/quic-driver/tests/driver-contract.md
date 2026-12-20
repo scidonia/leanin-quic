@@ -427,12 +427,12 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   `lean-toolchain` is byte-identical to root `lean-toolchain` and equals
   `leanprover/lean4:v4.35.0`; package `lakefile.lean` sets `fixedToolchain := true` and
   `precompileImports := true`, has exact require lines `require quic from "../.."`,
-  `require «quic-crypto» from "../quic-crypto"`, `require quicLeanin from "../quic-leanin"`,
+  `require «quic-crypto» from "../quic-crypto"`, `require «leanin-quic» from "../leanin-quic"`,
   and `require «quic-tls» from "../quic-tls"`, declares `lean_lib QuicDriver` and
   `lean_exe «quic-driver-check»`, sets `moreLinkArgs := #["-lssl", "-lcrypto", "-luv"]` in
   the executable block, and does not name `openssl` in `moreLinkObjs`;
   `lake-manifest.json` parses with four direct path entries (`quic` `../..`,
-  `«quic-crypto»` `../quic-crypto`, `quicLeanin` `../quic-leanin`, `«quic-tls»`
+  `«quic-crypto»` `../quic-crypto`, `«leanin-quic»` `../leanin-quic`, `«quic-tls»`
   `../quic-tls`, each `inherited: false` and `copy: false`) and exactly three transitive git
   entries `inherited: true` with exact URLs, subdirectories, input revs, and revisions:
   `«sc-crypto-ffi»` (`https://github.com/scidonia/sc-crypto-lean.git`,
@@ -465,10 +465,10 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
 
 - **Actor**: repository verifier invoking
   `bash packages/quic-driver/tests/contract-root-ffi-free.sh` from the repository root.
-- **Boundary**: combined root pure `Quic` package (`Quic/`, root `lakefile.lean`, root
-  `tests/`) and coexisting `packages/quic-driver` package; observed through file search,
-  comparison of root paths against base revision
-  `f008299c0f551cf6ef21d23bfc34255e683d3a21`, and the root `lake build` and `lake exe
+- **Boundary**: combined root pure `Quic` package (`Quic/`, root `lakefile.lean` content,
+  root `tests/`) and coexisting `packages/quic-driver` package; observed through file search,
+  root `lakefile.lean` content assertions, comparison of `Quic/` and `tests/` against base
+  revision `f008299c0f551cf6ef21d23bfc34255e683d3a21`, and the root `lake build` and `lake exe
   quic-check` exit status.
 - **Observable outcome**: the script resolves the repository root from its own path, changes
   to that root, exits nonzero on any mismatch, and prints `ok   FFI1:` only when every check
@@ -481,10 +481,19 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   `import Tls.Handshake` in `packages/quic-tls/QuicTls/Adapter.lean`, find `structure
   Handshake (S : Type) where` at `Quic/Handshake.lean:64`, and match `@[extern` in a
   temporary probe file containing `@[extern "probe"]` created under `mktemp -d` and removed
-  on exit; `git diff --exit-code f008299c0f551cf6ef21d23bfc34255e683d3a21 -- Quic
-  lakefile.lean tests` exits 0 and `git status --porcelain -- Quic lakefile.lean tests` is
-  empty; `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe quic-check'` exits 0
-  and the temporary probe directory is removed on exit.
+  on exit; root `lakefile.lean` names `packages/leanin-quic`, its `packages/<name>` path-token
+  census yields only `packages/leanin-quic` while the same detector reports `packages/probe-pkg`
+  in a temporary probe file created under `mktemp -d` and removed on exit, and `lakefile.lean`
+  still declares `package quic where`, `version := v!"0.1.0"`,
+  `description := "A pure, FFI-free QUIC protocol core for Lean 4; the LeanIn carrier is the separate package leanin-quic."`,
+  `keywords := #["quic", "transport", "leanin"]`, `license := "Apache-2.0"`,
+  `licenseFiles := #["LICENSE", "NOTICE"]`, `fixedToolchain := true`, `lean_lib Quic`,
+  `lean_lib QuicCheckSupport`, `lean_exe «quic-check» where`, `globs := #[.andSubmodules \`Quic]`,
+  `globs := #[.submodules \`QuicCheck]`, `root := \`QuicCheck`, `srcDir := "tests"`,
+  `supportInterpreter := true`, and `extraDepTargets := #[\`QuicCheckSupport]`; `git diff --exit-code
+  f008299c0f551cf6ef21d23bfc34255e683d3a21 -- Quic tests` exits 0 and `git status --porcelain
+  -- Quic tests` is empty; `nix develop "path:$ROOT" -c bash -c 'lake build && lake exe
+  quic-check'` exits 0 and the temporary probe directory is removed on exit.
 - **Focused command**:
   ```bash
   bash packages/quic-driver/tests/contract-root-ffi-free.sh

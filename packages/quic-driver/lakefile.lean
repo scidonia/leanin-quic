@@ -22,7 +22,7 @@ package «quic-driver» where
 
 require quic from "../.."
 require «quic-crypto» from "../quic-crypto"
-require quicLeanin from "../quic-leanin"
+require «leanin-quic» from "../leanin-quic"
 require «quic-tls» from "../quic-tls"
 
 /-- The public driver library, rooted at `QuicDriver`. -/

@@ -134,18 +134,29 @@ the roadmap gate.
   `bash packages/quic-interop/tests/interop-contract.sh --scenario IX5` inside the dev shell.
 - **Boundary**: repository gate and root boundary with the interop package present:
   executable/presence of `packages/quic-interop/interop.sh` and
-  `packages/quic-interop/lakefile.lean`, root `Quic/`, root `lakefile.lean`, and root `tests/`
-  against base revision `3d16d1e7fdbabd0e97940c78b7fde31b7bb91793`, the root FFI-free and
-  dependency-free source searches with same-detector affirmative controls, and the roadmap gate
-  command from the `"gate"` entry in `ROADMAP.md`, located by content (root `lake build` and
-  `quic-check`, existing package
-  `quic-crypto`/`quic-leanin`/`quic-tls`/`quic-driver` builds and checks, and
+  `packages/quic-interop/lakefile.lean`, root `Quic/`, root `lakefile.lean` content assertions,
+  and root `tests/` against base revision `3d16d1e7fdbabd0e97940c78b7fde31b7bb91793`, the root
+  FFI-free and dependency-free source searches with same-detector affirmative controls, and the
+  roadmap gate command from the `"gate"` entry in `ROADMAP.md`, located by content (root `lake
+  build` and `quic-check`, existing package
+  `quic-crypto`/`leanin-quic`/`quic-tls`/`quic-driver` builds and checks, and
   `packages/quic-interop/interop.sh`).
 - **Observable outcome**: the scenario asserts
   `test -x packages/quic-interop/interop.sh` and
-  `test -f packages/quic-interop/lakefile.lean`. `git diff --exit-code
-  3d16d1e7fdbabd0e97940c78b7fde31b7bb91793 -- Quic lakefile.lean tests` exits 0 with empty
-  output and `git status --porcelain -- Quic lakefile.lean tests` is empty. The root FFI search
+  `test -f packages/quic-interop/lakefile.lean`. Root `lakefile.lean` names
+  `packages/leanin-quic`, its `packages/<name>` path-token census yields only
+  `packages/leanin-quic` while the same detector reports `packages/probe-pkg` in a temporary
+  probe file removed on exit, and `lakefile.lean` still declares `package quic where`,
+  `version := v!"0.1.0"`,
+  `description := "A pure, FFI-free QUIC protocol core for Lean 4; the LeanIn carrier is the separate package leanin-quic."`,
+  `keywords := #["quic", "transport", "leanin"]`,
+  `license := "Apache-2.0"`, `licenseFiles := #["LICENSE", "NOTICE"]`,
+  `fixedToolchain := true`, `lean_lib Quic`, `lean_lib QuicCheckSupport`, `lean_exe
+  «quic-check» where`, `globs := #[.andSubmodules \`Quic]`, `globs := #[.submodules \`QuicCheck]`,
+  `root := \`QuicCheck`, `srcDir := "tests"`, `supportInterpreter := true`, and
+  `extraDepTargets := #[\`QuicCheckSupport]`. `git diff --exit-code
+  3d16d1e7fdbabd0e97940c78b7fde31b7bb91793 -- Quic tests` exits 0 with empty
+  output and `git status --porcelain -- Quic tests` is empty. The root FFI search
   `grep -rnE '^import (ScCrypto|LeanIn|Std\.Async|Tls(\.|$))|@\[extern' Quic lakefile.lean`
   produces no matches with grep exit 1, while in the same run the same import/FFI pattern
   matches `^import Tls\.Handshake$` in `packages/quic-tls/QuicTls/Adapter.lean` and matches a

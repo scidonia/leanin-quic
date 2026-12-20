@@ -71,7 +71,7 @@ grep -Eq '^[[:space:]]*precompileImports[[:space:]]*:=[[:space:]]*true[[:space:]
 for require_line in \
   'require quic from "../.."' \
   'require «quic-crypto» from "../quic-crypto"' \
-  'require quicLeanin from "../quic-leanin"' \
+  'require «leanin-quic» from "../leanin-quic"' \
   'require «quic-tls» from "../quic-tls"'; do
   grep -Fxq "$require_line" "$pkg/lakefile.lean" ||
     fail "packages/quic-driver/lakefile.lean does not contain the line $require_line"
@@ -118,7 +118,7 @@ if not isinstance(packages, list):
 path_expected = {
     "quic": "../..",
     "«quic-crypto»": "../quic-crypto",
-    "quicLeanin": "../quic-leanin",
+    "«leanin-quic»": "../leanin-quic",
     "«quic-tls»": "../quic-tls",
 }
 git_expected = {
