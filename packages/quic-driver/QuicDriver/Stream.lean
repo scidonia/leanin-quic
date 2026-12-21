@@ -26,8 +26,10 @@ private def streamLiftIO {ε α : Type} (action : IO α) : LeanIn.Task.EAsync ε
 /-! ## Shared stream-local state -/
 
 private structure StreamLocalState where
-  /-- Bytes written locally and not yet accepted by a flush submission. -/
-  buffer : Quic.Bytes := []
+  /-- Ordered locally written chunks not yet accepted by a flush submission. -/
+  chunks : Array ByteArray := #[]
+  /-- Exact total byte length of `chunks`. -/
+  sendBuffered : Nat := 0
   /-- Whether this handle can no longer be used (local close, shutdown, or connection close). -/
   closed : Bool := false
   /-- Whether this handle was released locally, or its driver loop shut down. -/
@@ -42,6 +44,14 @@ private structure StreamLocalState where
   peerStopped : Option Nat := none
   /-- Whether this handle has already delivered the peer's FIN to its caller. -/
   finDelivered : Bool := false
+  /-- Whether a local `takeData` call has already delivered a pending peer reset. -/
+  resetDelivered : Bool := false
+  /-- Whether a local `takeData` call has already delivered a pending peer stop-sending. -/
+  stoppedDelivered : Bool := false
+  /-- Whether a local `takeData` call has already delivered a pending closed terminal. -/
+  closedDelivered : Bool := false
+  /-- Application error code of a locally sent STOP_SENDING, when recorded. -/
+  stopSendingSent : Option Nat := none
   /-- Whether a local write-half finish has already succeeded on this handle. -/
   finished : Bool := false
   /-- Configured bound on the local unsent write buffer in bytes. -/
@@ -83,6 +93,10 @@ structure StreamLocalView where
   peerReset : Option Nat
   peerStopped : Option Nat
   finDelivered : Bool
+  resetDelivered : Bool
+  stoppedDelivered : Bool
+  closedDelivered : Bool
+  stopSendingSent : Option Nat
   finished : Bool
   deriving Repr, DecidableEq, BEq
 
@@ -102,7 +116,7 @@ def view (streamLocal : StreamLocal) : IO StreamLocalView :=
   (toImpl streamLocal).state.atomically do
     let st ← get
     pure
-      { bufferLength := st.buffer.length
+      { bufferLength := st.sendBuffered
         maxBuffer := st.maxBuffer
         closed := st.closed
         localClosed := st.localClosed
@@ -111,6 +125,10 @@ def view (streamLocal : StreamLocal) : IO StreamLocalView :=
         peerReset := st.peerReset
         peerStopped := st.peerStopped
         finDelivered := st.finDelivered
+        resetDelivered := st.resetDelivered
+        stoppedDelivered := st.stoppedDelivered
+        closedDelivered := st.closedDelivered
+        stopSendingSent := st.stopSendingSent
         finished := st.finished }
 
 /-- Create fresh stream-local state with the configured send-buffer bound. -/
@@ -129,6 +147,34 @@ private def wakeWriters (impl : Impl) : IO Unit := do
 
 private def wakeWritersOf (streamLocal : StreamLocal) : IO Unit :=
   wakeWriters (toImpl streamLocal)
+
+/-- Materialize the ordered chunk queue into one byte list for an engine boundary. -/
+private def materializeChunks (chunks : Array ByteArray) : Quic.Bytes :=
+  (chunks.foldl (fun acc (chunk : ByteArray) => acc ++ chunk.data) (#[] : Array UInt8)).toList
+
+/-- Consume a byte prefix from an ordered chunk list, returning the remaining chunks and the
+number of bytes consumed, or `none` when the chunks do not start with the given prefix. -/
+private partial def consumeChunks (chunks : List ByteArray) (data : List UInt8)
+    (consumed : Nat) : Option (List ByteArray × Nat) :=
+  match data with
+  | [] => some (chunks, consumed)
+  | _ =>
+      match chunks with
+      | [] => none
+      | chunk :: rest =>
+          let chunkBytes := chunk.toList
+          if data.length < chunkBytes.length then
+            if chunkBytes.take data.length == data then
+              let suffix := chunkBytes.drop data.length
+              some (ByteArray.mk suffix.toArray :: rest, consumed + data.length)
+            else
+              none
+          else
+            if chunkBytes == data.take chunkBytes.length then
+              consumeChunks rest (data.drop chunkBytes.length)
+                (consumed + chunkBytes.length)
+            else
+              none
 
 private def checkOpen (st : StreamLocalState) : Except DriverError Unit :=
   if st.localClosed then
@@ -165,8 +211,10 @@ private partial def writeLoop (streamLocal : StreamLocal) (bytes : Quic.Bytes) :
     | .ok () =>
         if bytes.length > st.maxBuffer then
           pure (.failed .sendBufferLimitExceeded)
-        else if st.buffer.length + bytes.length ≤ st.maxBuffer then
-          set { st with buffer := st.buffer ++ bytes }
+        else if st.sendBuffered + bytes.length ≤ st.maxBuffer then
+          set { st with
+                chunks := st.chunks.push (ByteArray.mk bytes.toArray)
+                sendBuffered := st.sendBuffered + bytes.length }
           pure .accepted
         else
           set { st with writers := waiter :: st.writers }
@@ -193,15 +241,20 @@ def flushSnapshot (streamLocal : StreamLocal) :
     match checkOpen st with
     | .error error => pure (.error error)
     | .ok () =>
-        if st.buffer.isEmpty then pure (.ok none)
-        else pure (.ok (some st.buffer))
+        if st.sendBuffered == 0 then pure (.ok none)
+        else pure (.ok (some (materializeChunks st.chunks)))
 
 def clearFlush (streamLocal : StreamLocal) (data : Quic.Bytes) : IO Unit := do
   let impl := toImpl streamLocal
   impl.state.atomically do
     let st ← get
-    if st.buffer.length >= data.length && st.buffer.take data.length == data then
-      set { st with buffer := st.buffer.drop data.length }
+    if st.sendBuffered >= data.length then
+      match consumeChunks st.chunks.toList data 0 with
+      | some (rest, consumed) =>
+          set { st with
+                chunks := rest.toArray
+                sendBuffered := st.sendBuffered - consumed }
+      | none => pure ()
     else
       pure ()
   wakeWriters impl
@@ -209,8 +262,34 @@ def clearFlush (streamLocal : StreamLocal) (data : Quic.Bytes) : IO Unit := do
 def clearBuffer (streamLocal : StreamLocal) : IO Unit := do
   let impl := toImpl streamLocal
   impl.state.atomically do
-    modify fun st => { st with buffer := [] }
+    modify fun st => { st with chunks := #[], sendBuffered := 0 }
   wakeWriters impl
+
+/-- Append owned non-empty chunks to the ordered send queue with no ingress copy. -/
+def appendChunks (streamLocal : StreamLocal) (chunks : Array ByteArray) : IO Unit :=
+  (toImpl streamLocal).state.atomically do
+    let nonEmpty := chunks.filter (fun chunk => chunk.size > 0)
+    let total := nonEmpty.foldl (fun acc chunk => acc + chunk.size) 0
+    modify fun st => { st with
+      chunks := st.chunks ++ nonEmpty
+      sendBuffered := st.sendBuffered + total }
+
+/-- Record that a local STOP_SENDING error code was sent. -/
+def markStopSendingSent (streamLocal : StreamLocal) (code : Nat) : IO Unit :=
+  (toImpl streamLocal).state.atomically do
+    modify fun st => { st with stopSendingSent := some code }
+
+def markResetDelivered (streamLocal : StreamLocal) : IO Unit :=
+  (toImpl streamLocal).state.atomically do
+    modify fun st => { st with resetDelivered := true }
+
+def markStoppedDelivered (streamLocal : StreamLocal) : IO Unit :=
+  (toImpl streamLocal).state.atomically do
+    modify fun st => { st with stoppedDelivered := true }
+
+def markClosedDelivered (streamLocal : StreamLocal) : IO Unit :=
+  (toImpl streamLocal).state.atomically do
+    modify fun st => { st with closedDelivered := true }
 
 def precheck (streamLocal : StreamLocal) : IO (Except DriverError Unit) :=
   (toImpl streamLocal).state.atomically do

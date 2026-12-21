@@ -740,38 +740,44 @@ private def ServerControl.failAll (control : ServerControl) (error : DriverError
     pure groups
 
 private def ServerControl.registerStreamLocal (control : ServerControl) (connId : Nat)
-    (sid : Quic.StreamId) (streamLocal : StreamLocal) : IO Bool := do
+    (sid : Quic.StreamId) (streamLocal : StreamLocal) : IO (Option StreamLocal) := do
   let result ← control.state.atomically do
     let state ← get
     match state.connections.find? (fun (id, _) => id == connId) with
     | none => pure none
     | some (_, entry) =>
         let streams := entry.streams
-        set { state with
-          connections := updateServerStreams connId
-            (fun current => { current with locals := current.locals ++ [(sid, streamLocal)] })
-            state.connections }
+        let registered ←
+          match streams.findLocal? sid with
+          | some existing => pure existing
+          | none =>
+              set { state with
+                connections := updateServerStreams connId
+                  (fun current => { current with
+                    locals := current.locals ++ [(sid, streamLocal)] })
+                  state.connections }
+              pure streamLocal
         let idleTimedOut :=
           match entry.observation.closeInfo with
           | some info => info.source == Quic.Connection.Engine.CloseSource.idleTimeout
           | none => false
-        pure (some (streams.terminal? sid, !entry.active || state.stopped,
+        pure (some (registered, streams.terminal? sid, !entry.active || state.stopped,
           entry.observation.status == .closing || entry.observation.status == .closed,
           idleTimedOut))
   match result with
-  | none => pure false
-  | some (codes, stopped, connectionClosed, idleTimedOut) =>
+  | none => pure none
+  | some (registered, codes, stopped, connectionClosed, idleTimedOut) =>
       if stopped then
-        streamLocal.markClosed
+        registered.markClosed
       else if connectionClosed then
-        if idleTimedOut then streamLocal.markIdleTimeout
-        else streamLocal.markConnectionClosed
+        if idleTimedOut then registered.markIdleTimeout
+        else registered.markConnectionClosed
       else
         match codes with
-        | some (.reset code) => streamLocal.markReset code
-        | some (.stopped code) => streamLocal.markStopped code
+        | some (.reset code) => registered.markReset code
+        | some (.stopped code) => registered.markStopped code
         | _ => pure ()
-      pure true
+      pure (some registered)
 
 private def ServerControl.streamTerminal (control : ServerControl) (connId : Nat)
     (sid : Quic.StreamId) : IO (Option ReadResult) :=
@@ -2209,20 +2215,7 @@ private def serverStopSending (control : ServerControl) (connId : Nat)
 
 private def streamBackendFor (backend : ConnBackend) : StreamBackend :=
   match backend with
-  | .client control =>
-      StreamBackend.make
-        { guard := ClientControl.requireOwnerLane control
-          flush := fun sid streamLocal =>
-            ClientControl.flushStream control sid streamLocal
-          finish := fun sid streamLocal =>
-            ClientControl.finishStream control sid streamLocal
-          reset := fun sid streamLocal code =>
-            ClientControl.resetStream control sid streamLocal code
-          stopSending := fun sid streamLocal code =>
-            ClientControl.stopSending control sid streamLocal code
-          beginRead := fun sid _local maxBytes token reply =>
-            ClientControl.beginRead control sid maxBytes token reply
-          withdrawRead := fun sid token => ClientControl.withdrawRead control sid token }
+  | .client control => ClientControl.streamBackend control
   | .server control connId =>
       StreamBackend.make
         { guard := pure ()
@@ -2274,17 +2267,15 @@ private def makeStreamHandle (backend : ConnBackend) (sid : Quic.StreamId) :
   let streamBackend := streamBackendFor backend
   match backend with
   | .client control =>
-      let streamLocal ← liftIO
-        (StreamLocal.new (ClientControl.maxSendBufferBytes control) push)
-      liftIO (ClientControl.registerStreamLocal control sid streamLocal)
+      let streamLocal ← liftIO (ClientControl.ensureStreamLocal control sid)
       pure (StreamHandle.mkInternal sid streamLocal streamBackend)
   | .server control connId =>
       let streamLocal ← liftIO
         (StreamLocal.new control.maxSendBufferBytes push)
-      if ← liftIO (control.registerStreamLocal connId sid streamLocal) then
-        pure (StreamHandle.mkInternal sid streamLocal streamBackend)
-      else
-        throw .handleClosed
+      match ← liftIO (control.registerStreamLocal connId sid streamLocal) with
+      | some registered =>
+          pure (StreamHandle.mkInternal sid registered streamBackend)
+      | none => throw .handleClosed
 
 /-- Open a locally initiated stream of `kind` on this connection. Returns an opaque stream
 handle once the engine accepts the stream open; before the peer's transport parameters are
