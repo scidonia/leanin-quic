@@ -161,10 +161,20 @@ private def driverOf (state : Quic.Connection.Engine.State Bridge.Trace)
     | none => state.nextDeadline
   { state := state, peerAddr := peerAddr, deadline := deadline }
 
+/-- How engine datagram actions are handled during one transition: send immediately and count
+them (`eager`, the existing pure-hook and command path), append them to the owner-lane
+outbound queue for one coalesced emission pass (`queue`, the live-hook turn), or discard them
+without network effects (`dry`, the deterministic `step` seam). -/
+private inductive SendPolicy where
+  | eager
+  | queue
+  | dry
+
 private structure ProcessedActions where
   counters : Counters
   closed? : Option Quic.Connection.Engine.CloseInfo := none
   signals : StreamSignals := {}
+  datagrams : List Quic.Bytes := []
 
 private partial def processActionsAux (send : Bool) (endpoint : LeaninQuic.Endpoint)
     (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
@@ -220,6 +230,37 @@ private def processActionsDry (endpoint : LeaninQuic.Endpoint)
     (actions : List Quic.Connection.Engine.Action) :
     LeanIn.Task.EAsync DriverError ProcessedActions :=
   processActionsAux false endpoint driver counters none {} actions
+
+/-- Collect one transition's engine actions without sending: datagram payloads are retained in
+order for the turn's coalesced emission pass and stream/close signals are recorded as usual. -/
+private def collectQueuedActions (counters : Counters)
+    (actions : List Quic.Connection.Engine.Action) : ProcessedActions :=
+  let rec go (rest : List Quic.Connection.Engine.Action) (acc : ProcessedActions) :
+      ProcessedActions :=
+    match rest with
+    | [] => acc
+    | action :: tail =>
+        match action with
+        | .sendDatagram bytes =>
+            go tail { acc with datagrams := acc.datagrams ++ [bytes] }
+        | .connectionClosed info =>
+            go tail { acc with closed? := some info }
+        | .armTimer _ => go tail acc
+        | .streamAccepted sid =>
+            go tail { acc with
+              signals := { acc.signals with accepted := acc.signals.accepted ++ [sid] } }
+        | .streamData sid data fin =>
+            go tail { acc with
+              signals := { acc.signals with datas := acc.signals.datas ++ [(sid, data, fin)] } }
+        | .streamReset sid code =>
+            go tail { acc with
+              signals := { acc.signals with
+                resets := acc.signals.resets ++ [(sid, code.value)] } }
+        | .streamStopped sid code =>
+            go tail { acc with
+              signals := { acc.signals with
+                stops := acc.signals.stops ++ [(sid, code.value)] } }
+  go actions { counters := counters }
 
 /-! ## File-private wake and owner-lane arm helpers -/
 
@@ -278,12 +319,14 @@ private def retireWake (attachment : WakeAttachment) : IO Unit :=
   | some registration => LeanIn.Runtime.WakeRegistration.close registration
   | none => pure ()
 
-/-- Deliver one payload-free wake item through the strict owner route, with no mailbox post
-and no wait for a reply. -/
-private def wakeOwnerRoute (attachment : WakeAttachment) : IO Unit := do
-  let item := LeanIn.Task.Item.ofAction (pure ())
-  let _ ← attachment.target.deliver item
-  pure ()
+/-- The strict owner-lane push route carried by the session's wake attachment. -/
+private def ownerPushOf (attachment : WakeAttachment) :
+    LeanIn.Task.Item → BaseIO Unit :=
+  match attachment.target.ownerPush with
+  | some push => fun item => do
+      let _ ← push item
+      pure ()
+  | none => fun _ => pure ()
 
 /-- One owner-lane select arm outcome for the client session actor. -/
 private inductive ClientArm where
@@ -291,6 +334,7 @@ private inductive ClientArm where
   | mailbox (ready : LeanIn.Runtime.LaneHandoff.OwnerReady)
   | deadline
   | deadlineRefused (refusal : LeanIn.Runtime.OwnerArmRefusal)
+  | appWake
 
 /-- A retained owner-lane engine-deadline arm. Its submitted operation runs an absolute
 `SelectArm.deadline` under `Runtime.selectOwner` once and keeps the timer armed across every
@@ -310,6 +354,7 @@ private structure ClientArms where
   mail? : Option (LeanIn.Runtime.Submitted
     LeanIn.Runtime.LaneHandoff.OwnerReady) := none
   deadline? : Option DeadlineArm := none
+  appWake? : Option (LeanIn.Task.Join Unit) := none
 
 /-! ## Session control data -/
 
@@ -364,6 +409,18 @@ private structure SharedState where
   overflowControl : List ControlMsg := []
   overflowData : List DataMsg := []
 
+/-- Per-stream values tracked across live turns to detect engine state changes. -/
+private structure StreamTrack where
+  sid : Quic.StreamId
+  sendCredit : Nat
+  recvAvailable : Nat
+  finSeen : Bool
+  finDelivered : Bool
+  resetCode : Option Nat
+  stopCode : Option Nat
+  closed : Bool
+  deriving Repr, DecidableEq, BEq
+
 private structure CoreState where
   driver : LeaninQuic.DriverState Bridge.Trace
   counters : Counters := {}
@@ -378,6 +435,18 @@ private structure CoreState where
   stepPendingEvents : Nat := 0
   appWakePending : Bool := false
   appDeadline : Option Quic.Time := none
+  pendingDatagrams : List Quic.Bytes := []
+  lastConnSnapshot? : Option ConnectionSnapshot := none
+  trackedStreams : List StreamTrack := []
+  trackedPeerStreams : List (Quic.StreamId × Quic.StreamType) := []
+  readableCursor : Nat := 0
+  liveTurns : Nat := 0
+  liveHookInvocations : Nat := 0
+  hookFailures : Nat := 0
+  lastHookError : Option DriverError := none
+  coalescedEmissions : Nat := 0
+  liveHighEvents : Nat := 0
+  liveHighPackets : Nat := 0
 
 namespace ClientControl
 
@@ -385,6 +454,7 @@ private structure Impl where
   queue : LeanIn.Runtime.LaneHandoff.Mpsc
   ownerLane : OwnerLane
   hook : Option TurnHook
+  liveHook : Option LiveTurnHook
   turnConfig : TurnConfig
   wake : WakeAttachment
   clock : LeanIn.Runtime.Clock
@@ -580,11 +650,11 @@ private def hasOverflow (control : ClientControl) : IO Bool :=
 
 private def stoppingFlag (control : ClientControl) : IO Bool := isStopped control
 
-private def applyClientSignals (control : ClientControl) (signals : StreamSignals) :
-    LeanIn.Task.EAsync DriverError Unit := do
+private def applyClientSignalsIO (control : ClientControl) (signals : StreamSignals) :
+    IO Unit := do
   let impl := toImpl control
   for (sid, code) in signals.resets do
-    let (found?, reads) ← liftIO (impl.core.atomically do
+    let (found?, reads) ← impl.core.atomically do
       let st ← get
       let streams := st.streams
       let reads := streams.pendingReads.filter (fun entry => entry.sid == sid)
@@ -593,14 +663,14 @@ private def applyClientSignals (control : ClientControl) (signals : StreamSignal
             streams := { streams with
               pendingReads := remaining
               resets := StreamSideState.appendCode streams.resets sid code } }
-      pure (streams.findLocal? sid, reads.map (fun entry => entry.reply)))
+      pure (streams.findLocal? sid, reads.map (fun entry => entry.reply))
     match found? with
-    | some streamLocal => liftIO (streamLocal.markReset code)
+    | some streamLocal => streamLocal.markReset code
     | none => pure ()
     for join in reads do
-      liftIO (appendReadResolution control join (.ok (.reset code)))
+      appendReadResolution control join (.ok (.reset code))
   for (sid, code) in signals.stops do
-    let (found?, reads) ← liftIO (impl.core.atomically do
+    let (found?, reads) ← impl.core.atomically do
       let st ← get
       let streams := st.streams
       let reads := streams.pendingReads.filter (fun entry => entry.sid == sid)
@@ -609,18 +679,17 @@ private def applyClientSignals (control : ClientControl) (signals : StreamSignal
             streams := { streams with
               pendingReads := remaining
               stops := StreamSideState.appendCode streams.stops sid code } }
-      pure (streams.findLocal? sid, reads.map (fun entry => entry.reply)))
+      pure (streams.findLocal? sid, reads.map (fun entry => entry.reply))
     match found? with
-    | some streamLocal => liftIO (streamLocal.markStopped code)
+    | some streamLocal => streamLocal.markStopped code
     | none => pure ()
     for join in reads do
-      liftIO (appendReadResolution control join (.ok (.stopped code)))
+      appendReadResolution control join (.ok (.stopped code))
 
-private def publishObservation (control : ClientControl)
-    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) :
-    LeanIn.Task.EAsync DriverError Unit := do
+private def publishObservationIO (control : ClientControl)
+    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters) : IO Unit := do
   let impl := toImpl control
-  let (obs, waiters) ← liftIO (impl.core.atomically do
+  let (obs, waiters) ← impl.core.atomically do
     let st ← get
     let obs := observationOf driver counters (AdmissionQueue.depth st.streams.pendingOpens)
     let established := obs.status == .established
@@ -628,22 +697,22 @@ private def publishObservation (control : ClientControl)
     set { st with
           observation := obs
           establishedWaiters := if established then [] else st.establishedWaiters }
-    pure (obs, ws))
-  liftIO (updateSharedObservation control obs)
+    pure (obs, ws)
+  updateSharedObservation control obs
   for join in waiters do
-    liftIO (appendUnitResolution control join (.ok ()))
+    appendUnitResolution control join (.ok ())
 
 private def refreshObservation (control : ClientControl) :
     LeanIn.Task.EAsync DriverError Unit := do
   let (driver, counters) ← liftIO ((toImpl control).core.atomically do
     let st ← get
     pure (st.driver, st.counters))
-  publishObservation control driver counters
+  liftIO (publishObservationIO control driver counters)
 
-private def failConnectionWaiters (control : ClientControl) (error : DriverError) :
-    LeanIn.Task.EAsync DriverError Unit := do
+private def failConnectionWaitersIO (control : ClientControl) (error : DriverError) :
+    IO Unit := do
   let impl := toImpl control
-  let (groups, locals) ← liftIO (impl.core.atomically do
+  let (groups, locals) ← impl.core.atomically do
     let st ← get
     let streams := st.streams
     let groups : WaiterGroups :=
@@ -657,27 +726,27 @@ private def failConnectionWaiters (control : ClientControl) (error : DriverError
                         pendingAccepts := []
                         pendingReads := []
                         pendingOpens := AdmissionQueue.empty } }
-    pure (groups, groups.locals))
+    pure (groups, groups.locals)
   for streamLocal in locals do
     if error == .idleTimeout then
-      liftIO (streamLocal.markIdleTimeout)
+      streamLocal.markIdleTimeout
     else
-      liftIO (streamLocal.markConnectionClosed)
+      streamLocal.markConnectionClosed
   for join in groups.unitJoins do
-    liftIO (appendUnitResolution control join (.error error))
+    appendUnitResolution control join (.error error)
   for join in groups.streamJoins do
-    liftIO (appendStreamResolution control join (.error error))
+    appendStreamResolution control join (.error error)
   for join in groups.readJoins do
-    liftIO (appendReadResolution control join (.error error))
+    appendReadResolution control join (.error error)
 
-private def notifyClosed (control : ClientControl) : LeanIn.Task.EAsync DriverError Unit := do
-  let waiters ← liftIO ((toImpl control).core.atomically do
+private def notifyClosedIO (control : ClientControl) : IO Unit := do
+  let waiters ← (toImpl control).core.atomically do
     let st ← get
     let ws := st.closedWaiters
     set { st with closedWaiters := [] }
-    pure ws)
+    pure ws
   for join in waiters do
-    liftIO (appendUnitResolution control join (.ok ()))
+    appendUnitResolution control join (.ok ())
 
 private def freeTlsOnce (control : ClientControl) : IO Unit := do
   let impl := toImpl control
@@ -710,25 +779,48 @@ private def retireWakeOnce (control : ClientControl) : IO Unit := do
       pure true
   if should then retireWake impl.wake else pure ()
 
+/-- Apply one transition's processed actions on the owner lane: install the new driver state and
+counters, queue any coalesced datagram payloads, apply stream signals, fail waiters on close,
+publish the observation, and perform terminal close cleanup. -/
+private def finishClientEffectsIO (control : ClientControl)
+    (driver : LeaninQuic.DriverState Bridge.Trace) (processed : ProcessedActions) :
+    IO (Counters × StreamSignals) := do
+  let impl := toImpl control
+  impl.core.atomically do
+    modify fun st => { st with
+      driver := driver
+      counters := processed.counters
+      pendingDatagrams := st.pendingDatagrams ++ processed.datagrams }
+  applyClientSignalsIO control processed.signals
+  if processed.closed?.isSome || driver.state.status == .closed then
+    let cause := connectionCloseError processed.closed? driver.state.closeInfo
+    failConnectionWaitersIO control cause
+  publishObservationIO control driver processed.counters
+  if driver.state.status == .closed then
+    freeTlsOnce control
+    notifyClosedIO control
+  pure (processed.counters, processed.signals)
+
 private def applyClientEffects (control : ClientControl)
     (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
-    (actions : List Quic.Connection.Engine.Action) (performSends : Bool) :
+    (actions : List Quic.Connection.Engine.Action) (policy : SendPolicy) :
     LeanIn.Task.EAsync DriverError (Counters × StreamSignals) := do
   let impl := toImpl control
   let processed ←
-    if performSends then processActions impl.endpoint driver counters actions
-    else processActionsDry impl.endpoint driver counters actions
-  liftIO (impl.core.atomically do
-    modify fun st => { st with driver := driver, counters := processed.counters })
-  applyClientSignals control processed.signals
-  if processed.closed?.isSome || driver.state.status == .closed then
-    let cause := connectionCloseError processed.closed? driver.state.closeInfo
-    failConnectionWaiters control cause
-  publishObservation control driver processed.counters
-  if driver.state.status == .closed then
-    liftIO (freeTlsOnce control)
-    notifyClosed control
-  pure (processed.counters, processed.signals)
+    match policy with
+    | .eager => processActions impl.endpoint driver counters actions
+    | .queue => pure (collectQueuedActions counters actions)
+    | .dry => processActionsDry impl.endpoint driver counters actions
+  liftIO (finishClientEffectsIO control driver processed)
+
+/-- Apply one transition's actions synchronously on the owner lane with datagrams queued for
+the turn's coalesced emission pass. Used by live `TurnContext` operations (`IO` result). -/
+private def applyClientEffectsQueuedIO (control : ClientControl)
+    (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
+    (actions : List Quic.Connection.Engine.Action) :
+    IO (Counters × StreamSignals) := do
+  let processed := collectQueuedActions counters actions
+  finishClientEffectsIO control driver processed
 
 /-! ## Owner-lane arm submission and teardown -/
 
@@ -987,7 +1079,7 @@ private def failLoop (control : ClientControl) (error : DriverError) :
 /-! ## Engine event and command processing -/
 
 private def processPacketEngine (control : ClientControl) (now : Quic.Time)
-    (bytes : Quic.Bytes) (performSends : Bool) (toCurrent : Bool) :
+    (bytes : Quic.Bytes) (policy : SendPolicy) (toCurrent : Bool) :
     LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
   let (driver, counters) ← liftIO (impl.core.atomically do
@@ -1000,16 +1092,16 @@ private def processPacketEngine (control : ClientControl) (now : Quic.Time)
   match ← liftIO (Bridge.step impl.bridge impl.crypto now driver.state (.receiveDatagram bytes)) with
   | .error error =>
       match error with
-      | .engine _ => publishObservation control driver counters
+      | .engine _ => liftIO (publishObservationIO control driver counters)
       | _ => throw error
   | .ok (state', actions) =>
       let driver' := driverOf state' driver.peerAddr actions
-      let (_, signals) ← applyClientEffects control driver' counters actions performSends
+      let (_, signals) ← applyClientEffects control driver' counters actions policy
       liftIO (if toCurrent then recordSignalsCurrent control signals
               else recordSignalsPending control signals)
 
 private def processTimerEngine (control : ClientControl) (now : Quic.Time)
-    (performSends : Bool) (toCurrent : Bool) :
+    (policy : SendPolicy) (toCurrent : Bool) :
     LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
   let (driver, counters) ← liftIO (impl.core.atomically do
@@ -1019,7 +1111,7 @@ private def processTimerEngine (control : ClientControl) (now : Quic.Time)
   | .error error => throw error
   | .ok (state', actions) =>
       let driver' := driverOf state' driver.peerAddr actions
-      let (_, signals) ← applyClientEffects control driver' counters actions performSends
+      let (_, signals) ← applyClientEffects control driver' counters actions policy
       liftIO (if toCurrent then recordSignalsCurrent control signals
               else recordSignalsPending control signals)
 
@@ -1064,7 +1156,7 @@ private def registerClosed (control : ClientControl)
   | none => pure ()
 
 private def handleCloseRequest (control : ClientControl) (now : Quic.Time)
-    (application : Bool) (code : Nat) (reason : Quic.Bytes)
+    (policy : SendPolicy) (application : Bool) (code : Nat) (reason : Quic.Bytes)
     (reply : LeanIn.Task.Join (Except DriverError Unit)) :
     LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
@@ -1087,7 +1179,7 @@ private def handleCloseRequest (control : ClientControl) (now : Quic.Time)
             throw error
     | .ok (state', actions) =>
         let driver' := driverOf state' driver.peerAddr actions
-        let (_, signals) ← applyClientEffects control driver' counters actions true
+        let (_, signals) ← applyClientEffects control driver' counters actions policy
         liftIO (recordSignalsCurrent control signals)
         liftIO (appendUnitResolution control reply (.ok ()))
 
@@ -1105,7 +1197,7 @@ private def enqueuePendingOpen (control : ClientControl) (token : Nat)
     | none => pure false
 
 private def handleDataMsg (control : ClientControl) (now : Quic.Time)
-    (msg : DataMsg) : LeanIn.Task.EAsync DriverError Unit := do
+    (policy : SendPolicy) (msg : DataMsg) : LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
   match msg with
   | .openStream kind token reply =>
@@ -1139,7 +1231,7 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
                 throw error
         | .ok (state', actions) =>
             let driver' := driverOf state' driver.peerAddr actions
-            let (_, signals) ← applyClientEffects control driver' counters actions true
+            let (_, signals) ← applyClientEffects control driver' counters actions policy
             liftIO (recordSignalsCurrent control signals)
             let result : Except DriverError Quic.StreamId :=
               match signals.accepted with
@@ -1186,7 +1278,7 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
                   | _ => throw error
               | .ok (state', actions) =>
                   let driver' := driverOf state' driver.peerAddr actions
-                  let (_, signals) ← applyClientEffects control driver' counters actions true
+                  let (_, signals) ← applyClientEffects control driver' counters actions policy
                   liftIO (recordSignalsCurrent control signals)
                   liftIO (streamLocal.clearFlush data)
                   liftIO (appendUnitResolution control reply (.ok ()))
@@ -1214,7 +1306,7 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
                   | _ => throw error
               | .ok (state', actions) =>
                   let driver' := driverOf state' driver.peerAddr actions
-                  let (_, signals) ← applyClientEffects control driver' counters actions true
+                  let (_, signals) ← applyClientEffects control driver' counters actions policy
                   liftIO (recordSignalsCurrent control signals)
                   match snapshot with
                   | some data => liftIO (streamLocal.clearFlush data)
@@ -1245,7 +1337,7 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
                   | _ => throw error
               | .ok (state', actions) =>
                   let driver' := driverOf state' driver.peerAddr actions
-                  let (_, signals) ← applyClientEffects control driver' counters actions true
+                  let (_, signals) ← applyClientEffects control driver' counters actions policy
                   liftIO (recordSignalsCurrent control signals)
                   match ← liftIO (impl.core.atomically do
                       pure (StreamSideState.findLocal? (← get).streams sid)) with
@@ -1277,7 +1369,7 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
                   | _ => throw error
               | .ok (state', actions) =>
                   let driver' := driverOf state' driver.peerAddr actions
-                  let (_, signals) ← applyClientEffects control driver' counters actions true
+                  let (_, signals) ← applyClientEffects control driver' counters actions policy
                   liftIO (recordSignalsCurrent control signals)
                   liftIO (appendUnitResolution control reply (.ok ()))
   | .readStream sid maxBytes token reply =>
@@ -1300,7 +1392,7 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
               | _ => throw error
           | .ok (state', actions) =>
               let driver' := driverOf state' driver.peerAddr actions
-              let (_, signals) ← applyClientEffects control driver' counters actions true
+              let (_, signals) ← applyClientEffects control driver' counters actions policy
               liftIO (recordSignalsCurrent control signals)
               match signals.datas.find? (fun entry => entry.1 == sid) with
               | some (_, data, fin) =>
@@ -1337,7 +1429,8 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
                 (fun entry => !(entry.sid == sid && entry.token == token)) } })
       liftIO (appendUnitResolution control reply (.ok ()))
 
-private partial def retryClientOpens (control : ClientControl) (now : Quic.Time) :
+private partial def retryClientOpens (control : ClientControl) (now : Quic.Time)
+    (policy : SendPolicy) :
     LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
   let head? ← liftIO (impl.core.atomically do
@@ -1363,7 +1456,7 @@ private partial def retryClientOpens (control : ClientControl) (now : Quic.Time)
               liftIO (appendStreamResolution control entry.reply (.error mapped))
               refreshObservation control
               match error with
-              | .engine _ => retryClientOpens control now
+              | .engine _ => retryClientOpens control now policy
               | _ => throw error
       | .ok (state', actions) =>
           liftIO (impl.core.atomically do
@@ -1371,16 +1464,17 @@ private partial def retryClientOpens (control : ClientControl) (now : Quic.Time)
             set { st with streams := { st.streams with
                   pendingOpens := AdmissionQueue.dropHead st.streams.pendingOpens } })
           let driver' := driverOf state' driver.peerAddr actions
-          let (_, signals) ← applyClientEffects control driver' counters actions true
+          let (_, signals) ← applyClientEffects control driver' counters actions policy
           liftIO (recordSignalsCurrent control signals)
           let result : Except DriverError Quic.StreamId :=
             match signals.accepted with
             | sid :: _ => .ok sid
             | [] => .error (.engine .invalidState)
           liftIO (appendStreamResolution control entry.reply result)
-          retryClientOpens control now
+          retryClientOpens control now policy
 
-private partial def retryClientAccepts (control : ClientControl) (now : Quic.Time) :
+private partial def retryClientAccepts (control : ClientControl) (now : Quic.Time)
+    (policy : SendPolicy) :
     LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
   let head? ← liftIO (impl.core.atomically do
@@ -1405,10 +1499,10 @@ private partial def retryClientAccepts (control : ClientControl) (now : Quic.Tim
                 | _ :: rest => rest } })
           let mapped := match error with | .engine cause => mapEngineError cause | other => other
           liftIO (appendStreamResolution control reply (.error mapped))
-          retryClientAccepts control now
+          retryClientAccepts control now policy
       | .ok (state', actions) =>
           let driver' := driverOf state' driver.peerAddr actions
-          let (_, signals) ← applyClientEffects control driver' counters actions true
+          let (_, signals) ← applyClientEffects control driver' counters actions policy
           liftIO (recordSignalsCurrent control signals)
           match signals.accepted with
           | sid :: _ =>
@@ -1420,11 +1514,11 @@ private partial def retryClientAccepts (control : ClientControl) (now : Quic.Tim
                     | [] => []
                     | _ :: rest => rest } })
               liftIO (appendStreamResolution control reply (.ok sid))
-              retryClientAccepts control now
+              retryClientAccepts control now policy
           | [] => pure ()
 
 private partial def retryClientReads (control : ClientControl) (now : Quic.Time)
-    (pending : List PendingStreamRead) (resolvedIds : List Nat) :
+    (policy : SendPolicy) (pending : List PendingStreamRead) (resolvedIds : List Nat) :
     LeanIn.Task.EAsync DriverError (List Nat) := do
   let impl := toImpl control
   match pending with
@@ -1435,7 +1529,7 @@ private partial def retryClientReads (control : ClientControl) (now : Quic.Time)
       match terminal with
       | some result =>
           liftIO (appendReadResolution control entry.reply (.ok result))
-          retryClientReads control now rest (entry.id :: resolvedIds)
+          retryClientReads control now policy rest (entry.id :: resolvedIds)
       | none =>
           let (driver, counters) ← liftIO (impl.core.atomically do
             let st ← get
@@ -1445,27 +1539,28 @@ private partial def retryClientReads (control : ClientControl) (now : Quic.Time)
           | .error error =>
               let mapped := match error with | .engine cause => mapEngineError cause | other => other
               liftIO (appendReadResolution control entry.reply (.error mapped))
-              retryClientReads control now rest (entry.id :: resolvedIds)
+              retryClientReads control now policy rest (entry.id :: resolvedIds)
           | .ok (state', actions) =>
               let driver' := driverOf state' driver.peerAddr actions
-              let (_, signals) ← applyClientEffects control driver' counters actions true
+              let (_, signals) ← applyClientEffects control driver' counters actions policy
               liftIO (recordSignalsCurrent control signals)
               match signals.datas.find? (fun item => item.1 == entry.sid) with
               | some (_, data, fin) =>
                   if data.length > 0 || fin || entry.maxBytes == 0 then
                     liftIO (appendReadResolution control entry.reply (.ok (.data data fin)))
-                    retryClientReads control now rest (entry.id :: resolvedIds)
+                    retryClientReads control now policy rest (entry.id :: resolvedIds)
                   else
-                    retryClientReads control now rest resolvedIds
+                    retryClientReads control now policy rest resolvedIds
               | none =>
-                  retryClientReads control now rest resolvedIds
+                  retryClientReads control now policy rest resolvedIds
 
-private def retryClientWaiters (control : ClientControl) (now : Quic.Time) :
+private def retryClientWaiters (control : ClientControl) (now : Quic.Time)
+    (policy : SendPolicy) :
     LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
-  retryClientAccepts control now
+  retryClientAccepts control now policy
   let pending ← liftIO (impl.core.atomically do pure (← get).streams.pendingReads)
-  let resolvedIds ← retryClientReads control now pending []
+  let resolvedIds ← retryClientReads control now policy pending []
   if !resolvedIds.isEmpty then
     liftIO (impl.core.atomically do
       let st ← get
@@ -1499,7 +1594,7 @@ private def turnDeferCause (error : DriverError) : Option DeferCause :=
   | _ => none
 
 private def liveApplyAction (control : ClientControl) (now : Quic.Time)
-    (performSends : Bool) (action : TurnAction) :
+    (policy : SendPolicy) (action : TurnAction) :
     LeanIn.Task.EAsync DriverError TurnApplication := do
   let impl := toImpl control
   let (driver, counters) ← liftIO (impl.core.atomically do
@@ -1516,7 +1611,7 @@ private def liveApplyAction (control : ClientControl) (now : Quic.Time)
         | none => throw error
     | .ok (state', actions) =>
         let driver' := driverOf state' driver.peerAddr actions
-        let (_, signals) ← applyClientEffects control driver' counters actions performSends
+        let (_, signals) ← applyClientEffects control driver' counters actions policy
         liftIO (recordSignalsPending control signals)
         after
         pure (.applied actions)
@@ -1582,14 +1677,14 @@ private def liveApplyAction (control : ClientControl) (now : Quic.Time)
         applyEvent event
 
 private def runStepWithHook (control : ClientControl) (now : Quic.Time)
-    (events : List TurnEvent) (performSends : Bool) :
+    (events : List TurnEvent) (policy : SendPolicy) :
     LeanIn.Task.EAsync DriverError StepOutput := do
   let impl := toImpl control
   let turnState ← liftIO (impl.core.atomically do pure (← get).turnState)
   let (turnState', out) ←
     stepWith (m := LeanIn.Task.EAsync DriverError) turnState impl.turnConfig impl.hook
       impl.ownerLane now events
-      (fun action => liveApplyAction control now performSends action)
+      (fun action => liveApplyAction control now policy action)
   liftIO (impl.core.atomically do
     modify fun st => { st with
       turnState := turnState'
@@ -1621,26 +1716,626 @@ private def runDeterministicTurn (control : ClientControl) (now : Quic.Time)
     modify fun st => { st with turnEventsAccum := [] })
   for event in events do
     match event with
-    | .packet bytes => processPacketEngine control now bytes false false
-    | .timerExpired _ => processTimerEngine control now false false
+    | .packet bytes => processPacketEngine control now bytes .dry false
+    | .timerExpired _ => processTimerEngine control now .dry false
     | _ => pure ()
-  let out ← runStepWithHook control now (pending ++ events) false
+  let out ← runStepWithHook control now (pending ++ events) .dry
   flushResolutions control
   pure out
 
+/-! ## Live turn support: snapshots, change detection, batches, wake, coalesced emission -/
+
+private def tpNat (value : Option Quic.Varint) : Nat :=
+  match value with
+  | some v => v.value
+  | none => 0
+
+private def emptyConnectionSnapshot : ConnectionSnapshot :=
+  { status := .handshaking
+    draining := false
+    closed := false
+    closeInfo := none
+    idleDeadline := none
+    handshakeComplete := false
+    handshakeConfirmed := false
+    peerStreamsKnown := false
+    sendCredit := 0
+    localMaxData := 0
+    peerMaxData := 0
+    localMaxStreamsBidi := 0
+    localMaxStreamsUni := 0
+    peerMaxStreamsBidi := 0
+    peerMaxStreamsUni := 0
+    peerStreamCreditBidi := none
+    peerStreamCreditUni := none
+    availableBidiSlots := 0
+    availableUniSlots := 0
+    pendingStreamOpens := 0 }
+
+private def connectionSnapshotOf (driver : LeaninQuic.DriverState Bridge.Trace)
+    (streams : StreamSideState) : ConnectionSnapshot :=
+  let st := driver.state
+  let tbl := st.streams
+  let localTp := st.config.localTransportParameters
+  let (creditBidi, creditUni) := StreamCore.peerStreamCredits st
+  { status := st.status
+    draining := st.status == .closing
+    closed := st.status == .closed
+    closeInfo := st.closeInfo
+    idleDeadline := st.idleDeadline
+    handshakeComplete := st.handshakeComplete
+    handshakeConfirmed := st.handshakeConfirmed
+    peerStreamsKnown := st.peerTransportParameters.isSome
+    sendCredit := tbl.sendFlow.maxData - tbl.sendFlow.total
+    localMaxData := tpNat localTp.initialMaxData
+    peerMaxData := tbl.sendFlow.maxData
+    localMaxStreamsBidi := tpNat localTp.initialMaxStreamsBidi
+    localMaxStreamsUni := tpNat localTp.initialMaxStreamsUni
+    peerMaxStreamsBidi := tbl.localBidi.maxStreams
+    peerMaxStreamsUni := tbl.localUni.maxStreams
+    peerStreamCreditBidi := creditBidi
+    peerStreamCreditUni := creditUni
+    availableBidiSlots := creditBidi.getD 0
+    availableUniSlots := creditUni.getD 0
+    pendingStreamOpens := AdmissionQueue.depth streams.pendingOpens }
+
+private def streamSnapshotOf (driver : LeaninQuic.DriverState Bridge.Trace)
+    (streams : StreamSideState) (defaultMaxBuffer : Nat) (sid : Quic.StreamId) :
+    IO (Option StreamSnapshot) := do
+  match driver.state.streams.entries.find? (fun entry => entry.id == sid) with
+  | none => pure none
+  | some entry =>
+      let view? ←
+        match streams.findLocal? sid with
+        | some streamLocal => do
+            let view ← streamLocal.view
+            pure (some view)
+        | none => pure none
+      let viewClosed := (view?.map (fun view => view.closed)).getD false
+      let viewLocalClosed := (view?.map (fun view => view.localClosed)).getD false
+      let viewFinished := (view?.map (fun view => view.finished)).getD false
+      let viewFinDelivered := (view?.map (fun view => view.finDelivered)).getD false
+      let viewPeerTerminal :=
+        view?.map (fun view => view.peerReset.isSome || view.peerStopped.isSome) |>.getD false
+      let sendBuffered := (view?.map (fun view => view.bufferLength)).getD 0
+      let sendBufferMax := (view?.map (fun view => view.maxBuffer)).getD defaultMaxBuffer
+      let streamCredit :=
+        match entry.send with
+        | some send => send.maxData - send.nextOffset
+        | none => 0
+      let connCredit :=
+        driver.state.streams.sendFlow.maxData - driver.state.streams.sendFlow.total
+      let room := sendBufferMax - sendBuffered
+      let writeCapacity :=
+        if entry.send.isNone then 0 else min (min streamCredit connCredit) room
+      let resetReceived := entry.resetCode.map (fun code => code.value)
+      let stopSendingReceived := entry.stopSendingCode.map (fun code => code.value)
+      let finSent :=
+        match entry.send with
+        | some send => send.state == .sent
+        | none => false
+      let resetSent :=
+        match entry.send with
+        | some send => send.resetCode.map (fun code => code.value)
+        | none => none
+      let closed :=
+        viewClosed || driver.state.status == .closing || driver.state.status == .closed
+      let peerClosed :=
+        entry.finSeen || resetReceived.isSome || stopSendingReceived.isSome || viewPeerTerminal
+      pure (some
+        { initiator := entry.initiator
+          kind := entry.kind
+          localClosed := viewLocalClosed
+          peerClosed := peerClosed
+          finSent := finSent
+          finReceived := entry.finSeen
+          finDelivered := entry.finDelivered || viewFinDelivered
+          resetSent := resetSent
+          resetReceived := resetReceived
+          stopSendingSent := none
+          stopSendingReceived := stopSendingReceived
+          sendBuffered := sendBuffered
+          sendBufferMax := sendBufferMax
+          writeCapacity := writeCapacity
+          recvAvailable := (driver.state.streamDataAvailable sid).length
+          finished := viewFinished
+          closed := closed })
+
+private def knownStreamIds (driver : LeaninQuic.DriverState Bridge.Trace)
+    (streams : StreamSideState) : List Quic.StreamId :=
+  let engineIds := driver.state.streams.entries.map (fun entry => entry.id)
+  let localIds := streams.locals.map Prod.fst
+  engineIds ++ localIds.filter (fun sid => !engineIds.contains sid)
+
+private def streamTrackOf (driver : LeaninQuic.DriverState Bridge.Trace)
+    (streams : StreamSideState) (entry : Quic.Connection.Engine.StreamEntry) :
+    IO StreamTrack := do
+  let closed ←
+    match streams.findLocal? entry.id with
+    | some streamLocal => streamLocal.isClosed
+    | none => pure false
+  let resetCode := entry.resetCode.map (fun code => code.value)
+  let stopCode := entry.stopSendingCode.map (fun code => code.value)
+  let sendCredit :=
+    match entry.send with
+    | some send => send.maxData - send.nextOffset
+    | none => 0
+  pure
+    { sid := entry.id
+      sendCredit := sendCredit
+      recvAvailable := (driver.state.streamDataAvailable entry.id).length
+      finSeen := entry.finSeen
+      finDelivered := entry.finDelivered
+      resetCode := resetCode
+      stopCode := stopCode
+      closed := closed }
+
+private def recordLiveEvent (control : ClientControl) (toPending : Bool)
+    (event : TurnEvent) : IO Unit :=
+  if toPending then recordPendingTurnEvent control event
+  else recordTurnEvent control event
+
+/-- Compare the live engine and stream-local state against the state observed at the end of the
+previous live turn and record each newly observed change as a `TurnEvent`: peer stream opens
+exactly once per admitted stream, readable/FIN/reset/STOP_SENDING readiness, stream close,
+per-stream and connection send-credit changes, `MAX_STREAMS` updates, and draining/close/status
+transitions. -/
+private def detectLiveChanges (control : ClientControl) (toPending : Bool) : IO Unit := do
+  let impl := toImpl control
+  let (driver, streams, prevConn?, prevStreams, prevPeers) ← impl.core.atomically do
+    let st ← get
+    pure (st.driver, st.streams, st.lastConnSnapshot?, st.trackedStreams,
+      st.trackedPeerStreams)
+  let conn := connectionSnapshotOf driver streams
+  let entries := driver.state.streams.entries
+  let mut events : List TurnEvent := []
+  let mut newPeers := prevPeers
+  for entry in entries do
+    if !(entry.initiator == driver.state.config.role) then
+      if !(prevPeers.any (fun peer => peer.1 == entry.id)) then
+        events := events ++ [.streamOpened entry.id entry.kind]
+        if !(newPeers.any (fun peer => peer.1 == entry.id)) then
+          newPeers := newPeers ++ [(entry.id, entry.kind)]
+  let mut tracks : List StreamTrack := []
+  for entry in entries do
+    let track ← streamTrackOf driver streams entry
+    tracks := tracks ++ [track]
+    match prevStreams.find? (fun prev => prev.sid == entry.id) with
+    | none => pure ()
+    | some prev =>
+        if track.recvAvailable > prev.recvAvailable
+            || (track.finSeen && !prev.finSeen)
+            || (track.resetCode != prev.resetCode && track.resetCode.isSome)
+            || (track.stopCode != prev.stopCode && track.stopCode.isSome) then
+          events := events ++ [.streamReadable entry.id]
+        if track.closed && !prev.closed then
+          events := events ++ [.streamClosed entry.id]
+        if track.sendCredit != prev.sendCredit then
+          events := events ++ [.streamCredit entry.id track.sendCredit]
+  match prevConn? with
+  | none => pure ()
+  | some prev =>
+      if conn.status != prev.status then
+        events := events ++ [.connectionStatus conn.status]
+        if conn.draining != prev.draining || conn.closed != prev.closed then
+          events := events ++ [.connectionDraining conn.closeInfo]
+      else if conn.draining != prev.draining || conn.closeInfo != prev.closeInfo then
+        events := events ++ [.connectionDraining conn.closeInfo]
+      if conn.sendCredit != prev.sendCredit then
+        events := events ++ [.connectionCredit conn.sendCredit]
+      if conn.peerMaxStreamsBidi != prev.peerMaxStreamsBidi
+          || conn.peerMaxStreamsUni != prev.peerMaxStreamsUni then
+        events := events ++ [.maxStreamsUpdated conn.peerMaxStreamsBidi conn.peerMaxStreamsUni]
+  for event in events do
+    recordLiveEvent control toPending event
+  impl.core.atomically do
+    let st ← get
+    set { st with
+      lastConnSnapshot? := some conn
+      trackedStreams := tracks
+      trackedPeerStreams := newPeers }
+
+private def wakeOrder : List TurnWake :=
+  [.network, .timer, .appWake, .readable, .credit, .connection]
+
+private def canonicalWakes (wakes : List TurnWake) : List TurnWake :=
+  wakeOrder.filter (fun wake => wakes.contains wake)
+
+private def wakeOfEvent : TurnEvent → Option TurnWake
+  | .packet _ => some .network
+  | .timerExpired _ => some .timer
+  | .streamAccepted _ => some .readable
+  | .streamData _ _ _ => some .readable
+  | .streamReset _ _ => some .readable
+  | .streamStopped _ _ => some .readable
+  | .streamOpened _ _ => some .readable
+  | .streamReadable _ => some .readable
+  | .streamClosed _ => some .readable
+  | .streamCredit _ _ => some .credit
+  | .connectionCredit _ => some .credit
+  | .maxStreamsUpdated _ _ => some .credit
+  | .connectionStatus _ => some .connection
+  | .connectionDraining _ => some .connection
+
+private def isPacketTurnEvent : TurnEvent → Bool
+  | .packet _ => true
+  | _ => false
+
+private def countPacketTurnEvents (events : List TurnEvent) : Nat :=
+  events.foldl (fun count event => if isPacketTurnEvent event then count + 1 else count) 0
+
+private def takeLiveBatchGo (maxEvents maxPackets : Nat) (events : List TurnEvent)
+    (takenRev : List TurnEvent) (eventCount packetCount : Nat) :
+    List TurnEvent × List TurnEvent :=
+  match events with
+  | [] => (takenRev.reverse, [])
+  | event :: rest =>
+      if eventCount >= maxEvents then
+        (takenRev.reverse, event :: rest)
+      else if isPacketTurnEvent event && packetCount >= maxPackets then
+        (takenRev.reverse, event :: rest)
+      else
+        let nextPackets := if isPacketTurnEvent event then packetCount + 1 else packetCount
+        takeLiveBatchGo maxEvents maxPackets rest (event :: takenRev) (eventCount + 1)
+          nextPackets
+
+private def readableStreamsNow (driver : LeaninQuic.DriverState Bridge.Trace)
+    (streams : StreamSideState) : IO (List Quic.StreamId) := do
+  let mut readable : List Quic.StreamId := []
+  for entry in driver.state.streams.entries do
+    let peerTerminal ←
+      match streams.findLocal? entry.id with
+      | some streamLocal => do
+          let view ← streamLocal.view
+          pure (view.peerReset.isSome || view.peerStopped.isSome)
+      | none => pure false
+    let available := (driver.state.streamDataAvailable entry.id).length
+    if available > 0
+        || (entry.finSeen && !entry.finDelivered)
+        || entry.resetCode.isSome
+        || entry.stopSendingCode.isSome
+        || peerTerminal then
+      readable := readable ++ [entry.id]
+  pure readable
+
+/-- Select the next bounded round-robin slice of readable streams using the persistent cursor
+and `maxReadableStreamsPerTurn`, advancing the cursor past the selected streams. -/
+private def selectReadableStreams (control : ClientControl)
+    (readable : List Quic.StreamId) : IO (List Quic.StreamId) := do
+  let impl := toImpl control
+  impl.core.atomically do
+    let st ← get
+    let cap := Nat.max 1 impl.turnConfig.maxReadableStreamsPerTurn
+    let total := readable.length
+    let taken := min cap total
+    let slice :=
+      if total == 0 then []
+      else
+        let start := st.readableCursor % total
+        (List.range taken).filterMap (fun index => readable[(start + index) % total]?)
+    let nextCursor := if total == 0 then 0 else (st.readableCursor + taken) % total
+    set { st with readableCursor := nextCursor }
+    pure slice
+
+private def takeLiveBatch (control : ClientControl) (_now : Quic.Time)
+    (extraWakes : List TurnWake) :
+    IO (List TurnEvent × List TurnWake × List Quic.StreamId) := do
+  let impl := toImpl control
+  let cfg := impl.turnConfig
+  let maxEvents := Nat.max 1 cfg.maxEventsPerTurn
+  let maxPackets := Nat.max 1 cfg.maxPacketsPerTurn
+  let combined ← impl.core.atomically do
+    let st ← get
+    set { st with turnEventsAccum := [] }
+    pure st.turnEventsAccum
+  let (batchEvents, restEvents) := takeLiveBatchGo maxEvents maxPackets combined [] 0 0
+  impl.core.atomically do
+    modify fun st => { st with pendingTurnEvents := restEvents ++ st.pendingTurnEvents }
+  let (driver, streams) ← impl.core.atomically do
+    let st ← get
+    pure (st.driver, st.streams)
+  let readableAll ← readableStreamsNow driver streams
+  let readable ← selectReadableStreams control readableAll
+  let derived := batchEvents.filterMap wakeOfEvent
+  pure (batchEvents, canonicalWakes (extraWakes ++ derived), readable)
+
+/-- Emit one coalesced pass of queued outbound datagrams, bounded by `maxPacketsPerTurn`,
+updating sent counters and scheduling a follow-up turn when overflow remains. -/
+private def emitPendingDatagrams (control : ClientControl) :
+    LeanIn.Task.EAsync DriverError Bool := do
+  let impl := toImpl control
+  let maxPackets := Nat.max 1 impl.turnConfig.maxPacketsPerTurn
+  let (taken, peerAddr) ← liftIO (impl.core.atomically do
+    let st ← get
+    let taken := st.pendingDatagrams.take maxPackets
+    let rest := st.pendingDatagrams.drop maxPackets
+    set { st with
+      pendingDatagrams := rest
+      appWakePending := st.appWakePending || !rest.isEmpty }
+    pure (taken, st.driver.peerAddr))
+  if taken.isEmpty then
+    pure false
+  else
+    match peerAddr with
+    | none => throw (.endpoint "connection has no peer address for coalesced send")
+    | some target =>
+        for bytes in taken do
+          let payload := ByteArray.mk bytes.toArray
+          match ← captureNet (impl.endpoint.sendTo payload target) with
+          | .ok () =>
+              liftIO (impl.core.atomically do
+                modify fun st => { st with
+                  counters := { st.counters with
+                    datagramsSent := st.counters.datagramsSent + 1
+                    bytesSent := st.counters.bytesSent + bytes.length } })
+          | .error error => throw (.transport error)
+    let (driver, counters) ← liftIO (impl.core.atomically do
+      let st ← get
+      set { st with coalescedEmissions := st.coalescedEmissions + 1 }
+      pure (st.driver, st.counters))
+    liftIO (publishObservationIO control driver counters)
+    pure true
+
+private def publishLiveTurnObservation (control : ClientControl) : IO Unit := do
+  let impl := toImpl control
+  let core ← impl.core.atomically do pure (← get)
+  let (udpStarted, udpRetained) ← impl.shared.atomically do
+    let st ← get
+    pure (st.turnObservation.udpReceivesStarted, st.turnObservation.udpReceiveRetained)
+  impl.shared.atomically do
+    modify fun st => { st with
+      turnObservation :=
+        { ownerTurns := core.liveTurns
+          hookInvocations := 0
+          udpReceivesStarted := udpStarted
+          udpReceiveRetained := udpRetained
+          batchEventsHighWater := core.liveHighEvents
+          batchPacketsHighWater := core.liveHighPackets
+          batchActionsHighWater := 0
+          deferredPending := 0
+          deferredApplied := 0
+          liveHookInvocations := core.liveHookInvocations
+          hookFailures := core.hookFailures
+          lastHookError := core.lastHookError
+          coalescedEmissions := core.coalescedEmissions } }
+
+/-- Resolve the retained application-wake join so a task parked in `selectOwner` wakes when an
+owner-lane `requestTurn`/`requestTurnAt` arrives. -/
+private def resolveAppWakeJoin (control : ClientControl) : IO Unit := do
+  let impl := toImpl control
+  let arms ← readArms control
+  let join ←
+    match arms.appWake? with
+    | some join => pure join
+    | none =>
+        let fresh ← LeanIn.Task.Join.new
+        impl.arms.atomically do
+          let cur ← get
+          match cur.appWake? with
+          | some existing => pure existing
+          | none =>
+              set { cur with appWake? := some fresh }
+              pure fresh
+  LeanIn.Task.Join.resolveFirst join (ownerPushOf impl.wake) ()
+
+private def requestAppTurnIO (control : ClientControl) : IO Unit := do
+  let impl := toImpl control
+  impl.core.atomically do
+    modify fun st => { st with appWakePending := true }
+  resolveAppWakeJoin control
+
+private def requestAppTurnAtIO (control : ClientControl) (deadline : Quic.Time) : IO Unit := do
+  let impl := toImpl control
+  impl.core.atomically do
+    modify fun st => { st with
+      appWakePending := true
+      appDeadline := some
+        (match st.appDeadline with
+          | some existing => min existing deadline
+          | none => deadline) }
+  resolveAppWakeJoin control
+
+private def contextExpired : DriverError :=
+  .invalidConfiguration "turn context expired"
+
+private def contextUnimplemented (op : String) : DriverError :=
+  .invalidConfiguration s!"live stream operation {op} is not implemented in this slice"
+
+private def contextCloseIO (control : ClientControl) (now : Quic.Time)
+    (application : Bool) (code : Nat) (reason : ByteArray) :
+    IO (Except DriverError Unit) := do
+  let impl := toImpl control
+  let (driver, counters) ← impl.core.atomically do
+    let st ← get
+    pure (st.driver, st.counters)
+  if driver.state.status == .closing || driver.state.status == .closed then
+    pure (.ok ())
+  else
+    let reasonBytes : Quic.Bytes := reason.toList
+    let event : Quic.Connection.Engine.Event :=
+      if application then .closeApplication code reasonBytes else .close code reasonBytes
+    match ← Bridge.step impl.bridge impl.crypto now driver.state event with
+    | .error error => pure (.error error)
+    | .ok (state', actions) =>
+        let driver' := driverOf state' driver.peerAddr actions
+        let (_, signals) ← applyClientEffectsQueuedIO control driver' counters actions
+        recordSignalsPending control signals
+        pure (.ok ())
+
+private def contextStreamBackend (control : ClientControl) :
+    StreamCore.StreamBackend :=
+  StreamBackend.make
+    { guard := do
+        match ← OwnerLane.ofCurrent? with
+        | some lane =>
+            if OwnerLane.same lane (toImpl control).ownerLane then pure ()
+            else throw .wrongLane
+        | none => throw .wrongLane
+      flush := fun sid streamLocal => do
+        match ← liftIO streamLocal.precheck with
+        | .error error => throw error
+        | .ok () =>
+            let reply ← liftIO
+              (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
+            match ← enqueueDataRaw control (.flushStream sid reply) with
+            | .error error => throw error
+            | .ok () => awaitResult reply
+      finish := fun sid streamLocal => do
+        match ← liftIO streamLocal.precheck with
+        | .error error => throw error
+        | .ok () =>
+            let reply ← liftIO
+              (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
+            match ← enqueueDataRaw control (.finishStream sid reply) with
+            | .error error => throw error
+            | .ok () => awaitResult reply
+      reset := fun sid streamLocal code => do
+        match ← liftIO streamLocal.precheck with
+        | .error error => throw error
+        | .ok () =>
+            let reply ← liftIO
+              (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
+            match ← enqueueDataRaw control (.resetStream sid code reply) with
+            | .error error => throw error
+            | .ok () => awaitResult reply
+      stopSending := fun sid streamLocal code => do
+        match ← liftIO streamLocal.precheck with
+        | .error error => throw error
+        | .ok () =>
+            let reply ← liftIO
+              (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
+            match ← enqueueDataRaw control (.stopSending sid code reply) with
+            | .error error => throw error
+            | .ok () => awaitResult reply
+      beginRead := fun sid _streamLocal maxBytes token reply => do
+        match ← enqueueDataRaw control (.readStream sid maxBytes token reply) with
+        | .error error => throw error
+        | .ok () => pure ()
+      withdrawRead := fun sid token => do
+        let reply ← liftIO
+          (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
+        match ← enqueueDataRaw control (.withdrawRead sid token reply) with
+        | .error error => throw error
+        | .ok () => awaitResult reply }
+
+private def contextStreamHandle? (control : ClientControl) (sid : Quic.StreamId) :
+    IO (Option StreamHandle) := do
+  let impl := toImpl control
+  let (known, local?) ← impl.core.atomically do
+    let st ← get
+    let known := st.driver.state.streams.hasStream sid
+    pure (known, st.streams.findLocal? sid)
+  if !known && local?.isNone then
+    pure none
+  else
+    let streamLocal ←
+      match local? with
+      | some streamLocal => pure streamLocal
+      | none =>
+          let streamLocal ← StreamLocal.new impl.maxSendBufferBytes (ownerPushOf impl.wake)
+          let registered ← impl.core.atomically do
+            let st ← get
+            match st.streams.findLocal? sid with
+            | some existing => pure (existing, false)
+            | none =>
+                set { st with streams := { st.streams with
+                      locals := st.streams.locals ++ [(sid, streamLocal)] } }
+                pure (streamLocal, true)
+          let (streamLocal, added) := registered
+          if added then
+            let (stopped, closedStatus, idleTimedOut) ← impl.core.atomically do
+              let st ← get
+              let idleTimedOut :=
+                match st.observation.closeInfo with
+                | some info => info.source == Quic.Connection.Engine.CloseSource.idleTimeout
+                | none => false
+              pure (st.driver.state.status == .closed,
+                st.observation.status == .closing || st.observation.status == .closed,
+                idleTimedOut)
+            if stopped then
+              streamLocal.markClosed
+            else if closedStatus then
+              if idleTimedOut then streamLocal.markIdleTimeout
+              else streamLocal.markConnectionClosed
+            else
+              pure ()
+          pure streamLocal
+    pure (some (StreamHandle.mkInternal sid streamLocal (contextStreamBackend control)))
+
+private def buildTurnContext (control : ClientControl) (now : Quic.Time)
+    (alive : IO.Ref Bool) : TurnContext :=
+  let liveAccessors (α : Type) (default : α) (read : IO α) : IO α := do
+    if ← alive.get then read else pure default
+  let streamIdsRead : IO (List Quic.StreamId) := do
+    let (driver, streams) ← (toImpl control).core.atomically do
+      let st ← get
+      pure (st.driver, st.streams)
+    pure (knownStreamIds driver streams)
+  let connectionRead : IO ConnectionSnapshot := do
+    let (driver, streams) ← (toImpl control).core.atomically do
+      let st ← get
+      pure (st.driver, st.streams)
+    pure (connectionSnapshotOf driver streams)
+  let streamSnapshotRead (sid : Quic.StreamId) : IO (Option StreamSnapshot) := do
+    let (driver, streams) ← (toImpl control).core.atomically do
+      let st ← get
+      pure (st.driver, st.streams)
+    streamSnapshotOf driver streams (toImpl control).maxSendBufferBytes sid
+  let streamHandleRead (sid : Quic.StreamId) : IO (Option StreamHandle) := do
+    if ← alive.get then contextStreamHandle? control sid else pure none
+  let mutating (op : String) :
+      IO (Except DriverError Unit) := do
+    if ← alive.get then pure (.error (contextUnimplemented op))
+    else pure (.error contextExpired)
+  let refusedOp (op : String) (α : Type) : IO (StreamOp α) := do
+    if ← alive.get then pure (.refused (contextUnimplemented op))
+    else pure (.refused contextExpired)
+  TurnContext.mkInternal
+    { connection := liveAccessors ConnectionSnapshot emptyConnectionSnapshot connectionRead
+      streamIds := liveAccessors (List Quic.StreamId) [] streamIdsRead
+      streamSnapshot? := fun sid => do
+        if ← alive.get then streamSnapshotRead sid else pure none
+      streamHandle? := fun sid => streamHandleRead sid
+      requestTurn := do
+        if ← alive.get then requestAppTurnIO control else pure ()
+      requestTurnAt := fun deadline => do
+        if ← alive.get then requestAppTurnAtIO control deadline else pure ()
+      «open» := fun kind => do
+        let _ := kind
+        refusedOp "open" Quic.StreamId
+      acceptStream := refusedOp "acceptStream" Quic.StreamId
+      takeData := fun _sid _maxBytes => do
+        if ← alive.get then pure (.closed (contextUnimplemented "takeData"))
+        else pure (.closed contextExpired)
+      write := fun _sid _bytes _fin => refusedOp "write" WriteAccepted
+      writeOwned := fun _sid _chunks _fin => refusedOp "writeOwned" WriteAccepted
+      flush := fun _sid => mutating "flush"
+      finish := fun _sid => mutating "finish"
+      reset := fun _sid _code => mutating "reset"
+      stopSending := fun _sid _code => mutating "stopSending"
+      closeApplication := fun code reason => do
+        if ← alive.get then contextCloseIO control now true code reason
+        else pure (.error contextExpired)
+      closeTransport := fun code reason => do
+        if ← alive.get then contextCloseIO control now false code reason
+        else pure (.error contextExpired) }
+
 private partial def runActorTurn (control : ClientControl) : LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
+  let live := impl.liveHook.isSome
+  let policy : SendPolicy := if live then .queue else .eager
   liftIO (prepareTurnEvents control)
   let now ← liftIO impl.clock.now
-  let appDueRef ← liftIO ((impl.core.atomically do
+  let (appDueRef, appWakeRef) ← liftIO ((impl.core.atomically do
     let st ← get
     let appDue := match st.appDeadline with
       | some deadline => decide (deadline ≤ now)
       | none => false
+    let wasWake := st.appWakePending
     set { st with
           appWakePending := false
           appDeadline := if appDue then none else st.appDeadline }
-    pure appDue) : IO Bool)
+    pure (appDue, wasWake)) : IO (Bool × Bool))
   let turnRes ← liftIO
     (LeanIn.Runtime.LaneHandoff.MpscControl.turn (γ := ControlMsg) (α := DataMsg)
       impl.queue 64 64 false)
@@ -1662,17 +2357,17 @@ private partial def runActorTurn (control : ClientControl) : LeanIn.Task.EAsync 
       match msg with
       | .datagram bytes =>
           liftIO (recordTurnEvent control (.packet bytes))
-          processPacketEngine control now bytes true true
+          processPacketEngine control now bytes policy true
       | .timerExpired =>
           timerHandled := true
           liftIO (recordTurnEvent control (.timerExpired now))
-          processTimerEngine control now true true
+          processTimerEngine control now policy true
       | .receiveClosed => throw (.transport .closed)
       | .receiveError error => throw (.transport error)
       | .waitEstablished reply => registerEstablished control reply
       | .waitClosed reply => registerClosed control reply
       | .closeConnection application code reason reply =>
-          handleCloseRequest control now application code reason reply
+          handleCloseRequest control now policy application code reason reply
       | .shutdown =>
           stopping := true
           beginShutdown control
@@ -1681,13 +2376,13 @@ private partial def runActorTurn (control : ClientControl) : LeanIn.Task.EAsync 
       if stopping then
         liftIO (resolveDataWithError control msg .handleClosed)
       else
-        handleDataMsg control now msg
+        handleDataMsg control now policy msg
   else
     for msg in datas do
       liftIO (resolveDataWithError control msg .handleClosed)
   if !stopping then
-    retryClientOpens control now
-    retryClientWaiters control now
+    retryClientOpens control now policy
+    retryClientWaiters control now policy
     let driverState ← liftIO (impl.core.atomically do pure (← get).driver)
     if appDueRef && !timerHandled then
       liftIO (recordTurnEvent control (.timerExpired now))
@@ -1696,10 +2391,63 @@ private partial def runActorTurn (control : ClientControl) : LeanIn.Task.EAsync 
       | some deadline =>
           if deadline ≤ now then
             liftIO (recordTurnEvent control (.timerExpired now))
-            processTimerEngine control now true true
+            processTimerEngine control now policy true
       | none => pure ()
-    let events ← liftIO (takeTurnEvents control)
-    let _ ← runStepWithHook control now events true
+    match impl.liveHook with
+    | some hook =>
+        liftIO (detectLiveChanges control false)
+        let midWake ← liftIO (impl.core.atomically do
+          let st ← get
+          let pending := st.appWakePending
+          set { st with appWakePending := false }
+          pure pending)
+        let extraWakes : List TurnWake :=
+          if appWakeRef || midWake then [.appWake] else []
+        let (batchEvents, wakes, readable) ←
+          liftIO (takeLiveBatch control now extraWakes)
+        let nonIdle := !batchEvents.isEmpty || !wakes.isEmpty
+        if nonIdle then
+          liftIO (impl.core.atomically do
+            modify fun st => { st with
+              liveTurns := st.liveTurns + 1
+              liveHookInvocations := st.liveHookInvocations + 1
+              liveHighEvents := max st.liveHighEvents batchEvents.length
+              liveHighPackets :=
+                max st.liveHighPackets (countPacketTurnEvents batchEvents) })
+          let batch : TurnBatch :=
+            { ownerLane := impl.ownerLane
+              now := now
+              wakes := wakes
+              events := batchEvents
+              deferred := []
+              readable := readable }
+          let alive ← liftIO (IO.mkRef true)
+          let ctx := buildTurnContext control now alive
+          let outcome ← liftIO (do
+            try
+              hook ctx batch
+            catch error =>
+              pure (.error (.invalidConfiguration (toString error))))
+          liftIO (alive.set false)
+          match outcome with
+          | .error error =>
+              liftIO (impl.core.atomically do
+                modify fun st => { st with
+                  hookFailures := st.hookFailures + 1
+                  lastHookError := some error
+                  pendingDatagrams := [] })
+              liftIO (publishLiveTurnObservation control)
+              throw error
+          | .ok () =>
+              liftIO (detectLiveChanges control true)
+              let _ ← emitPendingDatagrams control
+              liftIO (publishLiveTurnObservation control)
+        else
+          let _ ← emitPendingDatagrams control
+          liftIO (publishLiveTurnObservation control)
+    | none =>
+        let events ← liftIO (takeTurnEvents control)
+        let _ ← runStepWithHook control now events policy
   liftIO (do
     let _ ← LeanIn.Runtime.LaneHandoff.Mpsc.settleInFlight impl.queue
       (turnRes.control.length + turnRes.data.length)
@@ -1721,7 +2469,7 @@ private partial def actorLoopRun (control : ClientControl) :
       let corePending ← liftIO (impl.core.atomically do
         let st ← get
         pure (st.stepPendingEvents > 0 || !st.pendingTurnEvents.isEmpty ||
-          st.appWakePending))
+          st.appWakePending || !st.pendingDatagrams.isEmpty))
       let now ← liftIO impl.clock.now
       let deadline? ← liftIO (impl.core.atomically do
         let st ← get
@@ -1751,6 +2499,16 @@ private partial def actorLoopRun (control : ClientControl) :
       else
         ensureRecvArm control
         ensureMailArm control
+        liftIO (do
+          let arms ← readArms control
+          match arms.appWake? with
+          | some _ => pure ()
+          | none =>
+              let fresh ← LeanIn.Task.Join.new
+              updateArms control fun current =>
+                match current.appWake? with
+                | some _ => current
+                | none => { current with appWake? := some fresh })
         let arms ← liftIO (readArms control)
         let selectWith
             (recvSlot : LeanIn.Runtime.Submitted
@@ -1796,19 +2554,35 @@ private partial def actorLoopRun (control : ClientControl) :
                   liftIO (updateArms control fun current => { current with deadline? := none })
                   throw (.invalidConfiguration
                     s!"client session deadline owner-lane select refused: {reprStr refusal}")
-        let keepRunning ←
-          match arms.recv?, arms.mail?, arms.deadline? with
-          | some recvSlot, some mailSlot, some deadlineArm =>
-              selectWith recvSlot
-                (LeanIn.Runtime.SelectArm.submitted mailSlot ClientArm.mailbox ::
-                  [LeanIn.Runtime.SelectArm.submitted deadlineArm.slot
-                    (fun result => match result with
-                      | .ok () => ClientArm.deadline
-                      | .error refusal => ClientArm.deadlineRefused refusal)])
-          | some recvSlot, some mailSlot, none =>
-              selectWith recvSlot [LeanIn.Runtime.SelectArm.submitted mailSlot ClientArm.mailbox]
-          | _, _, _ =>
+              | .appWake =>
+                  liftIO (do
+                    let fresh ← LeanIn.Task.Join.new
+                    updateArms control fun current => { current with appWake? := some fresh })
+                  pure true
+        let recvSlot ←
+          match arms.recv? with
+          | some recvSlot => pure recvSlot
+          | none =>
               throw (.invalidConfiguration "client session owner-lane arms were not retained")
+        let mut rest : List (LeanIn.Runtime.SelectArm ClientArm) := []
+        match arms.mail? with
+        | some mailSlot =>
+            rest := rest ++
+              [LeanIn.Runtime.SelectArm.submitted mailSlot ClientArm.mailbox]
+        | none => pure ()
+        match arms.deadline? with
+        | some deadlineArm =>
+            rest := rest ++
+              [LeanIn.Runtime.SelectArm.submitted deadlineArm.slot
+                (fun result => match result with
+                  | .ok () => ClientArm.deadline
+                  | .error refusal => ClientArm.deadlineRefused refusal)]
+        | none => pure ()
+        match arms.appWake? with
+        | some join =>
+            rest := rest ++ [LeanIn.Runtime.SelectArm.cell join (fun _ => ClientArm.appWake)]
+        | none => pure ()
+        let keepRunning ← selectWith recvSlot rest
         if !keepRunning then
           running := false
   liftIO (retireDeadlineArm control)
@@ -1904,13 +2678,16 @@ def start (config : ClientConfig) (options : SessionOptions) :
   let sharedMutex ← liftIO (Std.Mutex.new shared0)
   let coreMutex ← liftIO (Std.Mutex.new core0)
   let guardMutex ← liftIO (Std.Mutex.new false)
-  let armsMutex ← liftIO (Std.Mutex.new ({} : ClientArms))
+  let appWake ← liftIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let arms0 : ClientArms := { appWake? := some appWake }
+  let armsMutex ← liftIO (Std.Mutex.new arms0)
   let shutdownCell ← liftIO (LeanIn.Task.Join.new :
     IO (LeanIn.Task.Join (Except DriverError Unit)))
   let control : ClientControl := ofImpl
     { queue := queue
       ownerLane := ownerLane
       hook := options.hook
+      liveHook := options.liveHook
       turnConfig := options.turnConfig
       wake := attachment
       clock := config.clock
@@ -1981,10 +2758,7 @@ owner lane. -/
 def requestTurn (control : ClientControl) :
     LeanIn.Task.EAsync DriverError Unit := do
   requireOwnerLane control
-  let impl := toImpl control
-  liftIO (impl.core.atomically do
-    modify fun st => { st with appWakePending := true })
-  liftIO (wakeOwnerRoute impl.wake)
+  liftIO (requestAppTurnIO control)
 
 /-- Request an application-turn wake no later than `deadline`, storing the earliest pending
 application deadline. Requires the owner lane and resolves immediately with no mailbox post or
@@ -1992,15 +2766,7 @@ reply wait. -/
 def requestTurnAt (control : ClientControl) (deadline : Quic.Time) :
     LeanIn.Task.EAsync DriverError Unit := do
   requireOwnerLane control
-  let impl := toImpl control
-  liftIO (impl.core.atomically do
-    modify fun st => { st with
-      appWakePending := true
-      appDeadline := some
-        (match st.appDeadline with
-          | some existing => min existing deadline
-          | none => deadline) })
-  liftIO (wakeOwnerRoute impl.wake)
+  liftIO (requestAppTurnAtIO control deadline)
 
 def step (control : ClientControl) (now : Quic.Time) (events : List TurnEvent) :
     LeanIn.Task.EAsync DriverError StepOutput := do

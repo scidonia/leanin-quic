@@ -1608,3 +1608,73 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-api1'
   ```
+
+### LIVET1
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-turn1'`.
+- **Boundary**: public `Client.startWithOptions` with `SessionOptions.liveHook` over real loopback UDP/TLS, `ConnectionHandle` observation/`turnObservation`/`step`/`waitEstablished`/`shutdown`, `Server`/`ServerHandle`, `TurnBatch` fields, `TurnContext.connection`/`streamIds`/`streamSnapshot?`/`streamHandle?`/`requestTurn`/`requestTurnAt`, and `TurnObservation` live counters.
+- **Observable outcome**: a live-hook client and server establish and settle; recorded hook invocations satisfy `liveHookInvocations == ownerTurns > 0`, with pure `hookInvocations == 0`; every batch names the scenario owner lane, carries the explicit harness clock time, has `deferred == []`, canonical deduplicated `wakes`, bounded events/readable, and at least one turn is driven by network traffic; the H3-shaped hook keeps an owner-lane table keyed by stream ids, reads connection and stream snapshots and `streamHandle?` for a known peer stream, records transitions on `streamOpened`/`streamReadable`/`streamClosed` hints, and calls `TurnContext.requestTurn` once without failing; after the hook returns, the captured call-scoped context yields the empty connection snapshot, `streamIds == []`, `streamSnapshot? == none`, `streamHandle? == none`, no-op request operations, and typed `.invalidConfiguration "turn context expired"` from a mutating operation; idle mailbox barriers leave `liveHookInvocations` and batches unchanged.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-turn1'
+  ```
+
+### LIVET2
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-turn1'`.
+- **Boundary**: public `ConnectionHandle.requestTurn`/`requestTurnAt`, `TurnObservation`, live hook `TurnBatch.wakes`/`events`/`now`, and a retained actor parked in `Runtime.selectOwner` observed through a settled live-hook loopback pair with `HarnessClock` and runtime credentials.
+- **Observable outcome**: on a settled live-hook pair, owner-lane `requestTurn` resolves `.ok ()` immediately and the following mailbox barrier completes; a recorded live batch carries `.appWake` with no synthetic protocol event, the harness clock's now, canonical deduplicated wakes, and repeated `requestTurn` never duplicates `.appWake` within a batch; `requestTurnAt client (now + 100)` first wakes an `.appWake` turn and after advancing `HarnessClock` to the deadline yields a `.timer` batch whose events contain `timerExpired` at that exact now with canonical wake order when both wakes combine; snapshots show a live `idleDeadline` beyond the timer turn and an armed engine timer; wrong-lane `requestTurn`/`requestTurnAt` resolve `.wrongLane` without invoking a hook or recording a batch; teardown resolves `.ok ()` with no harness timers remaining.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-turn1'
+  ```
+
+### LIVET3
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-turn1'`.
+- **Boundary**: public `Server`/`ConnectionHandle.openStream`/`StreamHandle.write`/`flush`/`finish`/`acceptStream`/`read` driving peer-initiated bidirectional and unidirectional streams, live hook `TurnBatch` events and `readable`, `TurnContext.connection`/`streamIds`/`streamSnapshot?`/`streamHandle?`, and existing `ConnectionHandle.observation`/`StreamHandle`.
+- **Observable outcome**: on a settled live-hook client, the server opens one bidirectional and one unidirectional stream and writes/flushes named payloads with FIN on the bidirectional stream; recorded client hook batches contain exactly one `.streamOpened sid kind` per peer stream with the correct identity and kind and no duplicates across later turns; `streamIds` includes both; each `StreamSnapshot` reports peer initiator, kind, buffer bound, receive availability, FIN on the finished stream, coherent send buffer/capacity, and `closed == false`; `streamReadable` hints appear for both streams and the `readable` summary includes both; `streamHandle?` returns stable handles matching both peer identities and kinds; `ConnectionHandle.acceptStream` returns handles over the same two peer streams; accepting and reading via existing `StreamHandle` delivers the exact payloads and a later hook snapshot reflects consumed receive state and delivered FIN; teardown resolves `.ok ()` with no harness timers.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-turn1'
+  ```
+
+### LIVET4
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-turn1'`.
+- **Boundary**: public live-hook client against a server configured with small connection credit, per-stream credit, and `MAX_STREAMS`, existing `ConnectionHandle.openStream`/`observation`, `StreamHandle.write`/`flush`/`read`, `TurnBatch` credit/`MAX_STREAMS` events and `.credit` wake, `TurnContext.connection` and `TurnContext.streamSnapshot?`.
+- **Observable outcome**: on a settled live-hook pair, the baseline snapshot matches the configured connection limit, `MAX_STREAMS` credit, and available slots and agrees with `ConnectionHandle.observation`; opening a bidirectional stream decreases `availableBidiSlots`/`peerStreamCreditBidi` by one and matches observation; writing/flushing a named payload records `streamCredit` and `connectionCredit` events with the `.credit` wake reflecting the accepted own-write decrease, with snapshot `sendCredit == peerMaxData - sent` and `writeCapacity` equal to the remaining per-stream credit; the server reads the exact payload and a later live turn records credit-increase events with the `.credit` wake and a snapshot whose increased credit and capacity match the events; the handshake `MAX_STREAMS` update is recorded with `.credit` wake and snapshot `MAX_STREAMS`/slot coherence holds; `TurnBatch.deferred == []` throughout; teardown resolves `.ok ()` with no harness timers.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-turn1'
+  ```
+
+### LIVET5
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-turn1'`.
+- **Boundary**: public live-hook client, `TurnContext.closeApplication`/`closeTransport`, `TurnBatch` `connectionDraining`/`connectionStatus` events and `.connection` wake, `TurnContext.connection` close state, `Server`/peer close observation, `ConnectionHandle.waitClosed`/`observation`/`shutdown`, and teardown over real loopback UDP/TLS with `HarnessClock`.
+- **Observable outcome**: in an application-close case and a transport-close case, a deterministic `.appWake` trigger runs the hook which calls `TurnContext.closeApplication` (or `closeTransport`) with a named code and reason and records `.ok ()`; snapshots before and after the call show established-to-closing/draining with the exact local close info; a later live turn carries the `.connection` wake with draining close info and snapshot `draining == true`; the peer `waitClosed` resolves `.ok ()` and records the exact peer close info; advancing the harness clock through the drain deadline closes the client with the exact local close info, `waitClosed` resolves `.ok ()`, and a later hook snapshot reports closed with that close info; opening a new stream after close is refused; teardown resolves `.ok ()` with no harness timers.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-turn1'
+  ```
+
+### LIVET6
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-turn1'`.
+- **Boundary**: public live-hook client whose hook returns a typed `.error`, `TurnObservation` (`hookFailures`, `lastHookError`, `liveHookInvocations`, `ownerTurns`), `ConnectionHandle.waitClosed`/`waitEstablished`/`shutdown`/`observation`, pending stream accept/read waiters, and teardown over a real loopback pair with `HarnessClock`.
+- **Observable outcome**: after a deterministic `.appWake` trigger returns the typed hook error, the hook ran exactly once more, `hookFailures == 1`, `lastHookError == some e`, `liveHookInvocations == ownerTurns` with exactly one new batch recorded; the hook is never invoked again and no further live batches are recorded across subsequent waits and teardown; `waitClosed`, `waitEstablished`, and `shutdown` resolve the exact typed error `e`; pending stream accept and read waiters fail with that typed error; connection and turn observations remain readable after failure and teardown; server-side teardown resolves `.ok ()`.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-turn1'
+  ```
+
+### LIVET7
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-turn1'`.
+- **Boundary**: public live-hook client with `TurnConfig { maxEventsPerTurn := 1, maxPacketsPerTurn := 1, maxReadableStreamsPerTurn := 1 }` over a real loopback pair with `HarnessClock`, `TurnBatch` fields, `TurnObservation` live counters and high-water marks, `ConnectionHandle` observation/timers/ACK exchange, `StreamHandle` peer payload transfer, and `requestTurnAt`.
+- **Observable outcome**: after establishment and settle with capped live turns, `liveHookInvocations == ownerTurns > 0` with pure `hookInvocations == 0`, every recorded batch has at most one event, one packet event, one readable stream, empty deferred, and canonical deduplicated wakes, and the observation high-water marks stay within the configured caps; an idle mailbox barrier increments neither counter nor batch count; with two peer streams holding readable data and `maxReadableStreamsPerTurn == 1`, consecutive live turns record singleton readable slices that rotate and visit both stream ids rather than starving one; client payload bytes reach the peer completely under `maxPacketsPerTurn == 1`; outbound traffic coalesces with `0 < coalescedEmissions <= ownerTurns`; a requested application deadline advanced on the harness clock yields a bounded `.timer` batch carrying `timerExpired` at the deadline; the peer exchange settles and teardown resolves `.ok ()` with no harness timers.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-turn1'
+  ```

@@ -72,6 +72,20 @@ private opaque spec : Spec := specImpl
 
 end StreamLocal
 
+/-- Read-only view of one stream's local state for live snapshot construction. -/
+structure StreamLocalView where
+  bufferLength : Nat
+  maxBuffer : Nat
+  closed : Bool
+  localClosed : Bool
+  idleTimedOut : Bool
+  connectionClosed : Bool
+  peerReset : Option Nat
+  peerStopped : Option Nat
+  finDelivered : Bool
+  finished : Bool
+  deriving Repr, DecidableEq, BEq
+
 /-- Opaque stream-local state shared by a stream handle and its owning connection. Its
 representation is private (`Impl`/`Spec` and `StreamLocalState` are `private`), with no public
 field, projection or eliminator. The namespace helpers are package-internal seam for
@@ -82,6 +96,22 @@ namespace StreamLocal
 
 private def ofImpl (impl : Impl) : StreamLocal := (spec).ofImpl impl
 private def toImpl (streamLocal : StreamLocal) : Impl := (spec).toImpl streamLocal
+
+/-- Snapshot this stream-local state for live `StreamSnapshot` construction. -/
+def view (streamLocal : StreamLocal) : IO StreamLocalView :=
+  (toImpl streamLocal).state.atomically do
+    let st ← get
+    pure
+      { bufferLength := st.buffer.length
+        maxBuffer := st.maxBuffer
+        closed := st.closed
+        localClosed := st.localClosed
+        idleTimedOut := st.idleTimedOut
+        connectionClosed := st.connectionClosed
+        peerReset := st.peerReset
+        peerStopped := st.peerStopped
+        finDelivered := st.finDelivered
+        finished := st.finished }
 
 /-- Create fresh stream-local state with the configured send-buffer bound. -/
 def new (maxBuffer : Nat) (wakePush : LeanIn.Task.Item → BaseIO Unit) : IO StreamLocal := do
