@@ -2412,3 +2412,179 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-byte3'
   ```
+
+### CT1
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-cancel2`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ServerHandle.close`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.observation`, `ConnectionHandle.shutdown`, `StreamHandle.read?`,
+  `StreamHandle.write`, `StreamHandle.flush`, `StreamHandle.finish`, `StreamHandle.closed`,
+  `ReadResult`, `DriverError.cancelled`, explicit `LeanIn.Runtime.Hooks`, a `HarnessClock`
+  clock, and a deterministic `LeanIn.Task.Task Unit` stop constructed from `Task.Join.new`
+  and `Task.Cancel.new` and fired with `Task.Task.cancel`, over real loopback UDP endpoints
+  and real TLS 1.3 through `QuicTls.adapter` and `QuicCrypto.primitives`.
+- **Observable outcome**: on a settled loopback pair with a seeded accepted client
+  bidirectional stream, a client `StreamHandle.read?` call with an already-fired stop and a
+  future 100 ms deadline resolves exactly `.error .cancelled`; the `HarnessClock.pending`
+  count captured after settlement equals the pre-call baseline, so the losing deadline leaves
+  no timer pending; `Task.Join.waiterCount` on the stop cell is zero; the stream handle stays
+  open and both connections stay `.established`. After the peer writes and finishes a named
+  payload, a later `read?` returns exactly `.ok (.data payload true)` and the following
+  `read?` returns empty data without FIN. Teardown resolves `.ok ()` and no harness timers
+  remain.
+- **Reachability / Base observation**: `red` at
+  `d99d13e173099730ae58a1c92dffefda921f035e`. Base `Session.directReadCancelable` calls
+  `StreamCore.awaitReplyRace` (`Session.lean:2596-2634`, `Stream.lean:1303-1331`), which
+  spawns reply, stop, and expiry tasks after the prechecks; `HarnessClock.clock.sleep` arms a
+  harness timer and discards its retirement call (`Runtime/Clock.lean:284-296`). With a
+  pre-fired stop the call resolves `.error .cancelled`, but the expiry timer remains in
+  `HarnessClock.pending` at baseline plus one, so the scenario's pending-count assertion fails
+  against base while the typed `.cancelled` and later payload/FIN outcomes already hold.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-cancel2'
+  ```
+
+### CT2
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-cancel2`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: the same public driver, stream, `StreamHandle.read?`, `Hooks`,
+  `HarnessClock`, and deterministic stop-task boundary as CT1, with
+  `deadline := some (Std.Time.Millisecond.Offset.ofNat 0)` and an unfired stop.
+- **Observable outcome**: on a settled loopback pair with a seeded accepted client
+  bidirectional stream, a client `StreamHandle.read?` call with an unfired stop and an
+  already-due relative deadline `some 0` resolves exactly `.error .deadline`. After bounded
+  deterministic command turns, the saved `HarnessClock.pending` observation equals the
+  pre-call baseline, so no timer was armed for the already-due absolute instant (the base
+  timer, when present, is advanced only after the reading is saved, as cleanup so the call
+  can settle). The stop cell has no waiter, the stream handle remains open, both connections
+  stay `.established`, and a later `read?` after the peer writes and finishes a named payload
+  returns exactly `.ok (.data payload true)` followed by empty data without FIN. Teardown
+  resolves `.ok ()` with no harness timers remaining.
+- **Reachability / Base observation**: `red` at
+  `d99d13e173099730ae58a1c92dffefda921f035e`. Base `StreamCore.awaitReplyRace`
+  (`Stream.lean:1303-1331`) spawns the expiry task and `HarnessClock.clock.sleep` with a zero
+  offset inserts a timer into `HarnessClock.pending` (`Runtime/Clock.lean:284-296`), so the
+  saved observation is baseline plus one and the base task settles only after the harness
+  clock advances. The scenario's pending-baseline assertion fails against base; no watchdog
+  timeout is used.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-cancel2'
+  ```
+
+### CT3
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-cancel2`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: the same public driver, stream, `StreamHandle.read?`, `Hooks`,
+  `HarnessClock`, and deterministic stop-task boundary as CT1, with a future 100 ms deadline
+  and an unfired stop.
+- **Observable outcome**: on a settled loopback pair with a seeded accepted client
+  bidirectional stream, a client `StreamHandle.read?` call parks with a future 100 ms deadline
+  and unfired stop; once the deadline timer is armed the peer writes and finishes a named
+  payload without any harness clock advance. The call returns exactly `.ok (.data payload
+  true)`. The scenario records `baseline` before parking, `pendingWhileArmed` immediately
+  after the deadline arm is observed and before the peer write/finish, and
+  `pendingAfterData` immediately after settlement without any clock advance. It asserts the
+  affirmative arm control `baseline < pendingWhileArmed`, then asserts
+  `pendingAfterData ≤ baseline` (the operation timer is not left above the pre-exchange
+  baseline, isolating it from engine-owned harness timer drift during the peer exchange) and
+  `pendingAfterData < pendingWhileArmed` (the armed deadline timer was retired); the stop cell
+  has no waiter. Firing the stop late is inert, the stream handle stays open, both
+  connections stay `.established`, and a subsequent `read?` returns empty data without FIN
+  (no duplicate bytes). Teardown resolves `.ok ()` with no harness timers remaining.
+- **Reachability / Base observation**: `red` at
+  `d99d13e173099730ae58a1c92dffefda921f035e`; revised CT3 assertion decision record:
+  `/home/maren/.omp/agent/retro-journal/2026-12-21-leanin-quic-m8-ct-ct3-rev.md`. Base
+  `StreamCore.awaitReplyRace` (`Stream.lean:1303-1331`) lets the data reply win `Leaf.race`
+  and cancels the losing expiry task, but `HarnessClock.clock.sleep` does not retire its
+  harness timer (`Runtime/Clock.lean:284-296`), leaving the operation timer outstanding after
+  data settlement. Base re-red observed `baseline = 2` and `pendingAfterData = 3` (failing
+  `pendingAfterData ≤ baseline` and `pendingAfterData < pendingWhileArmed` while
+  `baseline < pendingWhileArmed` passed); green observed `baseline = 2` and
+  `pendingAfterData = 1` (engine-owned harness timers changed during the peer exchange), so
+  the revised assertions pass. The exact data result and no-duplicate/no-loss behavior
+  already hold on base.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-cancel2'
+  ```
+
+### CT4
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-cancel2`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: the same public driver, stream, `StreamHandle.read?`, `Hooks`,
+  `HarnessClock`, and deterministic stop-task boundary as CT1, across repeated calls on one
+  established stream.
+- **Observable outcome**: on a settled loopback pair with a seeded accepted client
+  bidirectional stream, a first client `StreamHandle.read?` with a pre-fired stop and future
+  100 ms deadline resolves exactly `.error .cancelled` and leaves `HarnessClock.pending`
+  equal to the pre-call baseline; a second call with the same already-fired stop and an
+  expired deadline `some 0` also resolves exactly `.error .cancelled`, starts from the
+  baseline, and arms no stale timer across the repeated calls, with zero stop-cell waiters
+  and unchanged peer stream credit. After the peer writes and finishes a named payload, a
+  later `read?` returns exactly `.ok (.data payload true)`, an immediately following `read?`
+  returns empty data without FIN, and a stop fired after the data is inert; the handle stays
+  open and both connections stay `.established`. Teardown resolves `.ok ()` with no harness
+  timers remaining.
+- **Reachability / Base observation**: `red` at
+  `d99d13e173099730ae58a1c92dffefda921f035e`. The first pre-fired-stop/future-deadline call
+  goes through base `StreamCore.awaitReplyRace` (`Stream.lean:1303-1331`) and
+  `HarnessClock.clock.sleep` (`Runtime/Clock.lean:284-296`), arming a harness timer that
+  remains pending after settlement, so the scenario's pending assertion fails against base at
+  baseline plus one; the repeated-call and late-signal outcomes are additionally asserted as
+  preservation.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-cancel2'
+  ```
+
+### CT5
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-cancel2`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ServerHandle.close`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.observation` including the additive
+  `ConnectionObservation.cancelArmRegistrations`, `ConnectionHandle.shutdown`,
+  `StreamHandle.read?`, `StreamHandle.write`, `StreamHandle.flush`, `StreamHandle.finish`,
+  `StreamHandle.closed`, `ReadResult`, explicit `LeanIn.Runtime.Hooks`, a `HarnessClock`
+  clock, and a deterministic stop task, over real loopback UDP endpoints and real TLS 1.3.
+- **Observable outcome**: on a settled loopback pair with a seeded accepted client
+  bidirectional stream whose exact named payload with FIN has already been delivered to the
+  client, a client `StreamHandle.read?` call with an unfired stop and a future 100 ms deadline
+  returns exactly `.ok (.data payload true)`. The `cancelArmRegistrations` observation
+  captured before and after the call is unchanged at zero, `HarnessClock.pending` stays at the
+  pre-call baseline, `Task.Join.waiterCount` on the stop cell is zero, the stream handle
+  stays open, both connections stay `.established`, and a subsequent `read?` returns empty
+  data without FIN. Teardown resolves `.ok ()` with no harness timers remaining.
+- **Reachability / Base observation**: `new surface` at
+  `d99d13e173099730ae58a1c92dffefda921f035e` for the additive public observation boundary
+  `ConnectionObservation.cancelArmRegistrations`. Absence evidence: base `Types.lean`
+  `ConnectionObservation` (lines 174-194) declares no `cancelArmRegistrations` field, and
+  `grep -n "cancelArmRegistrations" packages/quic-driver/QuicDriver/Types.lean packages/quic-driver/QuicDriver/Session.lean packages/quic-driver/QuicDriver/Loop.lean`
+  exits 1 with no output (0 hits). The compile probe
+  `printf 'import QuicDriver\n#check (fun (o : QuicDriver.ConnectionObservation) => o.cancelArmRegistrations)\n' | (cd packages/quic-driver && lake env lean --load-dynlib=$PWD/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --stdin)`
+  exits 1 on base with `Invalid field \`cancelArmRegistrations\`` because the field is
+  unknown. Detector-validity control: the same literal search
+  `grep -nE "pendingStreamOpens|sendBufferReuses" packages/quic-driver/QuicDriver/Types.lean packages/quic-driver/QuicDriver/Session.lean packages/quic-driver/QuicDriver/Loop.lean`
+  exits 0 with matches in `Types.lean` (lines 190 and 193), `Session.lean`, and `Loop.lean`,
+  and the same compile probe resolving `o.pendingStreamOpens` and `o.sendBufferReuses`
+  with `--load-dynlib` exits 0 and prints both field types on base. Equivalent-exposure check: the existing `ConnectionObservation` fields
+  (`pendingStreamOpens`, `sendBufferReuses`), `TurnObservation` counters,
+  `HarnessClock.pending`, and `Task.Join.waiterCount stop.cell` expose no per-operation
+  cancellation-arm registration and remain at their pre-call baseline on the base
+  immediate-data path, so none exposes the new no-arm guarantee under another name. No
+  pre-fix red or cut is constructed for CT5; the base immediate-data behavior with existing
+  fields alone returns the exact payload with FIN, pending baseline, and zero stop waiters.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-cancel2'
+  ```

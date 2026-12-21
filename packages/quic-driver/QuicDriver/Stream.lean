@@ -792,11 +792,97 @@ def awaitJoin {α : Type} (join : LeanIn.Task.Join (Except DriverError α)) :
     | .ok value => k (.ok value) ctx'
     | .error error => k (.error error) ctx')⟩
 
+/-- Absolute arm payload stored on one parked read/open. `deadlineAt?` is an absolute
+`Quic.Time` (monotone nanoseconds), not a relative offset; `none` means no arm. -/
+structure CancelArm where
+  stop? : Option (LeanIn.Task.Task Unit) := none
+  deadlineAt? : Option Quic.Time := none
+
+private structure CompletionImpl (α : Type) where
+  deliver : (LeanIn.Task.Item → BaseIO Unit) → Except DriverError α → IO Unit
+
+private structure CompletionSpec (α : Type) where
+  ty : Type
+  ofImpl : CompletionImpl α → ty
+  toImpl : ty → CompletionImpl α
+
+private def completionSpecImpl (α : Type) : CompletionSpec α where
+  ty := CompletionImpl α
+  ofImpl := id
+  toImpl := id
+
+private opaque completionSpec (α : Type) : CompletionSpec α := completionSpecImpl α
+
+/-- One-shot parked awaitable: either a captured `EAsync` continuation delivered through a push
+route or an S1 compatibility adapter over a `Join`. It allocates no `Task.Join`, spawns no task,
+and never calls `Leaf.race`. -/
+def Completion (α : Type) : Type := (completionSpec α).ty
+
+namespace Completion
+
+private def ofImpl {α : Type} (impl : CompletionImpl α) : Completion α :=
+  (completionSpec α).ofImpl impl
+
+private def toImpl {α : Type} (completion : Completion α) : CompletionImpl α :=
+  (completionSpec α).toImpl completion
+
+/-- Capture the parked `EAsync` continuation and its context in a one-shot cell. -/
+def ofStep {α : Type} (ctx : LeanIn.Task.Ctx)
+    (k : Except DriverError α → LeanIn.Task.Ctx → IO Unit) : IO (Completion α) := do
+  let state ← Std.Mutex.new
+    (some (ctx, k) :
+      Option (LeanIn.Task.Ctx × (Except DriverError α → LeanIn.Task.Ctx → IO Unit)))
+  pure (ofImpl
+    { deliver := fun push result => do
+        let entry? ← state.atomically do
+          let current ← get
+          match current with
+          | some entry =>
+              set (none : Option
+                (LeanIn.Task.Ctx × (Except DriverError α → LeanIn.Task.Ctx → IO Unit)))
+              pure (some entry)
+          | none => pure none
+        match entry? with
+        | some (ctx, k) =>
+            let _ ← (push (LeanIn.Task.Item.ofDeferred ctx (fun ctx' => k result ctx')) :
+              BaseIO Unit)
+            pure ()
+        | none => pure () })
+
+/-- S1 compatibility adapter over a Join-backed reply. -/
+def fromJoin {α : Type} (reply : LeanIn.Task.Join (Except DriverError α)) :
+    Completion α :=
+  ofImpl
+    { deliver := fun push result =>
+        LeanIn.Task.Join.resolveFirst reply push result }
+
+/-- Deliver the result once through `push`; later deliveries are inert. -/
+def deliver {α : Type} (completion : Completion α)
+    (push : LeanIn.Task.Item → BaseIO Unit) (result : Except DriverError α) : IO Unit :=
+  (toImpl completion).deliver push result
+
+end Completion
+
+/-- Run `body` with the current `EAsync` continuation captured in a completion. If `body`
+finishes with `.error e`, resume the caller with `.error e`; if `body` returns `.ok ()`, the
+caller stays suspended until `completion.deliver` pushes the result. `body` must register the
+completion before returning `.ok ()`. -/
+def suspend {α : Type}
+    (body : Completion α → LeanIn.Task.EAsync DriverError Unit) :
+    LeanIn.Task.EAsync DriverError α :=
+  ⟨fun k ctx => do
+    let completion ← Completion.ofStep ctx k
+    (body completion).step (fun result ctx' =>
+      match result with
+      | .ok () => pure ()
+      | .error error => k (.error error) ctx') ctx⟩
+
 /-- One parked stream-open request in the FIFO admission queue. -/
 structure PendingOpen where
   token : Nat
   kind : Quic.StreamType
-  reply : LeanIn.Task.Join (Except DriverError Quic.StreamId)
+  completion : Completion Quic.StreamId
+  arm : CancelArm := {}
 
 /-- One parked stream read in the connection owner lane. -/
 structure PendingStreamRead where
@@ -804,7 +890,8 @@ structure PendingStreamRead where
   sid : Quic.StreamId
   token : Nat
   maxBytes : Nat
-  reply : LeanIn.Task.Join (Except DriverError ReadBytesResult)
+  completion : Completion ReadBytesResult
+  arm : CancelArm := {}
 
 private structure AdmissionQueueImpl where
   entries : List PendingOpen := []
@@ -871,9 +958,11 @@ def removeToken (queue : AdmissionQueue) (token : Nat) :
 def takeAll (queue : AdmissionQueue) : AdmissionQueue × List PendingOpen :=
   (empty, (toImpl queue).entries)
 
-def replies (queue : AdmissionQueue) :
-    List (LeanIn.Task.Join (Except DriverError Quic.StreamId)) :=
-  (toImpl queue).entries.map (fun entry => entry.reply)
+def entries (queue : AdmissionQueue) : List PendingOpen :=
+  (toImpl queue).entries
+
+def completions (queue : AdmissionQueue) : List (Completion Quic.StreamId) :=
+  (toImpl queue).entries.map (fun entry => entry.completion)
 
 end AdmissionQueue
 
@@ -1227,23 +1316,15 @@ def StreamBackend.make (ops : StreamBackendOps) : StreamBackend :=
 private def StreamBackend.opsOf (backend : StreamBackend) : StreamBackendOps :=
   ((streamBackendSpec).toImpl backend).ops
 
-/-- Result of one owner-lane direct stream-open attempt: resolved immediately with a value or
-typed error, or parked inline with its withdrawal token and reply cell. -/
-inductive OpenAttempt where
-  | resolved (result : Except DriverError Quic.StreamId)
-  | parked (token : Nat) (reply : LeanIn.Task.Join (Except DriverError Quic.StreamId))
-  /-- Before peer transport parameters are known the connection's queued open path still
-  drives the owner-lane turn that reports the immediate engine refusal. -/
-  | fallback
-
 /-- Owner-lane direct stream-open operations for the client session; absent on the server
 queue path. -/
 structure DirectOpenOps where
-  /-- Try to open inline; park with an inline registered reply only when admission is
-  required. -/
-  openAttempt : Quic.StreamType → LeanIn.Task.EAsync DriverError OpenAttempt
-  /-- Withdraw a still-parked open inline on owner-lane state without consuming credit/index. -/
-  withdrawOpen : Nat → LeanIn.Task.EAsync DriverError Unit
+  /-- Immediate open result, or suspend/register on the owner-lane pending open arm set.
+  `stop? = none` and `deadline? = none` is the unbounded open; cancelable open passes the
+  caller's stop and relative deadline offset. -/
+  «open» : Quic.StreamType → Option (LeanIn.Task.Task Unit) →
+      Option Std.Time.Millisecond.Offset →
+      LeanIn.Task.EAsync DriverError Quic.StreamId
 
 /-- Connection-supplied operations behind parked and cancelable stream opens. -/
 structure OpenBackendOps where
@@ -1619,12 +1700,6 @@ private def beginOpenRequest (backend : OpenBackend) (kind : Quic.StreamType) :
   ops.beginOpen kind token reply
   pure (token, reply)
 
-private def resolvedOpen (result : Except DriverError Quic.StreamId) :
-    LeanIn.Task.EAsync DriverError Quic.StreamId := do
-  match result with
-  | .ok sid => pure sid
-  | .error error => throw error
-
 /-- Park and wait for a stream-open admission, unbounded, returning its stream identifier. -/
 def openUnbounded (backend : OpenBackend) (kind : Quic.StreamType) :
     LeanIn.Task.EAsync DriverError Quic.StreamId := do
@@ -1632,12 +1707,7 @@ def openUnbounded (backend : OpenBackend) (kind : Quic.StreamType) :
   match ops.direct with
   | some direct =>
       ops.guard
-      match ← direct.openAttempt kind with
-      | .resolved result => resolvedOpen result
-      | .parked _ reply => awaitOpen reply
-      | .fallback =>
-          let (_, reply) ← beginOpenRequest backend kind
-          awaitOpen reply
+      direct.«open» kind none none
   | none =>
       let (_, reply) ← beginOpenRequest backend kind
       awaitOpen reply
@@ -1683,25 +1753,7 @@ def openCancelable (backend : OpenBackend) (kind : Quic.StreamType)
   match ops.direct with
   | some direct =>
       ops.guard
-      match ← direct.openAttempt kind with
-      | .resolved result => resolvedOpen result
-      | .parked token reply =>
-          match ← awaitReplyRace hooks clock stop deadline reply with
-          | .reply result =>
-              match result with
-              | .ok sid => pure sid
-              | .error error => throw error
-          | .stopped => retireOpenWith (direct.withdrawOpen token) reply .cancelled
-          | .timedOut => retireOpenWith (direct.withdrawOpen token) reply .deadline
-      | .fallback =>
-          let (token, reply) ← beginOpenRequest backend kind
-          match ← awaitReplyRace hooks clock stop deadline reply with
-          | .reply result =>
-              match result with
-              | .ok sid => pure sid
-              | .error error => throw error
-          | .stopped => retireOpen ops token reply .cancelled
-          | .timedOut => retireOpen ops token reply .deadline
+      direct.«open» kind (some stop) deadline
   | none =>
       let (token, reply) ← beginOpenRequest backend kind
       match ← awaitReplyRace hooks clock stop deadline reply with
