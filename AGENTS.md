@@ -73,7 +73,16 @@ which of the two ran.
   `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && lake exe quic-driver-check'`
   (22 behavior contract groups, 215 cases, through `tests/driver-check.sh`, which generates
   temporary CA, server, and client credentials with OpenSSL at run time; the executable links
-  OpenSSL and libuv with `-lssl -lcrypto -luv`). The `QuicDriver` library exposes
+  OpenSSL and libuv with `-lssl -lcrypto -luv`). A non-default measurement-only benchmark
+  executable, `quic-driver-bench` (same `-lssl -lcrypto -luv` link arguments), runs the
+  hot-path harness through
+  `nix develop "path:$PWD" -c bash -c 'bash packages/quic-driver/bench/run.sh'` from the
+  repository root or `bash bench/run.sh` from the package root; the runner generates temporary
+  credentials, and running `lake exe quic-driver-bench` directly requires
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`. The harness is not part of
+  `lake build` or `quic-driver-check`, and its recorded run and prioritized costs are in
+  `packages/quic-driver/bench/REPORT.md`. The `QuicDriver` library exposes
   `DriverError` (including typed `wrongLane`, `turnReentrant`, `ownerWakeUnavailable`,
   `ownerWakeRefused`, the stream lifecycle causes `cancelled`, `deadline`, `idleTimeout`,
   `admissionFull`, `sendBufferLimitExceeded`, and `wrongDirection`, with identity-free
