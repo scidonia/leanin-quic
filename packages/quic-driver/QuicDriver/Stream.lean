@@ -84,10 +84,12 @@ private structure StreamLocalState where
   finDelivered : Bool := false
   /-- Whether a local `takeData` call has already delivered a pending peer reset. -/
   resetDelivered : Bool := false
-  /-- Whether a local `takeData` call has already delivered a pending peer stop-sending. -/
-  stoppedDelivered : Bool := false
   /-- Whether a local `takeData` call has already delivered a pending closed terminal. -/
   closedDelivered : Bool := false
+  /-- Unread receive-side bytes mirrored from the engine for complete-response delivery. -/
+  recvUnread : Quic.Bytes := []
+  /-- Whether the mirrored receive bytes reach a received FIN boundary not yet delivered. -/
+  recvFin : Bool := false
   /-- Application error code of a locally sent STOP_SENDING, when recorded. -/
   stopSendingSent : Option Nat := none
   /-- Whether a local write-half finish has already succeeded on this handle. -/
@@ -154,8 +156,9 @@ structure StreamLocalView where
   peerStopped : Option Nat
   finDelivered : Bool
   resetDelivered : Bool
-  stoppedDelivered : Bool
   closedDelivered : Bool
+  recvUnreadLength : Nat
+  recvFin : Bool
   stopSendingSent : Option Nat
   finished : Bool
   deriving Repr, DecidableEq, BEq
@@ -186,8 +189,9 @@ def view (streamLocal : StreamLocal) : IO StreamLocalView :=
         peerStopped := st.peerStopped
         finDelivered := st.finDelivered
         resetDelivered := st.resetDelivered
-        stoppedDelivered := st.stoppedDelivered
         closedDelivered := st.closedDelivered
+        recvUnreadLength := st.recvUnread.length
+        recvFin := st.recvFin
         stopSendingSent := st.stopSendingSent
         finished := st.finished }
 
@@ -258,6 +262,45 @@ private def checkOpen (st : StreamLocalState) : Except DriverError Unit :=
         match st.peerStopped with
         | some code => .error (.streamStopped code)
         | none => .ok ()
+
+/-- Send-side check for a local `stopSending` request: peer STOP_SENDING is a send-side
+signal and does not prevent asking the peer to stop sending to us. -/
+private def checkStopSending (st : StreamLocalState) : Except DriverError Unit :=
+  if st.localClosed then
+    .error .handleClosed
+  else if st.idleTimedOut then
+    .error .idleTimeout
+  else if st.connectionClosed then
+    .error (.engine .connectionClosed)
+  else
+    match st.peerReset with
+    | some code => .error (.streamReset code)
+    | none => .ok ()
+
+/-- Preserve an unread complete received response across a peer reset or connection close;
+partial unread data without FIN is discarded. Local close clears every mirrored byte. -/
+private def preserveOrClearRecv (st : StreamLocalState) : StreamLocalState :=
+  if st.recvFin && !st.finDelivered then st
+  else { st with recvUnread := [], recvFin := false }
+
+/-- Consume up to `maxBytes` from the mirrored unread receive bytes, returning the taken prefix
+and whether it reached the stream's FIN boundary. -/
+private def takeMirrorFrom (st : StreamLocalState) (maxBytes : Nat) :
+    Option (Quic.Bytes × Bool) × StreamLocalState :=
+  if !(st.recvFin && !st.finDelivered) then
+    (none, st)
+  else if maxBytes == 0 then
+    (none, st)
+  else
+    let taken := st.recvUnread.take maxBytes
+    let rest := st.recvUnread.drop maxBytes
+    let reachesFin := rest.isEmpty && st.recvFin
+    let st' :=
+      { st with
+          recvUnread := rest
+          recvFin := if reachesFin then false else st.recvFin
+          finDelivered := st.finDelivered || reachesFin }
+    (some (taken, reachesFin), st')
 
 private inductive WriteStep where
   | accepted
@@ -369,10 +412,6 @@ def markResetDelivered (streamLocal : StreamLocal) : IO Unit :=
   (toImpl streamLocal).storage.atomically do
     modify fun st => { st with resetDelivered := true }
 
-def markStoppedDelivered (streamLocal : StreamLocal) : IO Unit :=
-  (toImpl streamLocal).storage.atomically do
-    modify fun st => { st with stoppedDelivered := true }
-
 def markClosedDelivered (streamLocal : StreamLocal) : IO Unit :=
   (toImpl streamLocal).storage.atomically do
     modify fun st => { st with closedDelivered := true }
@@ -380,6 +419,41 @@ def markClosedDelivered (streamLocal : StreamLocal) : IO Unit :=
 def precheck (streamLocal : StreamLocal) : IO (Except DriverError Unit) :=
   (toImpl streamLocal).storage.atomically do
     pure (checkOpen (← get))
+
+/-- Send-side precheck for a local `stopSending` request, ignoring a received peer
+STOP_SENDING. -/
+def stopSendingPrecheck (streamLocal : StreamLocal) : IO (Except DriverError Unit) :=
+  (toImpl streamLocal).storage.atomically do
+    pure (checkStopSending (← get))
+
+/-- Update the unread receive mirror from engine receive state for an active stream. -/
+def syncRecv (streamLocal : StreamLocal) (unread : Quic.Bytes) (completeFin : Bool) : IO Unit :=
+  (toImpl streamLocal).storage.atomically do
+    let st ← get
+    if st.localClosed || st.peerReset.isSome || st.connectionClosed || st.idleTimedOut then
+      pure ()
+    else
+      set { st with
+            recvUnread := unread
+            recvFin := completeFin && !st.finDelivered }
+
+/-- Seed the unread receive mirror when a local handle is created for an existing stream. -/
+def seedRecv (streamLocal : StreamLocal) (unread : Quic.Bytes) (completeFin : Bool) : IO Unit :=
+  (toImpl streamLocal).storage.atomically do
+    let st ← get
+    set { st with
+          recvUnread := unread
+          recvFin := completeFin && !st.finDelivered }
+
+/-- Consume a bounded prefix of a preserved complete response from the receive mirror. -/
+def takeMirror (streamLocal : StreamLocal) (maxBytes : Nat) :
+    IO (Option (Quic.Bytes × Bool)) :=
+  (toImpl streamLocal).storage.atomically do
+    let st ← get
+    match takeMirrorFrom st maxBytes with
+    | (result, st') =>
+        if result.isSome then set st' else pure ()
+        pure result
 
 /-- Check whether a write-half finish may run: termination errors refuse first, an already
 finished open stream reports `ok true`, and an unfinished open stream reports `ok false`. -/
@@ -404,7 +478,9 @@ def close (streamLocal : StreamLocal) : IO Bool := do
     let st ← get
     if st.closed then pure false
     else
-      set { st with closed := true, localClosed := true }
+      set { st with
+              closed := true, localClosed := true,
+              recvUnread := [], recvFin := false }
       pure true
   if changed then
     publishClosed impl
@@ -414,28 +490,35 @@ def close (streamLocal : StreamLocal) : IO Bool := do
 def markClosed (streamLocal : StreamLocal) : IO Unit := do
   let impl := toImpl streamLocal
   impl.storage.atomically do
-    modify fun st => { st with closed := true, localClosed := true }
+    modify fun st => { st with
+      closed := true, localClosed := true, recvUnread := [], recvFin := false }
   publishClosed impl
   wakeWriters impl
 
 def markConnectionClosed (streamLocal : StreamLocal) : IO Unit := do
   let impl := toImpl streamLocal
   impl.storage.atomically do
-    modify fun st => { st with closed := true, connectionClosed := true }
+    modify fun st =>
+      let st := preserveOrClearRecv st
+      { st with closed := true, connectionClosed := true }
   publishClosed impl
   wakeWriters impl
 
 def markIdleTimeout (streamLocal : StreamLocal) : IO Unit := do
   let impl := toImpl streamLocal
   impl.storage.atomically do
-    modify fun st => { st with closed := true, idleTimedOut := true }
+    modify fun st =>
+      let st := preserveOrClearRecv st
+      { st with closed := true, idleTimedOut := true }
   publishClosed impl
   wakeWriters impl
 
 def markReset (streamLocal : StreamLocal) (code : Nat) : IO Unit := do
   let impl := toImpl streamLocal
   impl.storage.atomically do
-    modify fun st => { st with peerReset := some code }
+    modify fun st =>
+      let st := preserveOrClearRecv st
+      { st with peerReset := some code }
   wakeWriters impl
 
 def markStopped (streamLocal : StreamLocal) (code : Nat) : IO Unit := do
@@ -454,24 +537,34 @@ def isClosed (streamLocal : StreamLocal) : IO Bool := do
   let flag ← LeanIn.Runtime.AtomicUInt64.loadAcquire (toImpl streamLocal).closedFlag
   pure (flag != 0)
 
-def readPrecheck (streamLocal : StreamLocal) :
+def readPrecheck (streamLocal : StreamLocal) (maxBytes : Nat) :
     IO (Except DriverError (Option ReadResult)) :=
   (toImpl streamLocal).storage.atomically do
     let st ← get
-    if st.localClosed then pure (.error .handleClosed)
-    else if st.idleTimedOut then pure (.error .idleTimeout)
-    else if st.connectionClosed then pure (.error (.engine .connectionClosed))
+    if st.localClosed then
+      pure (.error .handleClosed)
+    else if (st.peerReset.isSome || st.connectionClosed || st.idleTimedOut)
+        && st.recvFin && !st.finDelivered then
+      if maxBytes == 0 then
+        pure (.ok (some (.data [] false)))
+      else
+        match takeMirrorFrom st maxBytes with
+        | (some (bytes, reachesFin), st') =>
+            set st'
+            pure (.ok (some (.data bytes reachesFin)))
+        | (none, _) => pure (.ok none)
+    else if st.idleTimedOut then
+      pure (.error .idleTimeout)
+    else if st.connectionClosed then
+      pure (.error (.engine .connectionClosed))
     else
       match st.peerReset with
       | some code => pure (.ok (some (.reset code)))
       | none =>
-          match st.peerStopped with
-          | some code => pure (.ok (some (.stopped code)))
-          | none =>
-              if st.finDelivered then
-                pure (.ok (some (.data [] false)))
-              else
-                pure (.ok none)
+          if st.finDelivered then
+            pure (.ok (some (.data [] false)))
+          else
+            pure (.ok none)
 
 /-- Allocate a local token identifying one pending read registration on this stream. -/
 def allocPendingToken (streamLocal : StreamLocal) : IO Nat :=
@@ -591,19 +684,89 @@ structure StreamSideState where
   pendingOpens : AdmissionQueue := AdmissionQueue.empty
   resets : List (Quic.StreamId × Nat) := []
   stops : List (Quic.StreamId × Nat) := []
+  /-- Engine-derived unread receive mirror per stream: unread bytes and complete-FIN state. -/
+  recvMirrors : List (Quic.StreamId × Quic.Bytes × Bool) := []
 
 def StreamSideState.findLocal? (streams : StreamSideState) (sid : Quic.StreamId) :
     Option StreamLocal :=
   (streams.locals.find? (fun entry => entry.1 == sid)).map Prod.snd
 
+/-- Read-side terminal lookup: only peer RESET_STREAM is a read terminal; peer STOP_SENDING is
+send-side only. -/
 def StreamSideState.terminal? (streams : StreamSideState) (sid : Quic.StreamId) :
     Option ReadResult :=
   match streams.resets.find? (fun entry => entry.1 == sid) with
   | some entry => some (.reset entry.2)
+  | none => none
+
+/-- Send-side terminal lookup: both peer RESET_STREAM and peer STOP_SENDING refuse send
+operations. -/
+def StreamSideState.sendTerminal? (streams : StreamSideState) (sid : Quic.StreamId) :
+    Option ReadResult :=
+  match streams.terminal? sid with
+  | some result => some result
   | none =>
       match streams.stops.find? (fun entry => entry.1 == sid) with
       | some entry => some (.stopped entry.2)
       | none => none
+
+def StreamSideState.peerStopped? (streams : StreamSideState) (sid : Quic.StreamId) :
+    Option Nat :=
+  (streams.stops.find? (fun entry => entry.1 == sid)).map Prod.snd
+
+def StreamSideState.mirrorOf? (streams : StreamSideState) (sid : Quic.StreamId) :
+    Option (Quic.Bytes × Bool) :=
+  match streams.recvMirrors.find? (fun entry => entry.1 == sid) with
+  | none => none
+  | some entry => some (entry.2.1, entry.2.2)
+
+def StreamSideState.setMirror (streams : StreamSideState) (sid : Quic.StreamId)
+    (unread : Quic.Bytes) (completeFin : Bool) : StreamSideState :=
+  { streams with
+      recvMirrors :=
+        (streams.recvMirrors.filter (fun entry => entry.1 != sid)) ++
+          [(sid, unread, completeFin)] }
+
+/-- Preserve a complete mirrored response across a terminal event, clearing partial bytes. -/
+def StreamSideState.preserveMirror (streams : StreamSideState) (sid : Quic.StreamId) :
+    StreamSideState :=
+  match streams.mirrorOf? sid with
+  | some (_, completeFin) =>
+      if completeFin then streams else streams.setMirror sid [] false
+  | none => streams
+
+def StreamSideState.preserveAllMirrors (streams : StreamSideState) : StreamSideState :=
+  { streams with
+      recvMirrors :=
+        streams.recvMirrors.map (fun entry =>
+          if entry.2.2 then entry else (entry.1, [], false)) }
+
+/-- Unread receive state derived from an engine stream entry: contiguous unread bytes and
+whether they reach a received, undelivered FIN boundary. -/
+def engineRecvMirror {S : Type} (state : Quic.Connection.Engine.State S)
+    (sid : Quic.StreamId) : Option (Quic.Bytes × Bool) :=
+  match state.streams.entries.find? (fun entry => entry.id == sid) with
+  | none => none
+  | some entry =>
+      let unread := state.streamDataAvailable sid
+      let reachesFin :=
+        entry.finSeen && !entry.finDelivered &&
+          match entry.finalSize with
+          | some finalSize => decide (finalSize ≤ entry.readOffset + unread.length)
+          | none => false
+      some (unread, reachesFin)
+
+def StreamSideState.syncMirrorsFromEngine {S : Type} (streams : StreamSideState)
+    (state : Quic.Connection.Engine.State S) (skip : List Quic.StreamId) :
+    StreamSideState :=
+  state.streams.entries.foldl
+    (fun current entry =>
+      if skip.contains entry.id then current
+      else
+        match engineRecvMirror state entry.id with
+        | some (unread, completeFin) => current.setMirror entry.id unread completeFin
+        | none => current)
+    streams
 
 def StreamSideState.appendCode (entries : List (Quic.StreamId × Nat))
     (sid : Quic.StreamId) (code : Nat) : List (Quic.StreamId × Nat) :=
@@ -865,8 +1028,8 @@ def closed (handle : StreamHandle) : IO Bool :=
 
 /-- Buffer bytes for later submission on this stream, within the configured bound and with
 backpressure while the bound is reached. Refuses a locally closed handle, an owning connection
-that closed or timed out, a peer reset/stop notification, or a single write larger than the
-configured bound with the matching typed error. -/
+that closed or timed out, a peer reset, a peer STOP_SENDING send-side signal, or a single write
+larger than the configured bound with the matching typed error. -/
 def write (handle : StreamHandle) (bytes : Quic.Bytes) :
     LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl handle
@@ -925,9 +1088,10 @@ def reset (handle : StreamHandle) (code : Nat) : LeanIn.Task.EAsync DriverError 
   | none => ops.reset impl.id impl.streamLocal code
 
 /-- Ask the peer to stop sending on this stream by sending `stopSending` with application
-error code `code`, mapping to the engine `stopSending` event. Refuses a locally closed handle,
-a peer reset/stop notification, an unrepresentable application error code (engine codec
-refusal), or an engine stream refusal. Local buffered bytes are unaffected. -/
+error code `code`, mapping to the engine `stopSending` event. This is a receive-side request
+independent of a peer STOP_SENDING: it refuses a locally closed handle, a peer reset, an
+unrepresentable application error code (engine codec refusal), or an engine stream refusal.
+Local buffered bytes and read state are unaffected. -/
 def stopSending (handle : StreamHandle) (code : Nat) :
     LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl handle
@@ -968,11 +1132,12 @@ private def retireRead (id : Quic.StreamId) (streamLocal : StreamLocal)
           | .error error => throw error
           | .ok () => throw cause
 
-/-- Read up to `maxBytes` contiguous bytes from this stream. Waits while no data, FIN, reset, or
-stop-sending outcome is available; a zero-byte bound returns the current engine read result
-immediately. A peer RESET_STREAM or STOP_SENDING action is delivered as `ReadResult.reset` or
-`ReadResult.stopped` with its application error code. Consumed bytes advance the engine's
-receive credit frames. -/
+/-- Read up to `maxBytes` contiguous bytes from this stream. Waits while no data, FIN, reset,
+close, or complete-response outcome is available; a zero-byte bound returns the current engine
+read result immediately. A preserved unread complete received response is delivered before a
+later reset or connection-close terminal; a peer RESET_STREAM is delivered as
+`ReadResult.reset` with its application error code. Peer STOP_SENDING is send-side only and is
+never a read result. Consumed bytes advance the engine's receive credit frames. -/
 def read (handle : StreamHandle) (maxBytes : Nat) :
     LeanIn.Task.EAsync DriverError ReadResult := do
   let impl := toImpl handle
@@ -981,7 +1146,7 @@ def read (handle : StreamHandle) (maxBytes : Nat) :
   match ops.direct with
   | some direct => direct.read impl.id impl.streamLocal maxBytes
   | none =>
-      match ← streamLiftIO (StreamLocal.readPrecheck impl.streamLocal) with
+      match ← streamLiftIO (StreamLocal.readPrecheck impl.streamLocal maxBytes) with
       | .error error => throw error
       | .ok (some result) => pure result
       | .ok none =>
@@ -1008,7 +1173,7 @@ def read? (handle : StreamHandle) (maxBytes : Nat)
   | some direct =>
       direct.readCancelable impl.id impl.streamLocal maxBytes hooks clock stop deadline
   | none =>
-      match ← streamLiftIO (StreamLocal.readPrecheck impl.streamLocal) with
+      match ← streamLiftIO (StreamLocal.readPrecheck impl.streamLocal maxBytes) with
       | .error error => throw error
       | .ok (some result) => pure result
       | .ok none =>

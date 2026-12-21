@@ -1017,7 +1017,11 @@ private def livop4Program : IOAsync Unit := do
   let stopWriteRef ← liftIO (IO.mkRef (none : Option (StreamOp WriteAccepted)))
   let stopFinishRef ← liftIO (IO.mkRef (none : Option (Except DriverError Unit)))
   let stopResetRef ← liftIO (IO.mkRef (none : Option (Except DriverError Unit)))
+  let stopResponseRef ← liftIO (IO.mkRef (none : Option TakeDataResult))
+  let stopAfterResponseRef ← liftIO (IO.mkRef (none : Option TakeDataResult))
+  let stopResponseSnapRef ← liftIO (IO.mkRef (none : Option StreamSnapshot))
   let stopStopRef ← liftIO (IO.mkRef (none : Option (Except DriverError Unit)))
+  let stopSnapAfterStopRef ← liftIO (IO.mkRef (none : Option StreamSnapshot))
   let sERef ← liftIO (IO.mkRef (none : Option Quic.StreamId))
   let resetRef ← liftIO (IO.mkRef (none : Option TakeDataResult))
   let afterResetRef ← liftIO (IO.mkRef (none : Option TakeDataResult))
@@ -1080,17 +1084,20 @@ private def livop4Program : IOAsync Unit := do
       | some sid =>
           match ← snapshotOf ctx sid with
           | some snap =>
-              if snap.stopSendingReceived == some 7 then
-                let first ← TurnContext.takeData ctx sid 8
-                let second ← TurnContext.takeData ctx sid 8
+              if snap.stopSendingReceived == some 7 && snap.finReceived then
+                let first ← TurnContext.takeData ctx sid 64
+                let second ← TurnContext.takeData ctx sid 64
                 stopFirstRef.set (some first)
                 stopSecondRef.set (some second)
-                stopSnapRef.set (← snapshotOf ctx sid)
+                stopSnapRef.set (some snap)
                 stopWriteRef.set (some (← TurnContext.write ctx sid (bytesOfBA "x") false))
                 stopFinishRef.set (some (← TurnContext.finish ctx sid))
                 stopResetRef.set (some (← TurnContext.reset ctx sid 5))
-                stopStopRef.set (some (← TurnContext.stopSending ctx sid 6))
-                stageRef.set 21
+                let stopResult ← TurnContext.stopSending ctx sid 6
+                let afterStopSnap ← snapshotOf ctx sid
+                stopStopRef.set (some stopResult)
+                stopSnapAfterStopRef.set afterStopSnap
+                stageRef.set 22
           | none => pure ()
       | none => pure ()
     else if stage == 30 then
@@ -1219,6 +1226,9 @@ private def livop4Program : IOAsync Unit := do
   let _ ← mustDriver "LIVOP4 reveal flush sD" (StreamHandle.flush pubD)
   let srvD ← mustDriver "LIVOP4 server accept sD" (ConnectionHandle.acceptStream pair.serverConn)
   liftIO (ensureEq "LIVOP4 server accepts sD" sD (StreamHandle.streamId srvD))
+  let _ ← mustDriver "LIVOP4 server write response sD" (StreamHandle.write srvD (bytesOf "reply"))
+  let _ ← mustDriver "LIVOP4 server flush response sD" (StreamHandle.flush srvD)
+  let _ ← mustDriver "LIVOP4 server finish response sD" (StreamHandle.finish srvD)
   liftIO (stageRef.set 20)
   let _ ← mustDriver "LIVOP4 server stopSending sD" (StreamHandle.stopSending srvD 7)
   let mut stopDone := false
@@ -1226,7 +1236,7 @@ private def livop4Program : IOAsync Unit := do
   while !stopDone && sa < 16 do
     mailboxBarrier pair.client
     requestTurnAndBarrier "LIVOP4 stop" pair.client
-    let stopValue ← liftIO stopStopRef.get
+    let stopValue ← liftIO stopResetRef.get
     stopDone := stopValue.isSome
     sa := sa + 1
   let stopFirst ← expectToken "LIVOP4 stopped first takeData" (← liftIO stopFirstRef.get)
@@ -1236,25 +1246,36 @@ private def livop4Program : IOAsync Unit := do
   let stopFinishSome ← liftIO stopFinishRef.get
   let stopResetSome ← liftIO stopResetRef.get
   let stopStopSome ← liftIO stopStopRef.get
+  let stopSnapAfterStop ← expectToken "LIVOP4 stopped after local stopSending snapshot"
+    (← liftIO stopSnapAfterStopRef.get)
   let stopWrite := stopWriteSome.getD (.refused .handleClosed)
   let stopFinish := stopFinishSome.getD (.ok ())
   let stopReset := stopResetSome.getD (.ok ())
-  let stopStop := stopStopSome.getD (.ok ())
+  let stopStop := stopStopSome.getD (.error .handleClosed)
   liftIO (do
-    expectTakeDataEq "LIVOP4 peer STOP_SENDING delivered once as .stopped 7"
-      (.stopped 7) stopFirst
-    expectTakeDataEq "LIVOP4 second takeData after STOP_SENDING returns .empty"
+    expectTakeDataData "LIVOP4 peer response data+FIN remains readable after STOP_SENDING"
+      "reply" true stopFirst
+    expectTakeDataEq "LIVOP4 takeData after response remains .empty (no .stopped terminal)"
       .empty stopSecond
-    ensureEq "LIVOP4 snapshot exposes stopSendingReceived code 7"
+    ensureEq "LIVOP4 snapshot exposes peer stopSendingReceived code 7"
       (some 7 : Option Nat) stopSnap.stopSendingReceived
+    ensureEq "LIVOP4 peer STOP_SENDING alone leaves stopSendingSent none"
+      (none : Option Nat) stopSnap.stopSendingSent
+    ensure "LIVOP4 response snapshot records complete FIN delivery"
+      (stopSnapAfterStop.finReceived && stopSnapAfterStop.finDelivered
+        && stopSnapAfterStop.recvAvailable == 0 && !stopSnapAfterStop.closed)
     expectRefused "LIVOP4 write after STOP_SENDING refuses streamStopped 7"
       (.streamStopped 7) stopWrite
     ensureEq "LIVOP4 finish after STOP_SENDING refuses streamStopped 7"
       (.error (.streamStopped 7) : Except DriverError Unit) stopFinish
     ensureEq "LIVOP4 reset after STOP_SENDING refuses streamStopped 7"
       (.error (.streamStopped 7) : Except DriverError Unit) stopReset
-    ensureEq "LIVOP4 stopSending after peer STOP_SENDING refuses streamStopped 7"
-      (.error (.streamStopped 7) : Except DriverError Unit) stopStop)
+    ensureEq "LIVOP4 local TurnContext.stopSending succeeds independently after peer STOP_SENDING"
+      (.ok () : Except DriverError Unit) stopStop
+    ensureEq "LIVOP4 snapshot separates local stopSendingSent 6 from peer stopSendingReceived 7"
+      (some 6 : Option Nat) stopSnapAfterStop.stopSendingSent
+    ensureEq "LIVOP4 snapshot retains peer stopSendingReceived 7 after local stopSending"
+      (some 7 : Option Nat) stopSnapAfterStop.stopSendingReceived)
   -- (e) Peer RESET_STREAM over buffered data.
   let pubE ← mustDriver "LIVOP4 open sE" (ConnectionHandle.openStream pair.client .bidi)
   let sE := StreamHandle.streamId pubE
@@ -1867,7 +1888,7 @@ def group : CheckGroup :=
           (runScenario "LIVOP2" livop2Program),
         checkIO "LIVOP3 writeOwned chunk ownership, immutability, all-or-nothing deferral, and empty chunks"
           (runScenario "LIVOP3" livop3Program),
-        checkIO "LIVOP4 takeData owned copy, exactly-once terminals and precedence, STOP_SENDING, and byte budget"
+        checkIO "LIVOP4 takeData owned copy, exactly-once terminals and precedence, directional STOP_SENDING, and byte budget"
           (runScenario "LIVOP4" livop4Program),
         checkIO "LIVOP5 flush, finish, reset, stopSending semantics, partial flush remainder, and snapshots"
           (runScenario "LIVOP5" livop5Program),

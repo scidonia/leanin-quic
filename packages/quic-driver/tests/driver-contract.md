@@ -222,22 +222,21 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   `.established`.
 
   *Accepted stopSending lifecycle*: a client bidi stream flushes `hello`, the server accepts
-  and reads it exactly (before-control); with a server `read 8` parked, an unflushed client
-  `tail` is buffered, and client `stopSending` with the configured `stopCode` resolves
-  `.ok ()`. The parked read resolves exactly `.ok (.stopped stopCode)` (not `.data tail ...`),
-  a further read returns the same, and server
-  `write`/`flush`/`finish`/`reset`/`stopSending` return exactly
-  `.error (.streamStopped stopCode)` with `closed` false. The server's peer reset reaches the
-  client carrying the same code: client reads return `.ok (.reset stopCode)` and client
-  `write`/`flush`/`finish`/`reset`/`stopSending` return exactly `.error (.streamReset
-  stopCode)`.
+  and reads it exactly (before-control); with a server `read 8` parked, client `stopSending`
+  with the configured `stopCode` resolves `.ok ()`. Peer STOP_SENDING is send-side-only: the
+  parked read stays parked (no `.stopped` terminal) across deterministic command turns.
+  Server `write`/`flush`/`finish`/`reset` return exactly `.error (.streamStopped stopCode)`
+  while local server `stopSending` succeeds `.ok ()`, with `closed` false. The server's engine
+  reset reaches the client carrying the same code: client reads return `.ok (.reset
+  stopCode)` and client `write`/`flush`/`finish`/`reset`/`stopSending` return exactly
+  `.error (.streamReset stopCode)`.
 
   *Symmetric server stopSending*: on a server bidi stream the client reads the flushed
   payload exactly (before-control); with a client `read 8` parked, server `stopSending
-  serverStopCode` resolves `.ok ()`, the parked read resolves `.ok (.stopped
-  serverStopCode)`, client `write`/`flush`/`finish`/`reset`/`stopSending` return exactly
-  `.error (.streamStopped serverStopCode)`, and the server then observes `.reset
-  serverStopCode` on its read and `.streamReset serverStopCode` refusals.
+  serverStopCode` resolves `.ok ()` and the parked read stays parked (no `.stopped` terminal).
+  Client `write`/`flush`/`finish`/`reset` return exactly `.error (.streamStopped
+  serverStopCode)` while local client `stopSending` succeeds `.ok ()`, and the server then
+  observes `.reset serverStopCode` on its read and `.streamReset serverStopCode` refusals.
 
   *Unidirectional stopSending buffer control*: on a client-initiated unidirectional stream
   with `keep` buffered, `stopSending` returns exactly
@@ -262,9 +261,12 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   *Close precedence*: on a peer-reset stream, server `StreamHandle.close` resolves `.ok ()`,
   `closed` becomes true, `write`/`flush`/`finish`/`reset`/`stopSending` return exactly
   `.error .handleClosed`, and a second `close` resolves `.ok ()`. On a fresh peer-stopped
-  stream, client `closeApplication` sends the exact close info to the server and the client
-  drain deadline fires on the harness clock; the server `waitClosed` resolves `.ok ()` with
-  `status == .closed` and exact peer close info, the server handle's `closed` becomes true,
+  stream, a server parked read stays parked across client `stopSending` (no `.stopped`
+  terminal) while the server `write` refuses `.error (.streamStopped stopCode)`; client
+  `closeApplication` sends the exact close info to the server, the parked read resolves
+  `.error (.engine .connectionClosed)`, and the client drain deadline fires on the harness
+  clock. The server `waitClosed` resolves `.ok ()` with `status == .closed` and exact peer
+  close info, the server handle's `closed` becomes true,
   `write`/`flush`/`finish`/`reset`/`stopSending` and `read` return exactly
   `.error (.engine .connectionClosed)`, and teardown resolves `.ok ()` with no harness
   timers remaining.
@@ -1307,10 +1309,12 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   `.error (.streamReset resetCode)`, and client `BufferedWriter.write` resolves as a terminal
   writer failure carrying exactly `.stream (.streamReset resetCode)`, with following `write`
   and `flush` reporting the same stored carrier failure without touching the carrier. On
-  stream B, server `StreamHandle.stopSending stopCode` (0x2448) resolves `.ok ()` and client
-  `BufReader.read` resolves exactly `.error (.streamStopped stopCode)`. All four stream
-  handles remain open, both connections remain `.established`, no hooks registrations remain,
-  teardown resolves `.ok ()`, and no harness timers remain.
+  stream B, server writes/flushes/finishes response data+FIN before `StreamHandle.stopSending
+  stopCode` (0x2448) resolves `.ok ()`; after deterministic receive barriers client
+  `BufReader.read` returns the exact response bytes (never `.streamStopped`) and EOF `none`,
+  while client `BufferedWriter.write` refuses with directional `.stream (.streamStopped
+  stopCode)`. All four stream handles remain open, both connections remain `.established`, no
+  hooks registrations remain, teardown resolves `.ok ()`, and no harness timers remain.
 - **Focused command**:
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-views1'
@@ -1716,7 +1720,7 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
 
 - **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-ops1'`.
 - **Boundary**: public live-hook client with peer data/FIN/reset/STOP_SENDING and local-close scenarios, `TurnContext.takeData`, `TakeDataResult` (`data`/`fin`/`reset`/`stopped`/`closed`/`empty`), `StreamSnapshot` (`recvAvailable`/`finReceived`/`finDelivered`/`resetReceived`/`stopSendingReceived`/`closed`), `TurnConfig.maxDataBytesPerTurn`, and public `StreamHandle.close`/peer `StreamHandle.write`/`flush`/`finish`/`reset`/`stopSending`.
-- **Observable outcome**: (a) `takeData maxBytes=0` on pending non-FIN data returns `.empty` and leaves `recvAvailable` unchanged; (b) bounded `takeData` returns owned-copy `.data bytes false` for a prefix decreasing `recvAvailable`, the next turn returns remaining data with FIN as `.data bytes true`, a later call returns `.empty`, and the snapshot keeps `finReceived`/`finDelivered` true with `recvAvailable == 0`; mutating returned bytes leaves the live snapshot unchanged; (c) with `maxDataBytesPerTurn := 4` and 8 peer bytes plus FIN, the first `takeData 8` returns exactly 4 bytes and `recvAvailable == 4`, and the next turn returns the remaining 4 with FIN; (d) peer STOP_SENDING returns `.stopped 7` once then `.empty`, snapshot `stopSendingReceived == some 7`, and subsequent write/finish/reset/stopSending refuse `.streamStopped 7`; (e) peer RESET_STREAM with buffered data returns `.reset 9` once then `.empty`, snapshot `resetReceived == some 9`; (f) local close with buffered data returns `.closed .handleClosed` once then `.empty` with snapshot `closed == true`, and a bare FIN returns `.fin` once then `.empty` with FIN visible and zero recv bytes.
+- **Observable outcome**: (a) `takeData maxBytes=0` on pending non-FIN data returns `.empty` and leaves `recvAvailable` unchanged; (b) bounded `takeData` returns owned-copy `.data bytes false` for a prefix decreasing `recvAvailable`, the next turn returns remaining data with FIN as `.data bytes true`, a later call returns `.empty`, and the snapshot keeps `finReceived`/`finDelivered` true with `recvAvailable == 0`; mutating returned bytes leaves the live snapshot unchanged; (c) with `maxDataBytesPerTurn := 4` and 8 peer bytes plus FIN, the first `takeData 8` returns exactly 4 bytes and `recvAvailable == 4`, and the next turn returns the remaining 4 with FIN; (d) with peer response data+FIN buffered before STOP_SENDING, peer STOP_SENDING leaves `takeData` returning the exact `.data reply true` then `.empty` (no `.stopped` read terminal), snapshot `stopSendingReceived == some 7` with `stopSendingSent == none` before local stop, subsequent write/finish/reset refuse `.streamStopped 7`, and local `TurnContext.stopSending 6` succeeds setting `stopSendingSent == some 6` while `stopSendingReceived == some 7`, with FIN delivered and zero `recvAvailable`; (e) peer RESET_STREAM with buffered data returns `.reset 9` once then `.empty`, snapshot `resetReceived == some 9`; (f) local close with buffered data returns `.closed .handleClosed` once then `.empty` with snapshot `closed == true`, and a bare FIN returns `.fin` once then `.empty` with FIN visible and zero recv bytes.
 - **Reachability / Base observation**: `red` at `1b55e2aae4b78e53cfdf885dba76b59f3ff3e7de`. Base observation: scenario compiles and the hook runs; the own assertion that `maxBytes=0` returns `.empty` fails deterministically on `.closed (.invalidConfiguration "live stream operation takeData is not implemented in this slice")` before any S3-dependent wait. Detector-validity control: same-run pure-hook control and existing `contract/drv-live-turn1`/`contract/drv-reset1`/`contract/drv-idle1`/`contract/drv-session1` are green on base.
 - **Focused command**:
   ```bash
@@ -1798,4 +1802,48 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
 - **Focused command**:
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-lane1'
+  ```
+
+### TERM1
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-term1'`.
+- **Boundary**: public live-hook client/server loopback pair, `TurnContext.takeData`/`write`/`flush`/`finish`/`reset`/`stopSending`, `StreamHandle.read`/`write`/`flush`/`finish`/`reset`/`stopSending`/`closed`, `StreamSnapshot` (`stopSendingSent`/`stopSendingReceived`/`peerClosed`/`closed`/`finReceived`/`finDelivered`/`recvAvailable`), peer-initiated and locally initiated unidirectional streams, and `TurnContext`/`StreamHandle` operations over real loopback UDP/TLS with `HarnessClock`.
+- **Observable outcome**: peer STOP_SENDING on a bidi stream leaves `TurnContext.takeData` `.empty` and keeps a parked `StreamHandle.read` parked (no `.stopped` terminal); the peer's response data+FIN is delivered exactly through both `takeData` and the parked read; send-side `write`/`flush`/`finish`/`reset` refuse `.streamStopped`; local `TurnContext.stopSending` and `StreamHandle.stopSending` succeed on receive-capable streams and set `stopSendingSent` while `stopSendingReceived` retains the peer code; STOP_SENDING alone leaves `peerClosed`/`closed` false; receive-only peer-initiated uni allows local `stopSending`; locally initiated send-only uni refuses `.engine (.stream .invalidTransition)`; no `.stopped` read/takeData result is observed. Same-run pure-hook control and unchanged groups are green.
+- **Reachability / Base observation**: `red` at `7f6cac56d644fff3d469b9ad08785ae7377ab86f`. Base observation: scenario compiles and the live hook runs; peer STOP_SENDING produces `.stopped` on `takeData` and resolves the parked `StreamHandle.read` to `.stopped`, so the scenario's own assertion that `takeData` is `.empty` (and the parked read stays parked) fails deterministically at the changed directional expectation before any response wait; same-run pure-hook control and existing groups are green controls.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-term1'
+  ```
+
+### TERM2
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-term1'`.
+- **Boundary**: public live-hook client/server loopback pairs with `HarnessClock`, `TurnContext.takeData`/`connection`, `StreamHandle.read`/`closeApplication`/`observation`, `StreamSnapshot`, `ConnectionSnapshot.closeInfo`, and connection-close/idle-timeout terminal paths.
+- **Observable outcome**: after a peer writes/flushes/finishes complete responses while the client does not read, peer `closeApplication` and an idle-timeout clock advance both deliver the exact complete response `.data ... true` through `TurnContext.takeData` first, then `.closed (.engine .connectionClosed)`/`.closed .idleTimeout` once then `.empty`; `StreamHandle.read` delivers exact bounded response chunks with FIN on the final chunk and then sticky `.error (.engine .connectionClosed)`/`.error .idleTimeout`; a parked read existing before close resolves with complete response data+FIN rather than connectionClosed; snapshots record `finReceived`/`finDelivered`/`closed`/`recvAvailable` and exact peer/idle close info; complete response is not converted into a connection error. Same-run pure-hook control and unchanged groups are green.
+- **Reachability / Base observation**: `red` at `7f6cac56d644fff3d469b9ad08785ae7377ab86f`. Base observation: scenario compiles and the live hook runs; after close/idle timeout with unread complete response, the base closed-terminal check precedes buffered data, so the own assertion expecting `.data response true` fails deterministically on `.closed (.engine .connectionClosed)` or `.closed .idleTimeout`; same-run pure-hook control and existing groups are green controls.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-term1'
+  ```
+
+### TERM3
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-term1'`.
+- **Boundary**: public live-hook client/server loopback pair with `TurnContext.takeData`/snapshots, `StreamHandle.read`/`reset`/`closed`, `ConnectionHandle.observation`, complete unread response followed by peer RESET_STREAM, and partial-data-without-FIN reset controls.
+- **Observable outcome**: server writes/flushes/finishes complete responses then resets while client unread; `TurnContext.takeData` delivers exact complete `.data ... true`, then `.reset code` once then `.empty`; `StreamHandle.read` delivers bounded exact response chunks to FIN then sticky `.reset code`; a parked read receives complete data+FIN first then reset on the next read; connection remains `.established`, snapshot records `resetReceived`/`finReceived`/`finDelivered` with zero `recvAvailable`, and handles report `closed == false`; control streams where the server writes partial data without FIN then resets make `takeData` and `StreamHandle.read` return `.reset code` directly with no partial bytes and zero `recvAvailable`. Same-run pure-hook control and unchanged groups are green.
+- **Reachability / Base observation**: `red` at `7f6cac56d644fff3d469b9ad08785ae7377ab86f`. Base observation: scenario compiles and the live hook runs; after a complete response then reset, base read precheck delivers the peer reset before buffered data, so the own assertion expecting `.data response true` fails deterministically on `.reset`; same-run pure-hook control and existing groups are green controls.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-term1'
+  ```
+
+### TERM4
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-term1'`.
+- **Boundary**: public live-hook client/server loopback pair, `StreamHandle.close`/`stopSending`/`closed`, `TurnContext.takeData`/`stopSending`, `StreamSnapshot`, directional `readView` + `BufReader.read`, and peer STOP_SENDING followed by peer response data+FIN.
+- **Observable outcome**: local `StreamHandle.close` on an unread complete response still makes `TurnContext.takeData` return `.closed .handleClosed` (then `.empty`) and `StreamHandle.read` return `.error .handleClosed` with snapshot `recvAvailable == 0`; local close discards partial unread data without FIN; local `TurnContext.stopSending` on a receive-capable stream after peer STOP_SENDING succeeds `.ok ()` and sets `stopSendingSent` while `takeData` returns `.empty` (never `.stopped`); peer STOP_SENDING followed by peer data+FIN read through directional `readView` returns exact response data and EOF `none` (never `.streamStopped`), and public `StreamHandle.stopSending` succeeds recording its local code; snapshot `peerClosed`/`closed` remain false for peer STOP alone. Same-run pure-hook control and unchanged groups are green.
+- **Reachability / Base observation**: `red` at `7f6cac56d644fff3d469b9ad08785ae7377ab86f`. Base observation: scenario compiles and the live hook runs; after peer STOP_SENDING, base delivers `.stopped` to `takeData` and refuses local `stopSending` with `.streamStopped` (and the directional read view returns `.streamStopped`), so the own assertion that local `stopSending` succeeds and `takeData` stays `.empty` fails deterministically; same-run pure-hook control and existing groups are green controls.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-term1'
   ```
