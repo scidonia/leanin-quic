@@ -81,8 +81,8 @@ codes, invalid configuration, endpoint failures, the owner-lane and turn refusal
 `wrongDirection`; the nullary causes have identity-free `BEq`/`Repr`), `TlsCredentials`,
 `ClientConfig`, `ServerConfig` (with `defaultMintConnectionId`; both configuration types carry
 `maxSendBufferBytes`, default 16384, and `maxPendingOpens`, default 16),
-`ConnectionObservation` (with `peerStreamCreditBidi`, `peerStreamCreditUni`, and
-`pendingStreamOpens`), `ReadResult`, the opaque `OwnerLane` (`OwnerLane.ofCurrent?`,
+`ConnectionObservation` (with `peerStreamCreditBidi`, `peerStreamCreditUni`,
+`pendingStreamOpens`, and `sendBufferReuses`), `ReadResult`, `ReadBytesResult`, the opaque `OwnerLane` (`OwnerLane.ofCurrent?`,
 `OwnerLane.same`; no token exposure), the turn seam (`TurnEvent`, `TurnAction`, `DeferCause`,
 `DeferredOutcome`, `TurnBatch`, `TurnConfig`, `TurnHook`, `TurnResponse`, `TurnObservation`,
 `SessionOptions`,
@@ -177,7 +177,29 @@ or concurrent `shutdown` callers share one owner-lane teardown, wait for it to c
 before settling, and receive its outcome, preserving the typed failure when the loop or
 teardown fails (including a loop failure through a crypto refusal). Stream handles support
 `streamId`, `kind`, `closed`, bounded `read`, cancelable/deadline-bounded `read?`, buffered
-`write` with `flush` and `finish`, `reset`, `stopSending`, and local release `close`; a
+`write` with `flush` and `finish`, `reset`, `stopSending`, and local release `close`, plus
+additive ByteArray-first operations `writeBytes` (copies the borrowed input once into an owned
+chunk, no list conversion), `writeOwned` (owned `Array ByteArray` chunks appended all-or-nothing
+with empty chunks skipped, `.sendBufferLimitExceeded` refusal without mutation when the non-empty
+total exceeds the bound, no ingress copy, and the accepted byte count returned; buffered until
+`flush`/`finish`), `readBytes` and cancelable/deadline-bounded `readBytes?` returning
+`ReadBytesResult` (`data ByteArray fin`, `reset code`, `stopped code`); legacy `write` converts
+the list once and delegates to `writeBytes`, while legacy `read`/`read?` adapt `ReadBytesResult`
+to `ReadResult` only at the public compatibility edge. Local send buffers store owned
+`ByteArray` chunks as ordered `ChunkSlice {bytes, offset, length}` slices with exact
+offset/length prefix consumption, and unread receive mirrors store owned `ByteArray` slices;
+`Quic.Bytes` conversions on the hot path happen only at the engine boundary (legacy adapters
+convert at the public compatibility edge), while the pure core, its list functions and proofs,
+and the deterministic `step` seam remain unchanged and the directional
+`ConnectedStream` views use `readBytes`/`readBytes?`/`writeBytes`. Outgoing datagrams on the
+client session and server loop reuse a driver-owned owner-lane output buffer pool keyed by exact
+datagram length: a matching buffer is filled in place at the engine-action boundary, sent
+through the awaited owner-lane `PinnedClient.sendTo`, and returned to the pool only after that
+await completes, and `ConnectionObservation.sendBufferReuses` counts driver buffer reuses.
+LeanIn v0.29's `sendTo` takes a whole `ByteArray` and copies the payload synchronously into its
+native shim, with no native reusable or pinned UDP output buffer and no offset/length API, so
+this is driver-owned scratch reuse only and makes no zero-copy claim; deterministic `step`/dry
+turns perform no send and acquire no output buffer. A
 stream's local send buffer is bounded by `maxSendBufferBytes` with parked writers waking on
 flush acceptance, reset, release, or connection close, an oversized single write refused
 `.sendBufferLimitExceeded` without mutating the buffer, and a local `close` sending no wire
@@ -224,8 +246,8 @@ while `BufferedWriter.close` performs full local release. The read view offers n
 reports `.unsupported`. Peer `MAX_STREAMS` credit-growth release after parking and the
 withdrawn parked-open kind's index observation are not scenario-covered by the current
 contracts. The server handle provides destination-CID demultiplexed `acceptConnection`.
-`quic-driver-check` links OpenSSL and libuv (`-lssl -lcrypto -luv`) and runs 27 real loopback
-behavior contract groups (261 cases, register `tests/driver-contract.md`) through
+`quic-driver-check` links OpenSSL and libuv (`-lssl -lcrypto -luv`) and runs 30 real loopback
+behavior contract groups (273 cases, register `tests/driver-contract.md`) through
 `tests/driver-check.sh` with credentials generated at run time under a temporary directory
 (no committed private keys, no public network): the fourteen existing groups (51 cases) are
 the ten `DRV1`–`DRV10` groups (23 cases) covering a real loopback client/server handshake, a
@@ -263,7 +285,15 @@ and preserved server queue path. The terminal group `contract/drv-term1` (5 case
 codes and `peerClosed`, no `.stopped` read/takeData terminal, complete-response data+FIN
 precedence over connection close/idle timeout/reset including same-transition coalesced
 complete `STREAM(data, FIN)` before `RESET_STREAM`, discarded partial data on reset/close,
-local close precedence, directional read-view delivery, and `takeData` `maxBytes=0` non-consumption. The package's
+local close precedence, directional read-view delivery, and `takeData` `maxBytes=0` non-consumption. The three ByteArray groups (12 cases) add `contract/drv-byte1`
+(4 cases, `BYTE1`–`BYTE4`), `contract/drv-byte2` (5 cases, `BYTE5`–`BYTE9`), and
+`contract/drv-byte3` (3 cases, `BYTE10`–`BYTE12`), pinning owned-chunk `writeOwned`
+buffering/empty-chunk skipping/mutation isolation/all-or-nothing over-bound refusal,
+`writeBytes` wire-byte identity against legacy list `write`, mid-chunk credit slicing through
+live `TurnContext.flush`/`finish`, bounded `readBytes`/`readBytes?` exact ByteArray data and
+reset/cancel/withdrawal behavior, directional view and legacy-list parity, client/server repeated
+same-length flush buffer reuse with exact peer bytes/FIN and positive `sendBufferReuses`, and
+dry `step` leaving datagrams/bytes/`sendBufferReuses` unchanged. The package's
 `packages/quic-driver/tests/contract-package.sh`
 (PKG1) verifies its pinned manifest, tracked offline dependency fixture bundles, and a fresh
 offline loopback build and check (`lake build`, never `lake update`, which would regenerate the
@@ -303,7 +333,7 @@ here, the proposed layering, the upstream support needed from `leanin`, `sc-tls-
 | `packages/quic-crypto` | OpenSSL (`-lcrypto`) | concrete `Quic.CryptoPrimitives` adapter over `sc-crypto-ffi` v0.2.0: HKDF-SHA256 extract/expand/labeled expansion, AES-128/256-GCM and ChaCha20-Poly1305 AEAD, AES-ECB and ChaCha20 header-protection blocks, OS random bytes |
 | `packages/quic-tls` | OpenSSL (`-lssl -lcrypto`) | concrete IO TLS 1.3 handshake adapter over `sc-tls-lean` v0.8.0 `Tls.Handshake.Session` (`QuicTls.Adapter`/`adapter`), pure `QuicTls.Config`/mapping and `processNativeEvents` projection into `Quic.Tls`, and loopback exchanges against an independent OpenSSL C peer with runtime-generated temporary credentials |
 | `packages/leanin-quic` | LeanIn | datagram loop over `LeanIn.Net.Udp.PinnedClient`, timers on the runtime clock, connection demux, stream handles |
-| `packages/quic-driver` | OpenSSL (`-lssl -lcrypto`) + LeanIn/libuv (`-luv`) | concrete loopback connection and stream driver (`QuicDriver`) over the pure engine, `QuicCrypto.primitives`, `QuicTls.adapter`, and LeanIn UDP carrier, with an owner-lane client session, pure and live turn hooks and deterministic step seam, owner-lane direct `StreamHandle` path, and real TLS 1.3 loopback checks |
+| `packages/quic-driver` | OpenSSL (`-lssl -lcrypto`) + LeanIn/libuv (`-luv`) | concrete loopback connection and stream driver (`QuicDriver`) over the pure engine, `QuicCrypto.primitives`, `QuicTls.adapter`, and LeanIn UDP carrier, with an owner-lane client session, pure and live turn hooks and deterministic step seam, owner-lane direct `StreamHandle` path, ByteArray chunk/slice hot path with owned writes and reusable owner-lane output buffers, and real TLS 1.3 loopback checks |
 | `packages/quic-interop` | OpenSSL (`-lssl -lcrypto`) + LeanIn/libuv (`-luv`) | independent OpenSSL QUIC peer interop check: `quic-interop-server` over `QuicDriver.Server.start` and `interop.sh` driving it with `openssl s_client -quic` over loopback, runtime-generated temporary mTLS credentials, structured driver evidence, exact byte comparison, failure and signal diagnostics |
 | `sc-tls-lean` (external) | none | record-free TLS 1.3 handshake session (TLS phases, exported traffic secrets, opaque extension payload, ALPN, alerts) for QUIC (RFC 9001); v0.8.0 is pinned by `packages/quic-tls` |
 | `sc-http-lean` (consumer) | none | HTTP/3 framing and QPACK over the QUIC stream seam; its transport package drives a QUIC connection |
@@ -361,7 +391,7 @@ the three adapter packages by path (`../quic-crypto`, `../leanin-quic`, `../quic
 three tracked offline dependency fixture bundles under `tests/fixtures/` (the LeanIn bundle is
 `leanin-v0.29.0.bundle`). Its `lake build`
 compiles the `QuicDriver` library, and `quic-driver-check` links OpenSSL and libuv
-(`-lssl -lcrypto -luv`) and runs 27 real loopback behavior contract groups (261 cases)
+(`-lssl -lcrypto -luv`) and runs 30 real loopback behavior contract groups (273 cases)
 through `tests/driver-check.sh` with credentials generated at run time under a temporary
 directory (no committed private keys, no public network): the ten `DRV` groups cover real
 handshake, a client Retry handshake over a Retry-issuing peer, idle timeout, connection
@@ -383,7 +413,12 @@ check; and the four live groups (41 cases) are `contract/drv-live-api1` (23 case
 `contract/drv-live-ops1` (6 cases, `LIVOP1`–`LIVOP6`), `contract/drv-lane1` (5 cases,
 `LDIR1`–`LDIR5`), and the terminal group `contract/drv-term1` (5 cases, `TERM1`–`TERM5`,
 pinning directional STOP_SENDING and complete-response terminal precedence including
-same-transition coalesced complete response before reset). The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies
+same-transition coalesced complete response before reset); and the three ByteArray groups
+(12 cases) are `contract/drv-byte1` (4 cases, `BYTE1`–`BYTE4`),
+`contract/drv-byte2` (5 cases, `BYTE5`–`BYTE9`), and `contract/drv-byte3` (3 cases,
+`BYTE10`–`BYTE12`), pinning owned `writeOwned`/`writeBytes` semantics, bounded `readBytes`/
+`readBytes?` ByteArray reads, directional-view and legacy-list parity, reusable owner-lane
+output buffers with `sendBufferReuses`, and send-free deterministic `step`. The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies
 its pinned manifest, fixture bundles, and a fresh offline package build and check (running
 `lake build`, never `lake update`, which would regenerate the cross-package `leanin-core` path),
 and
@@ -394,6 +429,20 @@ also carries the non-default, measurement-only `quic-driver-bench` executable (s
 `nix develop "path:$PWD" -c bash -c 'bash packages/quic-driver/bench/run.sh'` with
 runtime-generated temporary credentials; it is not part of `lake build` or
 `quic-driver-check`, and its recorded run is in `packages/quic-driver/bench/REPORT.md`.
+For the byte-path change the unchanged harness was run before and after with short
+locked per-leg invocations (reduced warmup/iterations because of machine-wide lock contention,
+baseline from a copied base binary through the `run.sh` lake shim), for example
+`flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash -c 'bash packages/quic-driver/bench/run.sh --legs=<leg> --warmup=<n> --iterations=<n>'`:
+legs 1 and 4 used warmup=2, iterations=5; legs 2 and 3 used warmup=1, iterations=3; leg 5
+used a short reduced run. Observed `live_view_roundtrip` median ns (warmup=1, iterations=3)
+changed from 449,776 to 447,373 at
+64 B, 892,711 to 709,692 at 512 B, 3,689,377 to 2,615,993 at 4096 B, and 52,929,215 to
+33,065,989 at 16384 B. Leg 2's pure conversion/copy rows still measure the reference
+list/copy patterns, while the live legs exercise the changed driver path; leg 5's
+`cancel_prefired` fails `DriverError.wrongLane` on both base and final (pre-existing, not
+fixed by BP), and `bench/` is unchanged. The full final-tree gate is green: root build and
+`quic-check` 8124 cases, crypto 457, LeanIn carrier 1598, TLS 310 pure plus peer groups,
+driver 30 groups/273 cases, OpenSSL interop 47/47, and PKG1/FFI1.
 
 `packages/quic-interop` is a separate Lake package that requires the root `quic` package and
 `packages/quic-driver` by path (`../..`, `../quic-driver`), inherits the same pinned
