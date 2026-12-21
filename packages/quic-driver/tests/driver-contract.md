@@ -1744,3 +1744,58 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-ops1'
   ```
+
+### LDIR1
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-lane1'`.
+- **Boundary**: public live-hook client/server pairs, owner-lane vs worker/unbound lane tasks, `ConnectionHandle.openStream`/`acceptStream`/`observation`/`turnObservation`/`shutdown`, `StreamHandle.write`/`flush`/`finish`/`reset`/`stopSending`/`close`/`streamId`/`kind`, a plain control pair on the existing mailbox path, and `Server` queue handles over real loopback UDP/TLS with `HarnessClock` and runtime credentials.
+- **Observable outcome**: on a settled live-hook pair, owner-lane direct `openStream` schedules a follow-up live turn whose `TurnBatch.wakes` contains `.appWake`; a direct buffered `write` alone schedules no live turn; direct `flush` schedules a follow-up `.appWake` turn and the peer reads the exact payload and FIN. An ordinary control connection executes the same open/write/flush/finish sequence and produces identical peer bytes, FIN, reset (`.reset 7`), stop-sending (`.streamStopped 9`) and local closed-handle refusal (`.handleClosed`); wrong-lane and unbound client data writes refuse `.wrongLane` without mutating turn observation; the live pair and control pair tear down with `.ok ()` and no harness timers.
+- **Reachability / Base observation**: `red` at `b028a027751c411312b97b192d3bdd0bf14ce327`. Base observation: scenario compiles; owner-lane direct `openStream` still posts `DataMsg` and resolves via the actor turn without scheduling a direct `.appWake` follow-up batch, so the scenario's own assertion that a recorded live batch after the direct open carries `.appWake` fails deterministically; equivalence assertions and same-run pure-hook control plus existing `contract/drv-owner1`/`drv-ownbase1`/`drv-streams1`/`drv-st-views1` are green controls. No unbounded wait (mailbox barriers).
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-lane1'
+  ```
+
+### LDIR2
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-lane1'`.
+- **Boundary**: owner-lane direct `StreamHandle`/`openStream`/`acceptStream` immediate paths, parked writer/read/accept waiters, public `observation`/`turnObservation`/`StreamHandle.closed`, and bounded mailbox barriers over a live-hook pair with `maxSendBufferBytes := 4` and `HarnessClock`.
+- **Observable outcome**: on a settled live-hook pair, direct owner-lane `openStream` schedules a follow-up `.appWake` live turn; a direct buffered write fitting the bound schedules no live turn; direct `flush` schedules `.appWake` and delivers exact bytes; once peer bytes arrive at the engine, two direct reads return the exact consumed prefixes (`wx`, then `yz`) with the first settling before the follow-up turn is observed and the direct read scheduling `.appWake`. A buffer-full writer parks without completing, is woken by direct flush acceptance, resolves `.ok ()`, and contributes no stranded bytes to the peer's exact `1234XY` with FIN. An empty read parks and resolves with later peer data `Z`; an empty accept parks and resolves with the queued peer stream and its exact `peer` bytes; teardown leaves no harness timers.
+- **Reachability / Base observation**: `red` at `b028a027751c411312b97b192d3bdd0bf14ce327`. Base observation: scenario compiles; immediate owner-lane operations still route through `DataMsg`/actor turns and produce no direct `.appWake` follow-up batch, so the scenario's own assertion on a recorded `.appWake` batch after direct `openStream` fails deterministically. Existing `contract/drv-owner1`/`drv-ownbase1`/`drv-live-turn1` and same-run pure-hook control are green controls. No unbounded wait (bounded barriers and fuel).
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-lane1'
+  ```
+
+### LDIR3
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-lane1'`.
+- **Boundary**: public live-hook client with recorded hook batches, owner-lane direct `StreamHandle` ops, a cross-lane `ConnectionHandle.waitEstablished` command posted while a hook runs through an owner-lane gate, parked `StreamHandle.read`, peer writes/flushes, and `TurnContext.streamHandle?`/`streamSnapshot?`/`takeData` over loopback TLS with `HarnessClock`.
+- **Observable outcome**: direct `flush` outside a hook schedules a follow-up `.appWake` turn; a direct buffered write before a hook turn is visible in the hook snapshot (`sendBuffered == 2`) and the hook's `TurnContext.write` delivers `ABC` in order to the peer; a direct write/flush after the hook returns delivers `D` and schedules the next `.appWake` turn. A `waitEstablished` command issued from a worker lane while the hook is active leaves the worker result unrecorded inside that hook and resolves `.ok ()` at the next turn boundary. Hook `streamHandle?` returns the public handle's id and kind and snapshot sees its buffered byte, and public finish delivers that shared buffered byte `E` once with FIN. Hook `takeData` consumes payload A and drains `recvAvailable` without waking or delivering to a parked read; later payload B resolves that parked read exactly; both pairs tear down with no harness timers.
+- **Reachability / Base observation**: `red` at `b028a027751c411312b97b192d3bdd0bf14ce327`. Base observation: scenario compiles; direct owner-lane ops post `DataMsg` and produce no direct `.appWake` follow-up batch, so the first direct-scheduling assertion fails deterministically before any parked-read wait. Existing `contract/drv-live-turn1`/`drv-live-ops1`/`drv-owner1`/`drv-streams1` and same-run pure-hook control are green controls. No unbounded wait (bounded barriers/fuel).
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-lane1'
+  ```
+
+### LDIR4
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-lane1'`.
+- **Boundary**: owner-lane direct `StreamHandle.read?`/`ConnectionHandle.openStream?` with stop/deadline, owner-lane direct `close`/`shutdown`, cross-lane `close`/`shutdown`, published `StreamHandle.closed` and `observation`/`turnObservation`, and live hook batches over a live-hook pair with `initialMaxStreamsBidi := 1`, `HarnessClock`, and runtime credentials.
+- **Observable outcome**: direct owner-lane `openStream` schedules a follow-up `.appWake` turn; direct `read?` resolves `.error .cancelled` on stop and `.error .deadline` on harness clock expiry, leaving zero runtime hook registrations and a later direct `read?` usable with exact peer `usable` bytes; credit-exhausted direct `openStream?` parks one pending open, resolves `.error .deadline` on expiry and `.error .cancelled` on stop with the pending open withdrawn inline, `peerStreamCreditBidi` still `some 0`, and zero hook registrations, while a later open? parks again. Direct owner-lane `close` resolves `.ok ()` idempotently, publishes `StreamHandle.closed == true` immediately and is observed from another lane, whose `observation` stays readable with `.established`; cross-lane `close` and `shutdown` still resolve `.ok ()`; teardown leaves no harness timers.
+- **Reachability / Base observation**: `red` at `b028a027751c411312b97b192d3bdd0bf14ce327`. Base observation: scenario compiles; S3 same-lane `read?`/`openStream?` post `DataMsg`/`Join` and produce no direct `.appWake` follow-up batch, so the scenario's own direct-scheduling assertion fails deterministically. Existing `contract/drv-st-cancel1`/`drv-st-admission1`/`drv-owner1`/`drv-ownbase1` and same-run pure-hook control are green controls. No unbounded wait (bounded barriers/fuel).
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-lane1'
+  ```
+
+### LDIR5
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-lane1'`.
+- **Boundary**: public server-accepted `StreamHandle` operations on the queue path, client direct stream/handle bridge, `TurnObservation` server defaults, `ServerHandle`/`ConnectionHandle` shutdown/close, `TurnContext.streamHandle?` plus public flush/finish/read/write on the same sid, wrong-lane refusal, and a cross-lane `waitEstablished` over a live-hook loopback pair with `HarnessClock`.
+- **Observable outcome**: direct owner-lane `openStream` schedules a follow-up `.appWake` turn; a server-accepted handle on the queue path transfers exact `srv` bytes with FIN while the server connection keeps `liveHookInvocations == 0`, and server `stopSending` reaches the client's write as `.streamStopped 5` before server close. Hook `streamHandle?` reports the public handle's id and kind; a subsequent public buffered write and direct flush/finish delivers exact `shadow` bytes with one FIN and schedules `.appWake` (single registry, no shadowing). Wrong-lane client writes remain `.wrongLane`, a cross-lane `waitEstablished` resolves `.ok ()`, a final direct flush/finish schedules `.appWake` without stranding, cross-lane client shutdown and server teardown leave no harness timers.
+- **Reachability / Base observation**: `red` at `b028a027751c411312b97b192d3bdd0bf14ce327`. Base observation: scenario compiles; S3 same-lane direct ops still post `DataMsg` and produce no direct `.appWake` follow-up batch, so the scenario's own direct-scheduling assertion fails deterministically, while server/queue and single-registry controls are green (`contract/drv-streams1`/`drv-live-ops1`/`drv-owner1` plus same-run pure-hook control). No unbounded wait (bounded barriers/fuel).
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-lane1'
+  ```

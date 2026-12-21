@@ -2239,13 +2239,7 @@ private def streamBackendFor (backend : ConnBackend) : StreamBackend :=
 
 private def openBackendFor (backend : ConnBackend) : OpenBackend :=
   match backend with
-  | .client control =>
-      OpenBackend.make
-        { guard := ClientControl.requireOwnerLane control
-          allocOpenToken := ClientControl.allocOpenToken control
-          beginOpen := fun kind token reply =>
-            ClientControl.beginOpen control kind token reply
-          withdrawOpen := fun token => ClientControl.withdrawOpen control token }
+  | .client control => ClientControl.openBackend control
   | .server control connId =>
       OpenBackend.make
         { guard := pure ()
@@ -2262,14 +2256,14 @@ private def openBackendFor (backend : ConnBackend) : OpenBackend :=
 
 private def makeStreamHandle (backend : ConnBackend) (sid : Quic.StreamId) :
     LeanIn.Task.EAsync DriverError StreamHandle := do
-  let push ← (LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.resumeShared :
-    LeanIn.Task.EAsync DriverError (LeanIn.Task.Item → BaseIO Unit))
   let streamBackend := streamBackendFor backend
   match backend with
   | .client control =>
       let streamLocal ← liftIO (ClientControl.ensureStreamLocal control sid)
       pure (StreamHandle.mkInternal sid streamLocal streamBackend)
   | .server control connId =>
+      let push ← (LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.resumeShared :
+        LeanIn.Task.EAsync DriverError (LeanIn.Task.Item → BaseIO Unit))
       let streamLocal ← liftIO
         (StreamLocal.new control.maxSendBufferBytes push)
       match ← liftIO (control.registerStreamLocal connId sid streamLocal) with

@@ -25,6 +25,7 @@ import QuicDriverCheck.Contracts.MachinePinned
 import QuicDriverCheck.Contracts.LiveApi
 import QuicDriverCheck.Contracts.LiveTurn
 import QuicDriverCheck.Contracts.LiveOps
+import QuicDriverCheck.Contracts.Lane
 
 /-!
 # Public-API behavior groups
@@ -47,7 +48,7 @@ def groups : List CheckGroup :=
     Turn.group, Session.group, Owner.group, ownbaseGroup, StreamCause.group,
     StreamCancelable.group, StreamAdmission.group, StreamBackpressure.group,
     StreamViews.group, StreamAdmissionOrder.group, ErrorSurface.group,
-    MachinePinned.group, LiveApi.group, LiveTurn.group, LiveOps.group ]
+    MachinePinned.group, LiveApi.group, LiveTurn.group, LiveOps.group, Lane.group ]
 
 end Contracts
 end QuicDriverCheck
