@@ -25,6 +25,7 @@ private def idleMs : Nat := 2000
 
 private def payloadText : String := "views-exact-payload"
 private def payloadBytes : ByteArray := payloadText.toUTF8
+private def payloadQuic : Quic.Bytes := bytesOf payloadText
 private def chunk1Text : String := "views-ex"
 private def chunk2Text : String := "act-pay"
 private def chunk3Text : String := "load"
@@ -51,6 +52,9 @@ private def stopCode : Nat := 0x2448
 private def peerCloseCode : Nat := 0x42
 private def peerCloseReason : Quic.Bytes := bytesOf "bye"
 private def writerThreshold : Nat := 4
+/-- A writer threshold above the whole request payload, so the final chunk remains buffered
+below threshold until `BufferedWriter.finish` drains and flushes it without a preceding flush. -/
+private def bufferedFinishThreshold : Nat := payloadBytes.size + 1
 
 private def currentPush : IOAsync (LeanIn.Task.Item → BaseIO Unit) :=
   LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
@@ -92,6 +96,45 @@ private def expectWriterUnit (label : String)
 private def expectWriterStreamError {α : Type} (label : String) (expected : DriverError)
     (action : LeanIn.Task.EAsync (LeanIn.Net.WriterError DriverError) α) : IOAsync Unit := do
   let result ← captureWriter action
+  liftIO <|
+    match result with
+    | .error (.stream error) => ensureEq label expected error
+    | .error other =>
+        throw (IO.userError
+          s!"{label}: expected .error (.stream {reprStr expected}), observed .error {reprStr other}")
+    | .ok _ =>
+        throw (IO.userError
+          s!"{label}: expected .error (.stream {reprStr expected}), observed .ok")
+
+private def captureFinish {α : Type}
+    (action : LeanIn.Task.EAsync (LeanIn.Net.FinishError DriverError) α) :
+    IOAsync (Except (LeanIn.Net.FinishError DriverError) α) :=
+  ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+private def expectFinishOk (label : String)
+    (action : LeanIn.Task.EAsync (LeanIn.Net.FinishError DriverError) Unit) : IOAsync Unit := do
+  let result ← captureFinish action
+  liftIO <|
+    match result with
+    | .ok () => pure ()
+    | .error error =>
+        throw (IO.userError s!"{label}: expected .ok (), observed .error {reprStr error}")
+
+private def expectFinishUnsupported (label : String)
+    (action : LeanIn.Task.EAsync (LeanIn.Net.FinishError DriverError) Unit) : IOAsync Unit := do
+  let result ← captureFinish action
+  liftIO <|
+    match result with
+    | .error .unsupported => pure ()
+    | .error other =>
+        throw (IO.userError
+          s!"{label}: expected .error .unsupported, observed .error {reprStr other}")
+    | .ok () =>
+        throw (IO.userError s!"{label}: expected .error .unsupported, observed .ok ()")
+
+private def expectFinishStreamError {α : Type} (label : String) (expected : DriverError)
+    (action : LeanIn.Task.EAsync (LeanIn.Net.FinishError DriverError) α) : IOAsync Unit := do
+  let result ← captureFinish action
   liftIO <|
     match result with
     | .error (.stream error) => ensureEq label expected error
@@ -256,6 +299,20 @@ private def awaitWithClock {α : Type} (label : String)
   advanceTo label hc target
   awaitAsync task
 
+/-- Drive bounded command turns on the client connection until a peer reset is observed through
+the write view (a side-effect-free empty flush refuses `streamReset`). -/
+private partial def awaitViewResetObserved (label : String) (client : ConnectionHandle)
+    (handle : StreamHandle) (fuel : Nat := 64) : IOAsync Unit := do
+  if fuel == 0 then
+    throw (.userError s!"{label}: peer reset not observed within the bounded command turns")
+  else
+    let result ← captureDriver (LeanIn.Net.ConnectedStream.flush writeView handle)
+    match result with
+    | .error (.streamReset _) => pure ()
+    | _ =>
+        let _ ← captureDriver (ConnectionHandle.waitEstablished client)
+        awaitViewResetObserved label client handle (fuel - 1)
+
 -- ST9 -----------------------------------------------------------------------
 
 private def viewsProgram : IOAsync Unit := do
@@ -271,9 +328,56 @@ private def viewsProgram : IOAsync Unit := do
   let (clientS1, serverS1) ← openSeedAcceptedBidi "ST9 stream 1" pair
   let (clientS2, serverS2) ← openSeedAcceptedBidi "ST9 stream 2" pair
 
-  -- Stream 1: BufReader/BufferedWriter over the directional views with write-half FIN.
+  -- Stream 2 first: preserved structural view assertions and read-view finish unsupported
+  -- controls, then the new write-view capability shape assertion.
+  let wrongWrite ← captureDriver (LeanIn.Net.ConnectedStream.write readView clientS2 payloadBytes)
+  liftIO (ensureEq "ST9 readView.write refuses .error .wrongDirection"
+    (.error .wrongDirection : Except DriverError Nat) wrongWrite)
+  let wrongRead ← captureDriver (LeanIn.Net.ConnectedStream.read writeView clientS2 4)
+  liftIO (expectOptBytesResult "ST9 writeView.read refuses .error .wrongDirection"
+    (.error .wrongDirection : Except DriverError (Option ByteArray)) wrongRead)
+  let readFlush ← captureDriver (LeanIn.Net.ConnectedStream.flush readView clientS2)
+  liftIO (ensureEq "ST9 readView.flush resolves .ok ()"
+    (.ok () : Except DriverError Unit) readFlush)
+  expectFinishUnsupported "ST9 ConnectedStream.finish readView resolves .error .unsupported"
+    (LeanIn.Net.ConnectedStream.finish readView clientS2)
+  settleEstablished pair.client pair.serverConn
+  let beforeClose ← observationOf pair.client
+  let readClose ← captureDriver (LeanIn.Net.ConnectedStream.close readView clientS2)
+  let closedAfter ← liftIO (StreamHandle.closed clientS2)
+  let closedRead ← captureDriver (LeanIn.Net.ConnectedStream.read readView clientS2 4)
+  let _ ← mustDriver "ST9 post-close turn" (ConnectionHandle.waitEstablished pair.client)
+  let afterClose ← observationOf pair.client
+  liftIO (do
+    ensureEq "ST9 readView.finish? is none"
+      true (QuicDriver.readView.finish?.isNone)
+    ensureEq "ST9 readView.close resolves .ok ()"
+      (.ok () : Except DriverError Unit) readClose
+    ensure "ST9 local read-view close reports closed == true" closedAfter
+    expectOptBytesResult "ST9 readView.read after local release refuses .error .handleClosed"
+      (.error .handleClosed : Except DriverError (Option ByteArray)) closedRead
+    ensureEq "ST9 local read-view close sends no additional datagram"
+      beforeClose.datagramsSent afterClose.datagramsSent
+    ensureEq "ST9 local read-view close sends no additional bytes"
+      beforeClose.bytesSent afterClose.bytesSent
+    ensureEq "ST9 local read-view close leaves the connection established"
+      Quic.Connection.Engine.Status.established afterClose.status
+    ensureEq "ST9 readView.recv? is some"
+      true (QuicDriver.readView.recv?.isSome)
+    ensureEq "ST9 writeView.recv? is none"
+      false (QuicDriver.writeView.recv?.isSome)
+    ensureEq "ST9 readView.recvUntil? is none"
+      false (QuicDriver.readView.recvUntil?.isSome)
+    ensureEq "ST9 writeView.recvUntil? is none"
+      false (QuicDriver.writeView.recvUntil?.isSome)
+    ensureEq "ST9 writeView.finish? is some"
+      true (QuicDriver.writeView.finish?.isSome))
+
+  -- Stream 1: BufReader/BufferedWriter over the directional views. The client writer's
+  -- threshold holds the whole payload as a buffered tail below threshold; finish drains,
+  -- flushes and sends write-half FIN without a preceding flush.
   let clientWriter ← liftIO
-    (LeanIn.Net.BufferedWriter.new writeView clientS1 writerThreshold)
+    (LeanIn.Net.BufferedWriter.new writeView clientS1 bufferedFinishThreshold)
   let serverReader ← liftIO (LeanIn.Net.BufReader.create readView serverS1)
   expectWriterNat "ST9 client writer write chunk 1 returns its exact length"
     chunk1.size (LeanIn.Net.BufferedWriter.write clientWriter chunk1)
@@ -281,10 +385,8 @@ private def viewsProgram : IOAsync Unit := do
     chunk2.size (LeanIn.Net.BufferedWriter.write clientWriter chunk2)
   expectWriterNat "ST9 client writer write chunk 3 returns its exact length"
     chunk3.size (LeanIn.Net.BufferedWriter.write clientWriter chunk3)
-  expectWriterUnit "ST9 client writer flush resolves .ok ()"
-    (LeanIn.Net.BufferedWriter.flush clientWriter)
-  expectWriterUnit "ST9 client writer close resolves .ok ()"
-    (LeanIn.Net.BufferedWriter.close clientWriter)
+  expectFinishOk "ST9 client writer finish drains the buffered tail and resolves .ok ()"
+    (LeanIn.Net.BufferedWriter.finish clientWriter)
   let serverPayloadRead ← captureDriver
     (LeanIn.Net.BufReader.read serverReader payloadBytes.size.toUInt64)
   liftIO (expectOptBytesResult "ST9 server BufReader.read returns exactly the named request payload"
@@ -304,8 +406,8 @@ private def viewsProgram : IOAsync Unit := do
     replyChunk3.size (LeanIn.Net.BufferedWriter.write serverWriter replyChunk3)
   expectWriterUnit "ST9 server writer flush resolves .ok ()"
     (LeanIn.Net.BufferedWriter.flush serverWriter)
-  expectWriterUnit "ST9 server writer close resolves .ok ()"
-    (LeanIn.Net.BufferedWriter.close serverWriter)
+  expectFinishOk "ST9 server writer finish resolves .ok () and sends write-half FIN"
+    (LeanIn.Net.BufferedWriter.finish serverWriter)
   let clientReplyRead ← captureDriver
     (LeanIn.Net.BufReader.read clientReader replyBytes.size.toUInt64)
   liftIO (expectOptBytesResult "ST9 client BufReader.read returns exactly the named reply payload"
@@ -314,43 +416,183 @@ private def viewsProgram : IOAsync Unit := do
   liftIO (expectOptBytesResult "ST9 client BufReader.read at write-half FIN returns exactly none"
     (.ok (none : Option ByteArray) : Except DriverError (Option ByteArray)) clientEofRead)
 
-  -- Stream 2: direct directional view operations and structural mapping.
-  let wrongWrite ← captureDriver (LeanIn.Net.ConnectedStream.write readView clientS2 payloadBytes)
-  liftIO (ensureEq "ST9 readView.write refuses .error .wrongDirection"
-    (.error .wrongDirection : Except DriverError Nat) wrongWrite)
-  let wrongRead ← captureDriver (LeanIn.Net.ConnectedStream.read writeView clientS2 4)
-  liftIO (expectOptBytesResult "ST9 writeView.read refuses .error .wrongDirection"
-    (.error .wrongDirection : Except DriverError (Option ByteArray)) wrongRead)
-  let readFlush ← captureDriver (LeanIn.Net.ConnectedStream.flush readView clientS2)
-  liftIO (ensureEq "ST9 readView.flush resolves .ok ()"
-    (.ok () : Except DriverError Unit) readFlush)
-  let beforeClose ← observationOf pair.client
-  let readClose ← captureDriver (LeanIn.Net.ConnectedStream.close readView clientS2)
-  let closedAfter ← liftIO (StreamHandle.closed clientS2)
-  let closedRead ← captureDriver (LeanIn.Net.ConnectedStream.read readView clientS2 4)
-  let _ ← mustDriver "ST9 post-close turn" (ConnectionHandle.waitEstablished pair.client)
-  let afterClose ← observationOf pair.client
+  -- Stream 3: direct writeView.close is local release with no wire frame and no FIN.
+  let (clientS3, serverS3) ← openSeedAcceptedBidi "ST9 stream 3" pair
+  let writeS3 ← captureDriver (LeanIn.Net.ConnectedStream.write writeView clientS3 payloadBytes)
+  let flushS3 ← captureDriver (LeanIn.Net.ConnectedStream.flush writeView clientS3)
+  let serverS3Read ← captureDriver (StreamHandle.read serverS3 payloadBytes.size)
   liftIO (do
-    ensureEq "ST9 readView.close resolves .ok ()"
-      (.ok () : Except DriverError Unit) readClose
-    ensure "ST9 local read-view close reports closed == true" closedAfter
-    expectOptBytesResult "ST9 readView.read after local release refuses .error .handleClosed"
-      (.error .handleClosed : Except DriverError (Option ByteArray)) closedRead
-    ensureEq "ST9 local read-view close sends no additional datagram"
-      beforeClose.datagramsSent afterClose.datagramsSent
-    ensureEq "ST9 local read-view close sends no additional bytes"
-      beforeClose.bytesSent afterClose.bytesSent
-    ensureEq "ST9 local read-view close leaves the connection established"
-      Quic.Connection.Engine.Status.established afterClose.status
-    ensureEq "ST9 readView.recv? is some"
-      true (QuicDriver.readView.recv?.isSome)
-    ensureEq "ST9 writeView.recv? is none"
-      false (QuicDriver.writeView.recv?.isSome)
-    ensureEq "ST9 readView.recvUntil? is none"
-      false (QuicDriver.readView.recvUntil?.isSome)
-    ensureEq "ST9 writeView.recvUntil? is none"
-      false (QuicDriver.writeView.recvUntil?.isSome))
-  teardown "ST9" hc pair
+    ensureEq "ST9 stream 3 writeView.write accepts the whole payload"
+      (.ok payloadBytes.size : Except DriverError Nat) writeS3
+    ensureEq "ST9 stream 3 writeView.flush resolves .ok ()"
+      (.ok () : Except DriverError Unit) flushS3
+    ensureEq "ST9 stream 3 peer reads the flushed payload without FIN"
+      (.ok (ReadResult.data payloadQuic false) : Except DriverError ReadResult) serverS3Read)
+  settleEstablished pair.client pair.serverConn
+  let beforeCloseS3 ← observationOf pair.client
+  let closeS3 ← captureDriver (LeanIn.Net.ConnectedStream.close writeView clientS3)
+  let closedS3 ← liftIO (StreamHandle.closed clientS3)
+  let _ ← mustDriver "ST9 stream 3 local-close turn" (ConnectionHandle.waitEstablished pair.client)
+  let afterCloseS3 ← observationOf pair.client
+  liftIO (do
+    ensureEq "ST9 stream 3 writeView.close resolves .ok ()"
+      (.ok () : Except DriverError Unit) closeS3
+    ensure "ST9 stream 3 local write-view close reports closed == true" closedS3
+    ensureEq "ST9 stream 3 local write-view close sends no additional datagram"
+      beforeCloseS3.datagramsSent afterCloseS3.datagramsSent
+    ensureEq "ST9 stream 3 local write-view close sends no additional bytes"
+      beforeCloseS3.bytesSent afterCloseS3.bytesSent
+    ensureEq "ST9 stream 3 local write-view close leaves the connection established"
+      Quic.Connection.Engine.Status.established afterCloseS3.status)
+  expectFinishStreamError
+    "ST9 stream 3 writeView.finish after local close refuses .handleClosed"
+    .handleClosed (LeanIn.Net.ConnectedStream.finish writeView clientS3)
+  let writeAfterCloseS3 ← captureDriver
+    (LeanIn.Net.ConnectedStream.write writeView clientS3 payloadBytes)
+  liftIO (ensureEq "ST9 stream 3 writeView.write after local close refuses .error .handleClosed"
+    (.error .handleClosed : Except DriverError Nat) writeAfterCloseS3)
+  let readAfterCloseS3 ← captureDriver
+    (LeanIn.Net.ConnectedStream.read readView clientS3 1)
+  liftIO (expectOptBytesResult
+    "ST9 stream 3 read after local write-view close refuses .error .handleClosed"
+    (.error .handleClosed : Except DriverError (Option ByteArray)) readAfterCloseS3)
+
+  -- Stream 4: BufferedWriter.close is local release with no wire frame and no FIN.
+  let (clientS4, serverS4) ← openSeedAcceptedBidi "ST9 stream 4" pair
+  let closeWriter ← liftIO
+    (LeanIn.Net.BufferedWriter.new writeView clientS4 writerThreshold)
+  expectWriterNat "ST9 stream 4 BufferedWriter.write accepts the whole payload"
+    payloadBytes.size (LeanIn.Net.BufferedWriter.write closeWriter payloadBytes)
+  expectWriterUnit "ST9 stream 4 BufferedWriter.flush resolves .ok ()"
+    (LeanIn.Net.BufferedWriter.flush closeWriter)
+  let serverS4Read ← captureDriver (StreamHandle.read serverS4 payloadBytes.size)
+  liftIO (ensureEq "ST9 stream 4 peer reads the flushed payload without FIN"
+    (.ok (ReadResult.data payloadQuic false) : Except DriverError ReadResult) serverS4Read)
+  settleEstablished pair.client pair.serverConn
+  let beforeCloseS4 ← observationOf pair.client
+  let closeS4 ← captureWriter (LeanIn.Net.BufferedWriter.close closeWriter)
+  let closedS4 ← liftIO (StreamHandle.closed clientS4)
+  let _ ← mustDriver "ST9 stream 4 local-close turn" (ConnectionHandle.waitEstablished pair.client)
+  let afterCloseS4 ← observationOf pair.client
+  liftIO (do
+    match closeS4 with
+    | .ok () => pure ()
+    | .error error =>
+        throw (IO.userError
+          s!"ST9 stream 4 BufferedWriter.close resolves .ok (): expected .ok (), observed .error {reprStr error}")
+    ensure "ST9 stream 4 BufferedWriter.close reports closed == true" closedS4
+    ensureEq "ST9 stream 4 BufferedWriter.close sends no additional datagram"
+      beforeCloseS4.datagramsSent afterCloseS4.datagramsSent
+    ensureEq "ST9 stream 4 BufferedWriter.close sends no additional bytes"
+      beforeCloseS4.bytesSent afterCloseS4.bytesSent
+    ensureEq "ST9 stream 4 BufferedWriter.close leaves the connection established"
+      Quic.Connection.Engine.Status.established afterCloseS4.status)
+  expectFinishStreamError
+    "ST9 stream 4 writeView.finish after BufferedWriter.close refuses .handleClosed"
+    .handleClosed (LeanIn.Net.ConnectedStream.finish writeView clientS4)
+  let writeAfterCloseS4 ← captureDriver
+    (LeanIn.Net.ConnectedStream.write writeView clientS4 payloadBytes)
+  liftIO (ensureEq "ST9 stream 4 writeView.write after BufferedWriter.close refuses .error .handleClosed"
+    (.error .handleClosed : Except DriverError Nat) writeAfterCloseS4)
+  let readAfterCloseS4 ← captureDriver
+    (LeanIn.Net.ConnectedStream.read readView clientS4 1)
+  liftIO (expectOptBytesResult
+    "ST9 stream 4 read after BufferedWriter.close refuses .error .handleClosed"
+    (.error .handleClosed : Except DriverError (Option ByteArray)) readAfterCloseS4)
+  teardown "ST9 pair 1" hc pair
+
+  -- Pair 2: direct repeated finish idempotence and termination-precedence controls.
+  let pair2 ← establishPair hc files idleMs
+  settleEstablished pair2.client pair2.serverConn
+
+  -- Stream 5: direct ConnectedStream.finish idempotence after success.
+  let (clientS5, serverS5) ← openSeedAcceptedBidi "ST9 stream 5" pair2
+  let writeS5 ← captureDriver (LeanIn.Net.ConnectedStream.write writeView clientS5 payloadBytes)
+  let flushS5 ← captureDriver (LeanIn.Net.ConnectedStream.flush writeView clientS5)
+  liftIO (do
+    ensureEq "ST9 stream 5 writeView.write accepts the whole payload"
+      (.ok payloadBytes.size : Except DriverError Nat) writeS5
+    ensureEq "ST9 stream 5 writeView.flush resolves .ok ()"
+      (.ok () : Except DriverError Unit) flushS5)
+  expectFinishOk "ST9 stream 5 first direct ConnectedStream.finish writeView resolves .ok ()"
+    (LeanIn.Net.ConnectedStream.finish writeView clientS5)
+  let closedAfterFirstFinishS5 ← liftIO (StreamHandle.closed clientS5)
+  liftIO (ensure "ST9 direct writeView finish leaves the stream handle open"
+    (!closedAfterFirstFinishS5))
+  let serverS5Reader ← liftIO (LeanIn.Net.BufReader.create readView serverS5)
+  let serverS5Payload ← captureDriver
+    (LeanIn.Net.BufReader.read serverS5Reader payloadBytes.size.toUInt64)
+  let serverS5Eof ← captureDriver (LeanIn.Net.BufReader.read serverS5Reader 1)
+  liftIO (do
+    expectOptBytesResult "ST9 stream 5 peer BufReader.read returns exactly the named payload"
+      (.ok (some payloadBytes) : Except DriverError (Option ByteArray)) serverS5Payload
+    expectOptBytesResult "ST9 stream 5 peer BufReader.read at write-half FIN returns exactly none"
+      (.ok (none : Option ByteArray) : Except DriverError (Option ByteArray)) serverS5Eof)
+  settleEstablished pair2.client pair2.serverConn
+  let beforeRepeatS5 ← observationOf pair2.client
+  expectFinishOk "ST9 stream 5 repeated direct ConnectedStream.finish writeView resolves .ok ()"
+    (LeanIn.Net.ConnectedStream.finish writeView clientS5)
+  let _ ← mustDriver "ST9 stream 5 repeated-finish turn"
+    (ConnectionHandle.waitEstablished pair2.client)
+  let afterRepeatS5 ← observationOf pair2.client
+  liftIO (do
+    ensureEq "ST9 stream 5 repeated direct finish sends no additional datagram"
+      beforeRepeatS5.datagramsSent afterRepeatS5.datagramsSent
+    ensureEq "ST9 stream 5 repeated direct finish sends no additional bytes"
+      beforeRepeatS5.bytesSent afterRepeatS5.bytesSent)
+  let serverS5FollowingRead ← captureDriver (LeanIn.Net.BufReader.read serverS5Reader 1)
+  liftIO (expectOptBytesResult
+    "ST9 stream 5 peer observes FIN once and the following read is EOF"
+    (.ok (none : Option ByteArray) : Except DriverError (Option ByteArray))
+    serverS5FollowingRead)
+
+  -- Stream 6: repeated finish after successful finish and local writeView.close refuses.
+  let (clientS6, _serverS6) ← openSeedAcceptedBidi "ST9 stream 6" pair2
+  expectFinishOk "ST9 stream 6 first finish resolves .ok ()"
+    (LeanIn.Net.ConnectedStream.finish writeView clientS6)
+  let closeS6 ← captureDriver (LeanIn.Net.ConnectedStream.close writeView clientS6)
+  let closedS6 ← liftIO (StreamHandle.closed clientS6)
+  liftIO (do
+    ensureEq "ST9 stream 6 writeView.close resolves .ok ()"
+      (.ok () : Except DriverError Unit) closeS6
+    ensure "ST9 stream 6 local close reports closed == true" closedS6)
+  expectFinishStreamError
+    "ST9 stream 6 repeated finish after successful finish and local close refuses .handleClosed"
+    .handleClosed (LeanIn.Net.ConnectedStream.finish writeView clientS6)
+
+  -- Stream 7: repeated finish after successful finish and peer reset refuses typed error.
+  let (clientS7, serverS7) ← openSeedAcceptedBidi "ST9 stream 7" pair2
+  expectFinishOk "ST9 stream 7 first finish resolves .ok ()"
+    (LeanIn.Net.ConnectedStream.finish writeView clientS7)
+  let resetS7 ← captureDriver (StreamHandle.reset serverS7 resetCode)
+  liftIO (ensureEq "ST9 stream 7 server reset resolves .ok ()"
+    (.ok () : Except DriverError Unit) resetS7)
+  awaitViewResetObserved "ST9 stream 7" pair2.client clientS7
+  settleEstablished pair2.client pair2.serverConn
+  let beforeResetRepeatS7 ← observationOf pair2.client
+  expectFinishStreamError
+    "ST9 stream 7 repeated finish after peer reset refuses .streamReset resetCode"
+    (.streamReset resetCode) (LeanIn.Net.ConnectedStream.finish writeView clientS7)
+  let _ ← mustDriver "ST9 stream 7 repeated-finish turn"
+    (ConnectionHandle.waitEstablished pair2.client)
+  let afterResetRepeatS7 ← observationOf pair2.client
+  liftIO (do
+    ensureEq "ST9 stream 7 repeated finish after peer reset sends no additional datagram"
+      beforeResetRepeatS7.datagramsSent afterResetRepeatS7.datagramsSent
+    ensureEq "ST9 stream 7 repeated finish after peer reset sends no additional bytes"
+      beforeResetRepeatS7.bytesSent afterResetRepeatS7.bytesSent)
+
+  -- Stream 8: repeated finish after successful finish and StreamHandle.close refuses.
+  let (clientS8, _serverS8) ← openSeedAcceptedBidi "ST9 stream 8" pair2
+  expectFinishOk "ST9 stream 8 first finish resolves .ok ()"
+    (LeanIn.Net.ConnectedStream.finish writeView clientS8)
+  let closeS8 ← captureDriver (StreamHandle.close clientS8)
+  liftIO (ensureEq "ST9 stream 8 StreamHandle.close resolves .ok ()"
+    (.ok () : Except DriverError Unit) closeS8)
+  expectFinishStreamError
+    "ST9 stream 8 repeated finish after successful finish and StreamHandle.close refuses .handleClosed"
+    .handleClosed (LeanIn.Net.ConnectedStream.finish writeView clientS8)
+  teardown "ST9 pair 2" hc pair2
 
 -- ST10 ----------------------------------------------------------------------
 
@@ -579,7 +821,7 @@ def group : CheckGroup :=
   { name := "contract/drv-st-views1"
     cases := []
     ioCases :=
-      [ checkIO "ST9 directional views drive BufReader/BufferedWriter with exact bytes, write-half FIN, wrong-direction refusal and local read release"
+      [         checkIO "ST9 directional views drive BufReader/BufferedWriter with first-class finish, local release, direct finish idempotence and typed errors"
           (runScenario "ST9 views" viewsProgram),
         checkIO "ST10 BufReader.read? over readView maps stop and deadline without consuming bytes and returns exact later data"
           (runScenario "ST10 cancelable view read" readCancelableProgram),

@@ -7,8 +7,10 @@ cd "$root"
 
 pkg="packages/leanin-quic"
 manifest="$pkg/lake-manifest.json"
-fixture_bundle="packages/quic-driver/tests/fixtures/leanin-v0.27.0.bundle"
-pinned_rev="f6d09dae536d347972850f9231f586212bb702a4"
+fixture_bundle="packages/quic-driver/tests/fixtures/leanin-v0.29.0.bundle"
+old_bundle="packages/quic-driver/tests/fixtures/leanin-v0.28.1.bundle"
+older_bundle="packages/quic-driver/tests/fixtures/leanin-v0.27.0.bundle"
+pinned_rev="494592a7937e45527a676d200f78b5e298e671c5"
 workdir=""
 
 cleanup() {
@@ -70,8 +72,11 @@ has_trimmed_line "$pkg/lakefile.lean" 'precompileImports := true' ||
   fail "packages/leanin-quic/lakefile.lean does not set precompileImports := true"
 has_trimmed_line "$pkg/lakefile.lean" 'require quic from "../.."' ||
   fail "packages/leanin-quic/lakefile.lean does not contain require quic from \"../..\""
-has_trimmed_line "$pkg/lakefile.lean" 'require leanin from git "https://github.com/scidonia/leanin.git" @ "v0.27.0"' ||
-  fail "packages/leanin-quic/lakefile.lean does not pin leanin v0.27.0"
+has_trimmed_line "$pkg/lakefile.lean" 'require leanin from git "https://github.com/scidonia/leanin.git" @ "v0.29.0"' ||
+  fail "packages/leanin-quic/lakefile.lean does not pin leanin v0.29.0"
+if grep -Eq '^[[:space:]]*require[[:space:]]+«leanin-core»|^[[:space:]]*require[[:space:]]+leanin-core([[:space:]]|$)' "$pkg/lakefile.lean"; then
+  fail "packages/leanin-quic/lakefile.lean must not add an explicit require «leanin-core»"
+fi
 grep -Eq '^[[:space:]]*lean_lib LeaninQuic([[:space:]]|$)' "$pkg/lakefile.lean" ||
   fail "packages/leanin-quic/lakefile.lean does not declare lean_lib LeaninQuic"
 grep -Eq '^[[:space:]]*lean_lib LeaninQuicCheckSupport([[:space:]]|$)' "$pkg/lakefile.lean" ||
@@ -113,27 +118,55 @@ if data.get("fixedToolchain") is not True:
 packages = data.get("packages")
 if not isinstance(packages, list):
     raise SystemExit("manifest has no top-level packages array")
-if len(packages) != 2:
-    raise SystemExit(f"expected exactly 2 package entries, found {len(packages)}")
+if len(packages) != 3:
+    raise SystemExit(f"expected exactly 3 package entries, found {len(packages)}")
 
 path_entries = [entry for entry in packages if isinstance(entry, dict) and entry.get("type") == "path"]
 git_entries = [entry for entry in packages if isinstance(entry, dict) and entry.get("type") == "git"]
-if len(path_entries) != 1 or len(git_entries) != 1:
+if len(path_entries) != 2 or len(git_entries) != 1:
     raise SystemExit(
-        f"expected one path and one git package entry, found {len(path_entries)} path and {len(git_entries)} git"
+        f"expected two path and one git package entry, found {len(path_entries)} path and {len(git_entries)} git"
     )
 if len(path_entries) + len(git_entries) != len(packages):
     raise SystemExit("manifest contains an unexpected package entry type")
 
-path_entry = path_entries[0]
-if path_entry.get("name") != "quic":
-    raise SystemExit(f"path entry name expected 'quic', observed {path_entry.get('name')!r}")
-if path_entry.get("dir") != "../..":
-    raise SystemExit(f"quic dir expected '../..', observed {path_entry.get('dir')!r}")
-if path_entry.get("inherited") is not False:
-    raise SystemExit(f"quic inherited expected false, observed {path_entry.get('inherited')!r}")
-if path_entry.get("copy") is not False:
-    raise SystemExit(f"quic copy expected false, observed {path_entry.get('copy')!r}")
+path_by_name = {}
+for entry in path_entries:
+    name = entry.get("name")
+    if name in path_by_name:
+        raise SystemExit(f"duplicate path package entry for {name!r}")
+    path_by_name[name] = entry
+if set(path_by_name) != {"quic", "«leanin-core»"}:
+    raise SystemExit(f"unexpected path package entries: {sorted(path_by_name)!r}")
+
+quic_entry = path_by_name["quic"]
+if quic_entry.get("dir") != "../..":
+    raise SystemExit(f"quic dir expected '../..', observed {quic_entry.get('dir')!r}")
+if quic_entry.get("inherited") is not False:
+    raise SystemExit(f"quic inherited expected false, observed {quic_entry.get('inherited')!r}")
+if quic_entry.get("copy") is not False:
+    raise SystemExit(f"quic copy expected false, observed {quic_entry.get('copy')!r}")
+
+core_entry = path_by_name["«leanin-core»"]
+if core_entry.get("inherited") is not True:
+    raise SystemExit(
+        f"«leanin-core» inherited expected true, observed {core_entry.get('inherited')!r}"
+    )
+if core_entry.get("copy") is not False:
+    raise SystemExit(f"«leanin-core» copy expected false, observed {core_entry.get('copy')!r}")
+if core_entry.get("configFile") != "lakefile.lean":
+    raise SystemExit(
+        f"«leanin-core» configFile expected 'lakefile.lean', observed {core_entry.get('configFile')!r}"
+    )
+if core_entry.get("dir") != ".lake/packages/leanin/leanin-core":
+    raise SystemExit(
+        "«leanin-core» dir expected '.lake/packages/leanin/leanin-core', "
+        f"observed {core_entry.get('dir')!r}"
+    )
+if ".." in core_entry.get("dir", ""):
+    raise SystemExit(
+        f"«leanin-core» dir must not use a cross-package cache path, observed {core_entry.get('dir')!r}"
+    )
 
 git_entry = git_entries[0]
 if git_entry.get("name") != "leanin":
@@ -141,7 +174,7 @@ if git_entry.get("name") != "leanin":
 expected_git = {
     "url": "https://github.com/scidonia/leanin.git",
     "subDir": None,
-    "inputRev": "v0.27.0",
+    "inputRev": "v0.29.0",
     "rev": pinned_rev,
     "inherited": False,
 }
@@ -151,6 +184,12 @@ for key, value in expected_git.items():
 PY
 
 [[ -s "$fixture_bundle" ]] || fail "fixture bundle $fixture_bundle is missing or empty"
+[[ -e "$fixture_bundle" ]] ||
+  fail "control failed: bundle existence detector did not report $fixture_bundle"
+[[ ! -e "$old_bundle" ]] ||
+  fail "superseded fixture bundle $old_bundle is still present"
+[[ ! -e "$older_bundle" ]] ||
+  fail "older superseded fixture bundle $older_bundle is still present"
 command -v git >/dev/null 2>&1 || fail "git is required to prepare the offline leanin fixture repository"
 
 workdir="$(mktemp -d)"
@@ -161,18 +200,23 @@ git -C "$bare_leanin" bundle verify "$root/$fixture_bundle" >/dev/null 2>&1 ||
   fail "git bundle verify failed for $fixture_bundle"
 heads="$(git -C "$bare_leanin" bundle list-heads "$root/$fixture_bundle")" ||
   fail "git bundle list-heads failed for $fixture_bundle"
-printf '%s\n' "$heads" | grep -Eq ' refs/tags/v0\.27\.0$' ||
-  fail "bundle $fixture_bundle does not list refs/tags/v0.27.0"
-git -C "$bare_leanin" fetch "$root/$fixture_bundle" "refs/tags/v0.27.0:refs/tags/v0.27.0" >/dev/null 2>&1 ||
-  fail "could not fetch refs/tags/v0.27.0 from $fixture_bundle into $bare_leanin"
+printf '%s\n' "$heads" | grep -Eq ' refs/tags/v0\.29\.0$' ||
+  fail "bundle $fixture_bundle does not list refs/tags/v0.29.0"
+git -C "$bare_leanin" fetch "$root/$fixture_bundle" "refs/tags/v0.29.0:refs/tags/v0.29.0" >/dev/null 2>&1 ||
+  fail "could not fetch refs/tags/v0.29.0 from $fixture_bundle into $bare_leanin"
 git -C "$bare_leanin" update-ref refs/heads/main "$pinned_rev" ||
   fail "could not set refs/heads/main to $pinned_rev in $bare_leanin"
 git -C "$bare_leanin" symbolic-ref HEAD refs/heads/main ||
   fail "could not point HEAD at refs/heads/main in $bare_leanin"
-tag_commit="$(git -C "$bare_leanin" rev-parse "refs/tags/v0.27.0^{commit}")" ||
-  fail "could not peel refs/tags/v0.27.0 in $bare_leanin"
+tag_commit="$(git -C "$bare_leanin" rev-parse "refs/tags/v0.29.0^{commit}")" ||
+  fail "could not peel refs/tags/v0.29.0 in $bare_leanin"
 [[ "$tag_commit" == "$pinned_rev" ]] ||
-  fail "bundle $fixture_bundle tag v0.27.0 peels to $tag_commit, expected $pinned_rev"
+  fail "bundle $fixture_bundle tag v0.29.0 peels to $tag_commit, expected $pinned_rev"
+git -C "$bare_leanin" ls-tree -d --name-only "refs/tags/v0.29.0^{tree}" |
+  grep -Fxq 'leanin-core' ||
+  fail "bundle $fixture_bundle tree does not contain the leanin-core package directory"
+git -C "$bare_leanin" cat-file -e "refs/tags/v0.29.0:leanin-core/lakefile.lean" 2>/dev/null ||
+  fail "bundle $fixture_bundle tree does not contain leanin-core/lakefile.lean"
 
 build_env=(
   env
@@ -185,8 +229,13 @@ build_env=(
   GIT_TERMINAL_PROMPT=0
 )
 
+build_cmd='cd packages/leanin-quic && lake build && lake exe leanin-quic-check'
+if printf '%s\n' "$build_cmd" |
+  grep -Eq '(^|[^[:alnum:]_])lake[[:space:]]+update([^[:alnum:]_]|$)'; then
+  fail "offline carrier build command must not invoke lake update"
+fi
 set +e
-build_output="$(cd "$root" && "${build_env[@]}" nix develop --offline "path:$root" -c bash -c 'cd packages/leanin-quic && lake build && lake exe leanin-quic-check' 2>&1)"
+build_output="$(cd "$root" && "${build_env[@]}" nix develop --offline "path:$root" -c bash -c "$build_cmd" 2>&1)"
 build_status=$?
 set -e
 if [[ "$build_status" -ne 0 ]]; then

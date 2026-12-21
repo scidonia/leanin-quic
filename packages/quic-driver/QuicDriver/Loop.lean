@@ -20,10 +20,12 @@ receive as `.cancelled`; the loop then drains commands without losing the wakeup
 and endpoint closes happen only from this owner-lane loop.
 
 The client path is delegated to `QuicDriver.Session`, whose owner-lane actor retains one UDP
-receive, parks on its strict owner wake, and runs the deterministic turn seam. The server loop
-drives one endpoint with a table of connections routed by destination connection ID through
-`LeaninQuic.Demux`. Each connection's native TLS session is managed by its `Bridge.Context` and
-freed exactly once when the connection reaches the closed state or the loop tears it down.
+receive, parks in `Runtime.selectOwner` over submitted receive, submitted mailbox-wake, and
+absolute deadline arms with its strict owner wake route, and runs the deterministic turn seam.
+The server loop drives one endpoint with a table of connections routed by destination
+connection ID through `LeaninQuic.Demux`. Each connection's native TLS session is managed by its
+`Bridge.Context` and freed exactly once when the connection reaches the closed state or the loop
+tears it down.
 
 `ConnectionHandle`, `ServerHandle`, and `StreamHandle` are opaque: their private implementations
 wrap the session or server control, the bound local address, and one stream's local buffer and

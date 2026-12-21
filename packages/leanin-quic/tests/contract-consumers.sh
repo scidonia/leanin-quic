@@ -47,10 +47,16 @@ if not isinstance(packages, list):
     raise SystemExit("manifest has no top-level packages array")
 
 path_expected = {
-    "quic": "../..",
-    "«quic-crypto»": "../quic-crypto",
-    "«leanin-quic»": "../leanin-quic",
-    "«quic-tls»": "../quic-tls",
+    "quic": {"dir": "../..", "inherited": False, "copy": False},
+    "«quic-crypto»": {"dir": "../quic-crypto", "inherited": False, "copy": False},
+    "«leanin-quic»": {"dir": "../leanin-quic", "inherited": False, "copy": False},
+    "«quic-tls»": {"dir": "../quic-tls", "inherited": False, "copy": False},
+    "«leanin-core»": {
+        "dir": ".lake/packages/leanin/leanin-core",
+        "inherited": True,
+        "copy": False,
+        "configFile": "lakefile.lean",
+    },
 }
 git_expected = {
     "«sc-crypto-ffi»": {
@@ -70,8 +76,8 @@ git_expected = {
     "leanin": {
         "url": "https://github.com/scidonia/leanin.git",
         "subDir": None,
-        "inputRev": "v0.27.0",
-        "rev": "f6d09dae536d347972850f9231f586212bb702a4",
+        "inputRev": "v0.29.0",
+        "rev": "494592a7937e45527a676d200f78b5e298e671c5",
         "inherited": True,
     },
 }
@@ -91,16 +97,17 @@ for entry in path_entries:
     if name in by_name:
         raise SystemExit(f"duplicate package entry for {name!r}")
     by_name[name] = entry
-for name, expected_dir in path_expected.items():
+for name, expected in path_expected.items():
     entry = by_name.get(name)
     if entry is None:
         raise SystemExit(f"missing path package entry {name!r}")
-    if entry.get("dir") != expected_dir:
-        raise SystemExit(f"{name} dir expected {expected_dir!r}, observed {entry.get('dir')!r}")
-    if entry.get("inherited") is not False:
-        raise SystemExit(f"{name} inherited expected false, observed {entry.get('inherited')!r}")
-    if entry.get("copy") is not False:
-        raise SystemExit(f"{name} copy expected false, observed {entry.get('copy')!r}")
+    for key, value in expected.items():
+        if entry.get(key) != value:
+            raise SystemExit(f"{name} {key} expected {value!r}, observed {entry.get(key)!r}")
+    if name == "«leanin-core»" and ".." in entry.get("dir", ""):
+        raise SystemExit(
+            f"«leanin-core» dir must not use a cross-package cache path, observed {entry.get('dir')!r}"
+        )
 
 git_by_name = {}
 for entry in git_entries:
@@ -136,6 +143,12 @@ path_expected = {
     "«leanin-quic»": {"dir": "../quic-driver/../leanin-quic", "inherited": True, "copy": False},
     "«quic-crypto»": {"dir": "../quic-driver/../quic-crypto", "inherited": True, "copy": False},
     "«quic-tls»": {"dir": "../quic-driver/../quic-tls", "inherited": True, "copy": False},
+    "«leanin-core»": {
+        "dir": ".lake/packages/leanin/leanin-core",
+        "inherited": True,
+        "copy": False,
+        "configFile": "lakefile.lean",
+    },
 }
 git_expected = {
     "«sc-crypto-ffi»": {
@@ -155,8 +168,8 @@ git_expected = {
     "leanin": {
         "url": "https://github.com/scidonia/leanin.git",
         "subDir": None,
-        "inputRev": "v0.27.0",
-        "rev": "f6d09dae536d347972850f9231f586212bb702a4",
+        "inputRev": "v0.29.0",
+        "rev": "494592a7937e45527a676d200f78b5e298e671c5",
         "inherited": True,
     },
 }
@@ -197,6 +210,10 @@ for name, expected in git_expected.items():
     for key, value in expected.items():
         if entry.get(key) != value:
             raise SystemExit(f"{name} {key} expected {value!r}, observed {entry.get(key)!r}")
+    if name == "«leanin-core»" and ".." in entry.get("dir", ""):
+        raise SystemExit(
+            f"«leanin-core» dir must not use a cross-package cache path, observed {entry.get('dir')!r}"
+        )
 PY
 
 shopt -s nullglob
@@ -224,13 +241,21 @@ if not isinstance(gate, str) or "packages/*leanin*" not in gate:
 print(gate)
 PY
 )" || fail "could not extract the roadmap gate command from ROADMAP.md"
+if printf '%s\n' "$gate_cmd" |
+  grep -Eq '(^|[^[:alnum:]_])lake[[:space:]]+update([^[:alnum:]_]|$)'; then
+  fail "roadmap gate command must not invoke lake update"
+fi
 
 for bundle in \
   "$fixtures/sc-crypto-lean-v0.2.0.bundle" \
   "$fixtures/sc-tls-lean-v0.8.0.bundle" \
-  "$fixtures/leanin-v0.27.0.bundle"; do
+  "$fixtures/leanin-v0.29.0.bundle"; do
   [[ -s "$bundle" ]] || fail "fixture bundle $bundle is missing or empty"
 done
+[[ ! -e "$fixtures/leanin-v0.28.1.bundle" ]] ||
+  fail "superseded fixture bundle $fixtures/leanin-v0.28.1.bundle is still present"
+[[ ! -e "$fixtures/leanin-v0.27.0.bundle" ]] ||
+  fail "older superseded fixture bundle $fixtures/leanin-v0.27.0.bundle is still present"
 command -v git >/dev/null 2>&1 || fail "git is required to prepare the offline fixture repositories"
 
 workdir="$(mktemp -d)"
@@ -274,8 +299,8 @@ prepare_bare "$bare_crypto" "$root/$fixtures/sc-crypto-lean-v0.2.0.bundle" "v0.2
   "8541e02454cc9202f4bc681607d2ef726efc6662"
 prepare_bare "$bare_tls" "$root/$fixtures/sc-tls-lean-v0.8.0.bundle" "v0.8.0" \
   "766d720d0cc55416b634772b192f807265c2e6c2"
-prepare_bare "$bare_leanin" "$root/$fixtures/leanin-v0.27.0.bundle" "v0.27.0" \
-  "f6d09dae536d347972850f9231f586212bb702a4"
+prepare_bare "$bare_leanin" "$root/$fixtures/leanin-v0.29.0.bundle" "v0.29.0" \
+  "494592a7937e45527a676d200f78b5e298e671c5"
 
 git_env=(
   env

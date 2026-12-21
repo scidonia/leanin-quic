@@ -63,6 +63,7 @@ private inductive RecvOutcome where
   | data (bytes : Nat)
   | cancelled
   | deadline
+  | closed
   deriving Repr, BEq
 
 private structure RecvControlRecord where
@@ -135,6 +136,14 @@ private inductive PeerAction where
 private def Fixture.new : IO Fixture := do
   let state ← Std.Mutex.new ({} : EndpointState)
   pure { state := state, localAddr := fakeClientLocalAddr, peerAddr := fakePeerAddr }
+
+private def Fixture.beginRetainedObservation (ep : Fixture) : IO Unit :=
+  ep.state.atomically do
+    let st ← get
+    let kept := match st.recvWaiter with
+      | some (id, _) => st.recvCalls.filter fun call => call.id == id
+      | none => []
+    set { st with recvCalls := kept }
 
 private def Fixture.snapshot (ep : Fixture) : IO EndpointSnapshot :=
   ep.state.atomically do
@@ -296,6 +305,7 @@ private def fixtureRecvFromWith (ep : Fixture) (clock : LeanIn.Runtime.Clock)
           | .ok rf => .data rf.payload.size
           | .error .cancelled => .cancelled
           | .error .deadline => .deadline
+          | .error .closed => .closed
           | .error _ => .cancelled
         let recs := st1.recvCalls.map fun r =>
           if r.id == id && r.outcome == .pending then
@@ -316,9 +326,25 @@ private def fixtureRecvFromWith (ep : Fixture) (clock : LeanIn.Runtime.Clock)
       | .error error => throw error
 
 private def fixtureClose (ep : Fixture) : LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
-  liftIOC (ep.state.atomically do
+  let push ← getPush (ε := LeanIn.Net.Error)
+  let waiter? ← liftIOC (ep.state.atomically do
     let st ← get
-    set { st with closeCount := st.closeCount + 1 })
+    let recs := match st.recvWaiter with
+      | some (id, _) =>
+          st.recvCalls.map fun r =>
+            if r.id == id && r.outcome == .pending then { r with outcome := .closed } else r
+      | none => st.recvCalls
+    set { st with
+      closeCount := st.closeCount + 1
+      recvWaiter := none
+      parkedReady := false
+      recvCalls := recs }
+    pure st.recvWaiter)
+  match waiter? with
+  | some (_, reply) =>
+      let _ ← liftIOC (LeanIn.Task.Join.resolveFirst? reply push (.error .closed))
+      pure ()
+  | none => pure ()
 
 private def Fixture.endpoint (ep : Fixture) : Endpoint :=
   { sendTo := fun payload target => fixtureSendTo ep payload target
@@ -555,9 +581,9 @@ private def shutdownProgram (hc : LeanIn.Runtime.HarnessClock) : IOAsync CheckGr
   let cases :=
     [ checkEq "first shutdown resolves .ok ()"
         (Except.ok () : Except CarrierError Unit) firstShutdown,
-      checkBool "parked receive completed cancelled and none left parked"
+      checkBool "parked receive completed closed and none left pending"
         (!parkedCalls.isEmpty &&
-          parkedCalls.all (fun call => call.outcome == .cancelled) &&
+          parkedCalls.all (fun call => call.outcome == .closed) &&
           snap.recvCalls.all (fun call => call.outcome != .pending)),
       checkEq "endpoint close called exactly once" (1 : Nat) snap.closeCount,
       checkEq "second shutdown resolves .error .handleClosed"
@@ -566,6 +592,113 @@ private def shutdownProgram (hc : LeanIn.Runtime.HarnessClock) : IOAsync CheckGr
       checkEq "virtual clock did not advance" (0 : Nat) harnessNow,
       checkEq "harness timers retired" (0 : Nat) harnessPending ]
   pure { name := "slice1-client-shutdown-wakeup", cases := cases }
+
+private def armsProgram (hc : LeanIn.Runtime.HarnessClock) : IOAsync CheckGroup := do
+  let clock := LeanIn.Runtime.HarnessClock.clock hc
+  let ep ← liftIOC Fixture.new
+  let config := baseConfig clock
+  let serverRun : PeerRun ←
+    match Driver.create serverEngineConfig fakeCrypto fakeHandshakeDefault
+        (some fakeClientLocalAddr) with
+    | .error error =>
+        throw (.userError s!"scripted peer create failed: {reprStr error}")
+    | .ok (driver, _) => pure { driver := driver }
+  let doneCell ← liftIOC
+    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except IO.Error Unit)))
+  let doneToken ← liftIOC LeanIn.Task.Cancel.new
+  let doneTask : LeanIn.Task.Task (Except IO.Error Unit) :=
+    LeanIn.Task.Task.mk doneCell doneToken
+  let peerHandle ← LeanIn.Task.MonadAsync.spawn
+    (peerLoop ep hc serverRun 0 doneCell)
+  let startResult ← captureCarrier
+    (LeaninQuic.Client.startWithEndpoint config ep.endpoint)
+  let handle ← match startResult with
+    | .ok handle => pure handle
+    | .error error =>
+        throw (.userError s!"startWithEndpoint failed: {reprStr error}")
+  let waitResult ← captureCarrier
+    (LeaninQuic.ConnectionHandle.waitEstablished handle)
+  let _ ← LeanIn.Task.Async.await doneTask
+  awaitParked ep
+  awaitPeerCaughtUp ep
+  liftIOC (ep.beginRetainedObservation)
+  let obsStart ← liftIOC (LeaninQuic.ConnectionHandle.observation handle)
+  let snapStart ← liftIOC (ep.snapshot)
+  let pendingStart ← liftIOC (LeanIn.Runtime.HarnessClock.pending hc)
+  let quietResult ← captureCarrier
+    (LeaninQuic.ConnectionHandle.waitEstablished handle)
+  let snapQuiet ← liftIOC (ep.snapshot)
+  let payload : List UInt8 := [0x11, 0x22, 0x33, 0x44, 0x55]
+  fixtureDeliverFromPeer ep payload
+  awaitParked ep
+  let obsAfterData ← liftIOC (LeaninQuic.ConnectionHandle.observation handle)
+  let snapAfterData ← liftIOC (ep.snapshot)
+  let shutdownResult ← captureCarrier
+    (LeaninQuic.ConnectionHandle.shutdown handle)
+  let snapShutdown ← liftIOC (ep.snapshot)
+  let harnessNow ← liftIOC (LeanIn.Runtime.HarnessClock.now hc)
+  let harnessPending ← liftIOC (LeanIn.Runtime.HarnessClock.pending hc)
+  let push ← getPush (ε := IO.Error)
+  liftIOC (stopPeer ep push)
+  let _ ← LeanIn.Task.Async.await peerHandle
+  let startParked := snapStart.recvCalls.filter fun call => call.parked
+  let startNoStop := snapStart.recvCalls.all fun call =>
+    !call.stopPresent && call.deadlineMs.isNone
+  let initialId : Nat :=
+    match snapStart.recvCalls.getLast? with
+    | some call => call.id
+    | none => 0
+  let quietRetained := snapQuiet.recvCalls.length == 1 &&
+    snapQuiet.recvCalls.all fun call =>
+      call.id == initialId && call.parked && call.outcome == .pending &&
+        !call.stopPresent && call.deadlineMs.isNone
+  let afterDataNoStop := snapAfterData.recvCalls.all fun call =>
+    !call.stopPresent && call.deadlineMs.isNone
+  let afterDataFresh := snapAfterData.recvCalls.length == 2 &&
+    match snapAfterData.recvCalls.getLast? with
+    | some call => call.id == initialId + 1 && call.parked &&
+        call.outcome == .pending && !call.stopPresent && call.deadlineMs.isNone
+    | none => false
+  let shutdownSettled := snapShutdown.recvCalls.all fun call =>
+    call.outcome != .pending
+  let shutdownClosed := snapShutdown.recvCalls.any fun call =>
+    call.outcome == .closed
+  let cases :=
+    [ checkEq "handshake waitEstablished resolves .ok ()"
+        (Except.ok () : Except CarrierError Unit) waitResult,
+      checkBool "initial park accepts exactly one receive call"
+        (snapStart.recvCalls.length == 1),
+      checkBool "initial receive call is parked and pending"
+        (startParked.length == 1 &&
+          startParked.all fun call => call.outcome == .pending),
+      checkBool "initial receive call has no stop token or receive deadline"
+        startNoStop,
+      checkBool "engine deadline arm is present while parked"
+        (pendingStart > 0),
+      checkEq "quiet command wakes through the mailbox and resolves .ok ()"
+        (Except.ok () : Except CarrierError Unit) quietResult,
+      checkBool "quiet command leaves the retained receive as the only call, pending and parked"
+        quietRetained,
+      checkBool "datagram delivered after the losing deadline arm is recorded exactly once"
+        (snapAfterData.deliveredLog == snapStart.deliveredLog ++ [payload]),
+      checkEq "delivered bytes increase by exactly the payload length"
+        (snapStart.deliveredBytes + payload.length) snapAfterData.deliveredBytes,
+      checkEq "observation datagram count increases by one"
+        (obsStart.datagramsReceived + 1) obsAfterData.datagramsReceived,
+      checkEq "observation byte count increases by the payload length"
+        (obsStart.bytesReceived + payload.length) obsAfterData.bytesReceived,
+      checkBool "winning receive consumption admits exactly one fresh pending receive call"
+        afterDataFresh,
+      checkBool "every receive call has no per-command stop token or receive deadline"
+        afterDataNoStop,
+      checkEq "shutdown resolves .ok ()"
+        (Except.ok () : Except CarrierError Unit) shutdownResult,
+      checkEq "shutdown closes the endpoint exactly once" (1 : Nat) snapShutdown.closeCount,
+      checkBool "shutdown settles the retained receive through close (.closed)"
+        (shutdownSettled && shutdownClosed),
+      checkEq "virtual clock did not advance" (0 : Nat) harnessNow,
+      checkEq "harness timers retired" (0 : Nat) harnessPending ]
+  pure { name := "slice1-client-arms", cases := cases }
 
 private structure Latch where
   state : Std.Mutex Bool
@@ -624,6 +757,7 @@ private def runScenario (name : String)
 def slice1ContractGroups : IO (List CheckGroup) := do
   let handshake ← runScenario "slice1-client-handshake" handshakeProgram
   let shutdown ← runScenario "slice1-client-shutdown-wakeup" shutdownProgram
-  pure [handshake, shutdown]
+  let arms ← runScenario "slice1-client-arms" armsProgram
+  pure [handshake, shutdown, arms]
 
 end LeaninQuicCheck

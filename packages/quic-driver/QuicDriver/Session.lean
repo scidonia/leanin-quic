@@ -14,9 +14,10 @@ import LeanIn.Runtime.LaneHandoff.MpscControl
 
 The client connection runs as a serialized owner-lane actor over a bounded multi-producer
 control/data handoff (`LaneHandoff.Mpsc` drained by `MpscControl.turn`). The owner lane is the
-lane that called `Client.start`: the actor, the one retained UDP receive task, and the
-deterministic step seam all run there. Data operations are owner-lane only; lifecycle commands
-and observation reads may arrive from any task.
+lane that called `Client.start`: the actor, its retained owner-lane select arms (one submitted
+UDP receive, one submitted mailbox wake, and an absolute engine-deadline arm under
+`Runtime.selectOwner`), and the deterministic step seam all run there. Data operations are
+owner-lane only; lifecycle commands and observation reads may arrive from any task.
 
 Shareable handle ownership: `ConnectionHandle` is a shareable opaque token. Per-handle close
 state is idempotent through each stream local's `closed`/`localClosed` flags; endpoint close,
@@ -33,8 +34,8 @@ its owner-lane session operations, and the opaque operation-free `StreamLocal` t
 between client operations. All shared state records and helpers are file-private; `Loop.lean`
 keeps its own private copies for the server path.
 
-Wake attachment, wait, and retirement are file-private helpers in this module; the SESS seam in
-`Turn.lean` exposes only `SessionOptions.ownerWake`.
+Wake attachment, owner-lane arm submission and selection, and retirement are file-private
+helpers in this module; the SESS seam in `Turn.lean` exposes only `SessionOptions.ownerWake`.
 -/
 
 namespace QuicDriver
@@ -60,6 +61,11 @@ private def captureNet {α : Type} (action : LeanIn.Task.EAsync LeanIn.Net.Error
     LeanIn.Task.EAsync DriverError (Except LeanIn.Net.Error α) :=
   ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
+/-- Run a typed-error operation and keep its typed outcome as a value. -/
+private def captureEAsync {ε α : Type} (action : LeanIn.Task.EAsync ε α) :
+    LeanIn.Task.EAsync DriverError (Except ε α) :=
+  ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
 private def loopFailureWithCloseResult (error : DriverError)
     (closeResult : Except LeanIn.Net.Error Unit) : DriverError :=
   match closeResult with
@@ -68,9 +74,20 @@ private def loopFailureWithCloseResult (error : DriverError)
       .endpoint
         s!"{reprStr error}; endpoint close failed: {reprStr (DriverError.transport closeError)}"
 
-private def sharedPushE :
+/-- Resolve waiter continuations through the captured strict owner route (falling back to the
+local route only when no owner route is recorded, as on a startup refusal), so an owner-lane
+continuation stays on the owner lane. -/
+private def resolvePushE :
     LeanIn.Task.EAsync DriverError (LeanIn.Task.Item → BaseIO Unit) :=
-  LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+  ⟨fun k ctx =>
+    match ctx.ownerWake? with
+    | some push =>
+        k (.ok (fun item => do
+          let _ ← push item
+          pure ())) ctx
+    | none =>
+        k (.ok (fun item => do
+          ctx.resume item)) ctx⟩
 
 private def awaitResult {α : Type} (join : LeanIn.Task.Join (Except DriverError α)) :
     LeanIn.Task.EAsync DriverError α :=
@@ -81,7 +98,7 @@ private def awaitResult {α : Type} (join : LeanIn.Task.Join (Except DriverError
 
 private def resolveJoinWithPush {α : Type} (r : LeanIn.Task.Join (Except DriverError α))
     (result : Except DriverError α) : LeanIn.Task.EAsync DriverError Unit := do
-  let push ← sharedPushE
+  let push ← resolvePushE
   liftIO (LeanIn.Task.Join.resolveFirst r push result)
 
 /-- Preserve engine refusals as typed driver errors; an engine report that the stream is
@@ -204,17 +221,7 @@ private def processActionsDry (endpoint : LeaninQuic.Endpoint)
     LeanIn.Task.EAsync DriverError ProcessedActions :=
   processActionsAux false endpoint driver counters none {} actions
 
-/-- Convert an engine deadline into a millisecond delay rounded up relative to `now`. -/
-private def deadlineOffset (now : Quic.Time) (deadline? : Option Quic.Time) :
-    Option Std.Time.Millisecond.Offset :=
-  deadline?.map fun deadline =>
-    if deadline ≤ now then
-      Std.Time.Millisecond.Offset.ofNat 0
-    else
-      let remaining := deadline - now
-      Std.Time.Millisecond.Offset.ofNat ((remaining + 999_999) / 1_000_000)
-
-/-! ## File-private wake helpers -/
+/-! ## File-private wake and owner-lane arm helpers -/
 
 private structure WakeAttachment where
   registration? : Option LeanIn.Runtime.WakeRegistration := none
@@ -265,14 +272,36 @@ private def attachOwnerWake (q : LeanIn.Runtime.LaneHandoff.Mpsc)
       | none => pure ()
       throw .ownerWakeRefused
 
-private def wakeWait (q : LeanIn.Runtime.LaneHandoff.Mpsc) :
-    LeanIn.Task.Async LeanIn.Runtime.LaneHandoff.OwnerReady :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.awaitOwner q
-
 private def retireWake (attachment : WakeAttachment) : IO Unit :=
   match attachment.registration? with
   | some registration => LeanIn.Runtime.WakeRegistration.close registration
   | none => pure ()
+
+/-- One owner-lane select arm outcome for the client session actor. -/
+private inductive ClientArm where
+  | received (result : Except LeanIn.Net.Error LeanIn.Net.Udp.RecvFrom)
+  | mailbox (ready : LeanIn.Runtime.LaneHandoff.OwnerReady)
+  | deadline
+  | deadlineRefused (refusal : LeanIn.Runtime.OwnerArmRefusal)
+
+/-- A retained owner-lane engine-deadline arm. Its submitted operation runs an absolute
+`SelectArm.deadline` under `Runtime.selectOwner` once and keeps the timer armed across every
+losing receive/mailbox arm and actor turn until it fires, its deadline is replaced, or the
+session retires it. -/
+private structure DeadlineArm where
+  atNanos : Quic.Time
+  slot : LeanIn.Runtime.Submitted (Except LeanIn.Runtime.OwnerArmRefusal Unit)
+  cancelToken : IO.Ref (Option LeanIn.Task.Cancel)
+  cancelled : IO.Ref Bool
+
+/-- Retained submitted owner-lane arms: still-unconsumed UDP receive, mailbox-wake and
+engine-deadline slots survive losing arms and command turns unchanged. -/
+private structure ClientArms where
+  recv? : Option (LeanIn.Runtime.Submitted
+    (Except LeanIn.Net.Error LeanIn.Net.Udp.RecvFrom)) := none
+  mail? : Option (LeanIn.Runtime.Submitted
+    LeanIn.Runtime.LaneHandoff.OwnerReady) := none
+  deadline? : Option DeadlineArm := none
 
 /-! ## Session control data -/
 
@@ -288,7 +317,7 @@ private inductive ControlMsg where
   | datagram (bytes : Quic.Bytes)
   | receiveClosed
   | receiveError (error : LeanIn.Net.Error)
-  | timerExpired (generation : Nat)
+  | timerExpired
   | waitEstablished (reply : LeanIn.Task.Join (Except DriverError Unit))
   | waitClosed (reply : LeanIn.Task.Join (Except DriverError Unit))
   | closeConnection (application : Bool) (code : Nat) (reason : Quic.Bytes)
@@ -339,13 +368,6 @@ private structure CoreState where
   pendingTurnEvents : List TurnEvent := []
   turnEventsAccum : List TurnEvent := []
   stepPendingEvents : Nat := 0
-  receiverTask? : Option (LeanIn.Task.Task (Except DriverError Unit)) := none
-
-private structure TimerState where
-  generation : Nat := 0
-  armedDeadline : Option Quic.Time := none
-  cancel? : Option LeanIn.Task.Cancel := none
-  retire? : Option (IO Unit) := none
 
 namespace ClientControl
 
@@ -362,7 +384,7 @@ private structure Impl where
   shared : Std.Mutex SharedState
   core : Std.Mutex CoreState
   guard : Std.Mutex Bool
-  timer : Std.Mutex TimerState
+  arms : Std.Mutex ClientArms
   shutdownCell : LeanIn.Task.Join (Except DriverError Unit)
   maxSendBufferBytes : Nat
   maxPendingOpens : Nat
@@ -698,84 +720,135 @@ private def applyClientEffects (control : ClientControl)
     notifyClosed control
   pure (processed.counters, processed.signals)
 
-/-! ## Timer management -/
+/-! ## Owner-lane arm submission and teardown -/
 
-private def retireTimer (control : ClientControl) : IO Unit := do
+private def readArms (control : ClientControl) : IO ClientArms :=
+  (toImpl control).arms.atomically do pure (← get)
+
+private def updateArms (control : ClientControl)
+    (f : ClientArms → ClientArms) : IO Unit :=
+  (toImpl control).arms.atomically do
+    modify fun current => f current
+
+private def ensureRecvArm (control : ClientControl) :
+    LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
-  let old ← impl.timer.atomically do
+  let arms ← liftIO (readArms control)
+  match arms.recv? with
+  | some _ => pure ()
+  | none =>
+      let controls : LeanIn.Net.Udp.RecvFromControls :=
+        { maxSize := 65536, deadline := none, stop := none }
+      match ← captureEAsync
+          (LeanIn.Runtime.Submitted.start (impl.endpoint.recvFromWith? impl.clock controls)) with
+      | .ok slot =>
+          liftIO (do
+            updateArms control fun current => { current with recv? := some slot }
+            updateUdpTurnObservation control 1 true)
+      | .error refusal =>
+          throw (.invalidConfiguration
+            s!"client receive owner-lane arm refused: {reprStr refusal}")
+
+private def ensureMailArm (control : ClientControl) :
+    LeanIn.Task.EAsync DriverError Unit := do
+  let impl := toImpl control
+  let arms ← liftIO (readArms control)
+  match arms.mail? with
+  | some _ => pure ()
+  | none =>
+      match ← captureEAsync
+          (LeanIn.Runtime.Submitted.start
+            (LeanIn.Runtime.LaneHandoff.Mpsc.awaitOwner impl.queue)) with
+      | .ok slot =>
+          liftIO (updateArms control fun current => { current with mail? := some slot })
+      | .error refusal =>
+          throw (.invalidConfiguration
+            s!"client mailbox owner-lane arm refused: {reprStr refusal}")
+
+/-- Retire the retained engine-deadline arm, cancelling its owner-lane select so its timer
+marker is withdrawn without affecting the other retained arms. -/
+private def retireDeadlineArm (control : ClientControl) : IO Unit := do
+  let old? ← (toImpl control).arms.atomically do
     let st ← get
-    set { st with
-          generation := st.generation + 1
-          armedDeadline := none
-          cancel? := none
-          retire? := none }
-    pure (st.cancel?, st.retire?)
-  match old with
-  | (some cancel, retire?) =>
-      LeanIn.Task.Cancel.set cancel
-      match retire? with
-      | some retire => retire
+    set { st with deadline? := none }
+    pure st.deadline?
+  match old? with
+  | none => pure ()
+  | some arm =>
+      arm.cancelled.set true
+      match ← arm.cancelToken.get with
+      | some token =>
+          LeanIn.Task.Cancel.cancel token
       | none => pure ()
-  | (none, some retire) => retire
-  | (none, none) => pure ()
 
-private def consumeTimer (control : ClientControl) (gen : Nat) : IO Bool :=
-  (toImpl control).timer.atomically do
-    let st ← get
-    if st.generation == gen && st.armedDeadline.isSome then
-      set { st with armedDeadline := none, cancel? := none, retire? := none }
-      pure true
-    else
-      pure false
-
-private def offerTimerEvent (control : ClientControl) (gen : Nat) : IO Unit :=
-  offerEvent control (.timerExpired gen)
-
-private def armTimerAt (control : ClientControl) (deadline : Quic.Time)
-    (offset : Std.Time.Millisecond.Offset) : IO Unit := do
+/-- Start one retained deadline arm for an absolute engine deadline. The submitted operation
+runs `selectOwner` over an absolute `SelectArm.deadline` arm alone, so a losing outer
+receive/mailbox arm never withdraws the engine timer; cancellation of its select withdraws
+the timer when the deadline changes or the session tears down. -/
+private def startDeadlineArm (control : ClientControl) (atNanos : Quic.Time) :
+    LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
-  retireTimer control
-  let cancel ← LeanIn.Task.Cancel.new
-  let gen ← impl.timer.atomically do
-    let st ← get
-    set { st with
-          armedDeadline := some deadline
-          cancel? := some cancel
-          retire? := none }
-    pure st.generation
-  let retire ← impl.clock.scheduleCancel offset cancel
-    (do offerTimerEvent control gen)
-    (pure ())
-  impl.timer.atomically do
-    let st ← get
-    if st.generation == gen then
-      set { st with retire? := some retire }
-    else
-      pure ()
+  let clock := impl.clock
+  let cancelToken ← liftIO (IO.mkRef (none : Option LeanIn.Task.Cancel))
+  let cancelled ← liftIO (IO.mkRef false)
+  let action : LeanIn.Task.Async (Except LeanIn.Runtime.OwnerArmRefusal Unit) :=
+    ⟨fun k ctx => do
+      cancelToken.set (some ctx.cancel)
+      if ← cancelled.get then
+        LeanIn.Task.Cancel.cancel ctx.cancel
+      (LeanIn.Runtime.selectOwner
+        (LeanIn.Runtime.SelectArm.deadline clock atNanos ClientArm.deadline) [] :
+          LeanIn.Task.EAsync LeanIn.Runtime.OwnerArmRefusal ClientArm).step
+        (fun result ctx' =>
+          k (match result with
+            | .ok _ => .ok ()
+            | .error refusal => .error refusal) ctx') ctx⟩
+  match ← captureEAsync (LeanIn.Runtime.Submitted.start action) with
+  | .error refusal =>
+      throw (.invalidConfiguration
+        s!"client deadline owner-lane arm refused: {reprStr refusal}")
+  | .ok slot =>
+      liftIO (updateArms control fun current =>
+        { current with
+            deadline? := some
+              { atNanos := atNanos, slot := slot,
+                cancelToken := cancelToken, cancelled := cancelled } })
 
-private def syncTimer (control : ClientControl) (now : Quic.Time)
-    (deadline? : Option Quic.Time) : IO Unit := do
-  let impl := toImpl control
-  match deadline? with
-  | none => retireTimer control
-  | some deadline =>
-      if deadline ≤ now then
-        retireTimer control
+/-- Keep exactly the retained deadline arm for the current engine deadline: keep an unchanged
+armed slot, retire an obsolete one, and start one when the engine now has a deadline. -/
+private def syncDeadlineArm (control : ClientControl) (deadline? : Option Quic.Time) :
+    LeanIn.Task.EAsync DriverError Unit := do
+  let arms ← liftIO (readArms control)
+  match deadline?, arms.deadline? with
+  | none, none => pure ()
+  | none, some _ =>
+      liftIO (retireDeadlineArm control)
+  | some atNanos, some arm =>
+      if arm.atNanos == atNanos then
+        pure ()
       else
-        let current ← impl.timer.atomically do
-          let st ← get
-          pure (st.armedDeadline, st.retire?)
-        match current with
-        | (some armed, some _) =>
-            if armed == deadline then pure ()
-            else
-              match deadlineOffset now (some deadline) with
-              | some offset => armTimerAt control deadline offset
-              | none => retireTimer control
-        | _ =>
-            match deadlineOffset now (some deadline) with
-            | some offset => armTimerAt control deadline offset
-            | none => retireTimer control
+        liftIO (retireDeadlineArm control)
+        startDeadlineArm control atNanos
+  | some atNanos, none =>
+      startDeadlineArm control atNanos
+
+/-- Consume and release one retained submitted receive after endpoint close so teardown
+settles only once the accepted receive has completed. -/
+private def awaitRetainedReceive (control : ClientControl) :
+    LeanIn.Task.EAsync DriverError Unit := do
+  let slot? ← liftIO ((toImpl control).arms.atomically do
+    let st ← get
+    set { st with recv? := none }
+    pure st.recv?)
+  match slot? with
+  | none => pure ()
+  | some slot =>
+      match ← captureEAsync (LeanIn.Runtime.selectOwner
+          (LeanIn.Runtime.SelectArm.submitted slot ClientArm.received) []) with
+      | .ok _ => pure ()
+      | .error refusal =>
+          throw (.invalidConfiguration
+            s!"client receive owner-lane teardown refused: {reprStr refusal}")
 
 /-! ## Queue drains and stop teardown -/
 
@@ -786,7 +859,7 @@ private def resolveControlWithError (control : ClientControl) (msg : ControlMsg)
   | .waitClosed reply => appendUnitResolution control reply (.error error)
   | .closeConnection _ _ _ reply => appendUnitResolution control reply (.error error)
   | .shutdown => pure ()
-  | .datagram _ | .receiveClosed | .receiveError _ | .timerExpired _ => pure ()
+  | .datagram _ | .receiveClosed | .receiveError _ | .timerExpired => pure ()
 
 private def resolveDataWithError (control : ClientControl) (msg : DataMsg)
     (error : DriverError) : IO Unit :=
@@ -854,15 +927,6 @@ private def failWaitersAndDrain (control : ClientControl) (error : DriverError) 
     | .empty => goD := false
     | .closed => goD := false
 
-private def awaitReceiver (control : ClientControl) : LeanIn.Task.EAsync DriverError Unit := do
-  let task? ← liftIO ((toImpl control).core.atomically do pure (← get).receiverTask?)
-  match task? with
-  | none => pure ()
-  | some task =>
-      let _ ← (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await task) :
-        LeanIn.Task.EAsync DriverError (Except DriverError Unit))
-      pure ()
-
 private def beginShutdown (control : ClientControl) :
     LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
@@ -873,9 +937,9 @@ private def beginShutdown (control : ClientControl) :
           stopped := true
           failure := some .handleClosed
           turnObservation := { st.turnObservation with udpReceiveRetained := false } })
-  liftIO (retireTimer control)
+  liftIO (retireDeadlineArm control)
   let closeResult ← closeEndpointOnce control
-  awaitReceiver control
+  awaitRetainedReceive control
   liftIO (freeTlsOnce control)
   failWaitersAndDrain control .handleClosed
   liftIO (LeanIn.Runtime.LaneHandoff.Mpsc.destroy impl.queue)
@@ -894,7 +958,7 @@ private def failLoop (control : ClientControl) (error : DriverError) :
     set { st with
           stopping := true
           turnObservation := { st.turnObservation with udpReceiveRetained := false } })
-  liftIO (retireTimer control)
+  liftIO (retireDeadlineArm control)
   let closeResult ← closeEndpointOnce control
   let reported := loopFailureWithCloseResult error closeResult
   liftIO (impl.shared.atomically do
@@ -902,7 +966,7 @@ private def failLoop (control : ClientControl) (error : DriverError) :
     set { st with
           stopped := true
           failure := some reported })
-  awaitReceiver control
+  awaitRetainedReceive control
   liftIO (freeTlsOnce control)
   failWaitersAndDrain control reported
   liftIO (LeanIn.Runtime.LaneHandoff.Mpsc.destroy impl.queue)
@@ -1574,19 +1638,16 @@ private partial def runActorTurn (control : ClientControl) : LeanIn.Task.EAsync 
       | .waitClosed reply => liftIO (appendUnitResolution control reply (.error .handleClosed))
       | .closeConnection _ _ _ reply =>
           liftIO (appendUnitResolution control reply (.error .handleClosed))
-      | .datagram _ | .receiveClosed | .receiveError _ | .timerExpired _ => pure ()
+      | .datagram _ | .receiveClosed | .receiveError _ | .timerExpired => pure ()
     else
       match msg with
       | .datagram bytes =>
           liftIO (recordTurnEvent control (.packet bytes))
           processPacketEngine control now bytes true true
-      | .timerExpired gen =>
-          let live ← liftIO (consumeTimer control gen)
-          if live then
-            timerHandled := true
-            liftIO (recordTurnEvent control (.timerExpired now))
-            processTimerEngine control now true true
-          else pure ()
+      | .timerExpired =>
+          timerHandled := true
+          liftIO (recordTurnEvent control (.timerExpired now))
+          processTimerEngine control now true true
       | .receiveClosed => throw (.transport .closed)
       | .receiveError error => throw (.transport error)
       | .waitEstablished reply => registerEstablished control reply
@@ -1618,47 +1679,14 @@ private partial def runActorTurn (control : ClientControl) : LeanIn.Task.EAsync 
       | none => pure ()
     let events ← liftIO (takeTurnEvents control)
     let _ ← runStepWithHook control now events true
-    let freshNow ← liftIO impl.clock.now
-    let deadline? ← liftIO (impl.core.atomically do pure (← get).driver.deadline)
-    liftIO (syncTimer control freshNow deadline?)
   liftIO (do
     let _ ← LeanIn.Runtime.LaneHandoff.Mpsc.settleInFlight impl.queue
       (turnRes.control.length + turnRes.data.length)
     pure ())
   flushResolutions control
 
-private partial def receiverLoop (control : ClientControl)
-    (announce : LeanIn.Task.Join (Except DriverError Unit)) :
+private partial def actorLoopRun (control : ClientControl) :
     LeanIn.Task.EAsync DriverError Unit := do
-  let impl := toImpl control
-  let mut first := true
-  let mut go := true
-  while go do
-    liftIO (updateUdpTurnObservation control 1 true)
-    if first then
-      first := false
-      resolveJoinWithPush announce (.ok ())
-    let result ← captureNet (impl.endpoint.recvFromWith? impl.clock
-      { maxSize := 65536, deadline := none, stop := none })
-    match result with
-    | .ok received =>
-        liftIO (offerEvent control (.datagram received.payload.toList))
-    | .error error =>
-        let stopped ← liftIO (isStopped control)
-        liftIO (updateUdpTurnObservation control 0 false)
-        if stopped then
-          go := false
-        else
-          match error with
-          | .closed =>
-              liftIO (offerEvent control .receiveClosed)
-              go := false
-          | other =>
-              liftIO (offerEvent control (.receiveError other))
-              go := false
-  pure ()
-
-private partial def actorLoop (control : ClientControl) : LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
   let mut running := true
   while running do
@@ -1677,6 +1705,7 @@ private partial def actorLoop (control : ClientControl) : LeanIn.Task.EAsync Dri
       let timerDue := match deadline? with
         | some d => decide (d ≤ now)
         | none => false
+      syncDeadlineArm control deadline?
       if overflow || ccount.toNat > 0 || dcount.toNat > 0 || corePending || timerDue then
         let inner : LeanIn.Task.EAsync DriverError Unit := do
           let guardBusy ← liftIO (impl.guard.atomically do
@@ -1692,17 +1721,93 @@ private partial def actorLoop (control : ClientControl) : LeanIn.Task.EAsync Dri
               throw error
         inner
       else
-        liftIO (syncTimer control now deadline?)
-        let ready ← (LeanIn.Task.EAsync.ofAsync (wakeWait impl.queue) :
-          LeanIn.Task.EAsync DriverError LeanIn.Runtime.LaneHandoff.OwnerReady)
-        match ready with
-        | .work | .sealed => pure ()
-        | .closed => running := false
+        ensureRecvArm control
+        ensureMailArm control
+        let arms ← liftIO (readArms control)
+        let selectWith
+            (recvSlot : LeanIn.Runtime.Submitted
+              (Except LeanIn.Net.Error LeanIn.Net.Udp.RecvFrom))
+            (rest : List (LeanIn.Runtime.SelectArm ClientArm)) :
+            LeanIn.Task.EAsync DriverError Bool := do
+          let arm := LeanIn.Runtime.SelectArm.submitted recvSlot ClientArm.received
+          match ← captureEAsync (LeanIn.Runtime.selectOwner arm rest) with
+          | .error refusal =>
+              throw (.invalidConfiguration
+                s!"client session owner-lane select refused: {reprStr refusal}")
+          | .ok outcome =>
+              match outcome with
+              | .received result =>
+                  liftIO (updateArms control fun current => { current with recv? := none })
+                  match result with
+                  | .ok received =>
+                      liftIO (offerEvent control (.datagram received.payload.toList))
+                      pure true
+                  | .error error =>
+                      let stopped ← liftIO (isStopped control)
+                      liftIO (updateUdpTurnObservation control 0 false)
+                      if stopped then
+                        pure true
+                      else
+                        match error with
+                        | .closed =>
+                            liftIO (offerEvent control .receiveClosed)
+                            pure true
+                        | other =>
+                            liftIO (offerEvent control (.receiveError other))
+                            pure true
+              | .mailbox ready =>
+                  liftIO (updateArms control fun current => { current with mail? := none })
+                  match ready with
+                  | .work | .sealed => pure true
+                  | .closed => pure false
+              | .deadline =>
+                  liftIO (updateArms control fun current => { current with deadline? := none })
+                  liftIO (offerEvent control .timerExpired)
+                  pure true
+              | .deadlineRefused refusal =>
+                  liftIO (updateArms control fun current => { current with deadline? := none })
+                  throw (.invalidConfiguration
+                    s!"client session deadline owner-lane select refused: {reprStr refusal}")
+        let keepRunning ←
+          match arms.recv?, arms.mail?, arms.deadline? with
+          | some recvSlot, some mailSlot, some deadlineArm =>
+              selectWith recvSlot
+                (LeanIn.Runtime.SelectArm.submitted mailSlot ClientArm.mailbox ::
+                  [LeanIn.Runtime.SelectArm.submitted deadlineArm.slot
+                    (fun result => match result with
+                      | .ok () => ClientArm.deadline
+                      | .error refusal => ClientArm.deadlineRefused refusal)])
+          | some recvSlot, some mailSlot, none =>
+              selectWith recvSlot [LeanIn.Runtime.SelectArm.submitted mailSlot ClientArm.mailbox]
+          | _, _, _ =>
+              throw (.invalidConfiguration "client session owner-lane arms were not retained")
+        if !keepRunning then
+          running := false
+  liftIO (retireDeadlineArm control)
 
-private partial def actorWithCatch (control : ClientControl) :
+private partial def actorLoop (control : ClientControl)
+    (announce : LeanIn.Task.Join (Except DriverError Unit)) :
+    LeanIn.Task.EAsync DriverError Unit := do
+  let initResult ←
+    try
+      ensureRecvArm control
+      ensureMailArm control
+      pure (.ok () : Except DriverError Unit)
+    catch error =>
+      pure (.error (error : DriverError))
+  match initResult with
+  | .error error =>
+      resolveJoinWithPush announce (.error error)
+      throw error
+  | .ok () =>
+      resolveJoinWithPush announce (.ok ())
+      actorLoopRun control
+
+private partial def actorWithCatch (control : ClientControl)
+    (announce : LeanIn.Task.Join (Except DriverError Unit)) :
     LeanIn.Task.EAsync DriverError Unit := do
   try
-    actorLoop control
+    actorLoop control announce
   catch error =>
     failLoop control (error : DriverError)
 
@@ -1767,7 +1872,7 @@ def start (config : ClientConfig) (options : SessionOptions) :
   let sharedMutex ← liftIO (Std.Mutex.new shared0)
   let coreMutex ← liftIO (Std.Mutex.new core0)
   let guardMutex ← liftIO (Std.Mutex.new false)
-  let timerMutex ← liftIO (Std.Mutex.new ({} : TimerState))
+  let armsMutex ← liftIO (Std.Mutex.new ({} : ClientArms))
   let shutdownCell ← liftIO (LeanIn.Task.Join.new :
     IO (LeanIn.Task.Join (Except DriverError Unit)))
   let control : ClientControl := ofImpl
@@ -1783,18 +1888,15 @@ def start (config : ClientConfig) (options : SessionOptions) :
       shared := sharedMutex
       core := coreMutex
       guard := guardMutex
-      timer := timerMutex
+      arms := armsMutex
       shutdownCell := shutdownCell
       maxSendBufferBytes := config.maxSendBufferBytes
       maxPendingOpens := config.maxPendingOpens }
   if driver.state.status == .closed then
     liftIO (Bridge.freeSession bridge)
   let announce ← liftIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
-  let receiverTask ← LeanIn.Task.MonadAsync.spawn (receiverLoop control announce)
-  liftIO ((toImpl control).core.atomically do
-    modify fun st => { st with receiverTask? := some receiverTask })
+  let _ ← LeanIn.Task.MonadAsync.spawn (actorWithCatch control announce)
   let _ ← awaitResult announce
-  let _ ← LeanIn.Task.MonadAsync.spawn (actorWithCatch control)
   pure (control, address)
 
 def ownerLane (control : ClientControl) : IO OwnerLane :=

@@ -14,7 +14,8 @@ same turn core generalized to any effect monad, so the owner-lane session can ap
 actions against the live engine sequentially while `step` stays pure. No clock read, UDP
 operation, timer arm, or other IO occurs in `step` or `stepWith`.
 
-Wake attachment, wait, and retirement are file-private to `Session.lean`.
+Wake attachment, owner-lane arm submission and selection, and retirement are file-private to
+`Session.lean`.
 -/
 
 namespace QuicDriver

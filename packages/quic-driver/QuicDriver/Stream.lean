@@ -42,6 +42,8 @@ private structure StreamLocalState where
   peerStopped : Option Nat := none
   /-- Whether this handle has already delivered the peer's FIN to its caller. -/
   finDelivered : Bool := false
+  /-- Whether a local write-half finish has already succeeded on this handle. -/
+  finished : Bool := false
   /-- Configured bound on the local unsent write buffer in bytes. -/
   maxBuffer : Nat := 16384
   /-- Writers parked while the bounded buffer cannot accept their bytes. -/
@@ -183,6 +185,20 @@ def clearBuffer (streamLocal : StreamLocal) : IO Unit := do
 def precheck (streamLocal : StreamLocal) : IO (Except DriverError Unit) :=
   (toImpl streamLocal).state.atomically do
     pure (checkOpen (← get))
+
+/-- Check whether a write-half finish may run: termination errors refuse first, an already
+finished open stream reports `ok true`, and an unfinished open stream reports `ok false`. -/
+def beginFinish (streamLocal : StreamLocal) : IO (Except DriverError Bool) :=
+  (toImpl streamLocal).state.atomically do
+    let st ← get
+    match checkOpen st with
+    | .error error => pure (.error error)
+    | .ok () => pure (.ok st.finished)
+
+/-- Record that a local write-half finish succeeded on this handle. -/
+def markFinished (streamLocal : StreamLocal) : IO Unit :=
+  (toImpl streamLocal).state.atomically do
+    modify fun st => { st with finished := true }
 
 def close (streamLocal : StreamLocal) : IO Bool := do
   let impl := toImpl streamLocal
@@ -624,12 +640,18 @@ when it processes the queued command: a non-empty buffer is submitted with FIN i
 `writeStream` event and its prefix cleared only when the engine accepts it, while an empty
 buffer submits the engine `finishStream` event. Refuses a locally closed handle, a closed
 connection, or a peer reset/stop notification with its typed error code. A refused submission
-leaves the buffer intact so the caller may retry. -/
+leaves the buffer intact so the caller may retry. After success a repeat finish succeeds
+without a second engine or wire operation. -/
 def finish (handle : StreamHandle) : LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl handle
   let ops := StreamCore.StreamBackend.opsOf impl.backend
   ops.guard
-  ops.finish impl.id impl.streamLocal
+  match ← streamLiftIO (StreamLocal.beginFinish impl.streamLocal) with
+  | .error error => throw error
+  | .ok true => pure ()
+  | .ok false =>
+      ops.finish impl.id impl.streamLocal
+      streamLiftIO (StreamLocal.markFinished impl.streamLocal)
 
 /-- Reset this stream's sending half with application error code `code`, mapping to the engine
 `resetStream` event. A locally closed handle or peer reset/stop notification refuses before the

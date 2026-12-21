@@ -207,6 +207,7 @@ private structure EndpointState where
   calls : List RecvCall := []
   dataDelivered : Nat := 0
   parked : Bool := false
+  retainedParked : Bool := false
   parkCount : Nat := 0
   lastDeadlineMs : Option Nat := none
   closeCount : Nat := 0
@@ -329,6 +330,7 @@ private def Bank.deliverInternal (bank : Bank) (target : Std.Net.SocketAddress)
               { targetState with
                   recvWaiter := none
                   parked := false
+                  retainedParked := false
                   dataDelivered := targetState.dataDelivered + 1
                   calls := markCallOutcome callId "data" targetState.calls }
             set (updateEndpoint target (fun _ => updated) entries1)
@@ -360,6 +362,7 @@ private def Bank.deliverBatch (bank : Bank) (target : Std.Net.SocketAddress)
                   { targetState with
                       recvWaiter := none
                       parked := false
+                      retainedParked := false
                       dataDelivered := targetState.dataDelivered + 1
                       calls := markCallOutcome callId "data" targetState.calls
                       incoming := targetState.incoming ++
@@ -401,18 +404,42 @@ private def Bank.deliverRaw (bank : Bank) (target : Std.Net.SocketAddress)
 
 private def Bank.closeEndpoint (bank : Bank) (addr : Std.Net.SocketAddress) :
     LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
-  let failing ← liftIOC (bank.state.atomically do
+  let push ← getPush (ε := LeanIn.Net.Error)
+  let outcome ← liftIOC (bank.state.atomically do
     let entries ← get
-    let result ← match getEndpoint addr entries with
-      | none => pure false
-      | some state => pure state.failClose
-    set (updateEndpoint addr
-      (fun st => { st with closeCount := st.closeCount + 1 }) entries)
-    pure result)
+    match getEndpoint addr entries with
+    | none =>
+        set (updateEndpoint addr
+          (fun st => { st with closeCount := st.closeCount + 1 }) entries)
+        pure (false, (none : Option (Nat × LeanIn.Task.Join
+          (Except LeanIn.Net.Error LeanIn.Net.Udp.RecvFrom))))
+    | some state =>
+        if state.failClose then
+          set (updateEndpoint addr
+            (fun st => { st with closeCount := st.closeCount + 1 }) entries)
+          pure (true, (none : Option (Nat × LeanIn.Task.Join
+            (Except LeanIn.Net.Error LeanIn.Net.Udp.RecvFrom))))
+        else
+          let waiter? := state.recvWaiter
+          let calls := match waiter? with
+            | some (id, _) => markCallOutcome id "closed" state.calls
+            | none => state.calls
+          set (updateEndpoint addr (fun st =>
+            { st with
+                closeCount := st.closeCount + 1
+                recvWaiter := none
+                parked := false
+                retainedParked := false
+                calls := calls }) entries)
+          pure (false, waiter?))
+  let (failing, waiter?) := outcome
   if failing then
     throw (.io "injected close failure")
-  else
-    pure ()
+  match waiter? with
+  | some (_, reply) =>
+      let _ ← liftIOC (LeanIn.Task.Join.resolveFirst? reply push (.error .closed))
+      pure ()
+  | none => pure ()
 
 private def Bank.failParkedReceive (bank : Bank) (addr : Std.Net.SocketAddress)
     (error : LeanIn.Net.Error) : IOAsync Unit := do
@@ -429,6 +456,7 @@ private def Bank.failParkedReceive (bank : Bank) (addr : Std.Net.SocketAddress)
               { st with
                   recvWaiter := none
                   parked := false
+                  retainedParked := false
                   calls := markCallOutcome callId "error" st.calls }) entries)
             pure (some reply)
         | none => pure none)
@@ -481,6 +509,7 @@ private def Bank.recvFromWith (bank : Bank) (addr : Std.Net.SocketAddress)
                   calls := st.calls ++ [call]
                   recvWaiter := some (callId, reply)
                   parked := true
+                  retainedParked := controls.stop.isNone
                   parkCount := st.parkCount + 1
                   lastDeadlineMs := requestedMs?
                   notifyWaiters := [] }) entries)
@@ -516,13 +545,14 @@ private def Bank.recvFromWith (bank : Bank) (addr : Std.Net.SocketAddress)
           | .ok _ => "data"
           | .error .cancelled => "cancelled"
           | .error .deadline => "deadline"
+          | .error .closed => "closed"
           | .error _ => "error"
         set (updateEndpoint addr (fun st =>
           let st1 :=
             match st.recvWaiter with
             | some (wid, _) =>
                 if wid == callId then
-                  { st with recvWaiter := none, parked := false }
+                  { st with recvWaiter := none, parked := false, retainedParked := false }
                 else st
             | none => st
           { st1 with calls := markCallOutcome callId outcome st1.calls }) entries)
@@ -595,6 +625,28 @@ private partial def Bank.awaitAllParked (bank : Bank)
       Bank.awaitParked bank addr
       Bank.awaitAllParked bank rest
 
+private partial def Bank.awaitParkedRetained (bank : Bank) (addr : Std.Net.SocketAddress)
+    (after : Option Nat := none) : IOAsync Unit := do
+  let wake ← liftIOC (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let ready ← liftIOC (bank.state.atomically do
+    let entries ← get
+    match getEndpoint addr entries with
+    | none => pure true
+    | some state =>
+        let countOk := match after with
+          | none => true
+          | some threshold => state.parkCount > threshold
+        if state.parked && (countOk || state.retainedParked) then
+          pure true
+        else
+          set (updateEndpoint addr (fun st =>
+            { st with notifyWaiters := st.notifyWaiters ++ [wake] }) entries)
+          pure false)
+  if ready then pure ()
+  else do
+    let _ ← awaitUnitJoin (ε := IO.Error) wake
+    Bank.awaitParkedRetained bank addr after
+
 private def spawnAndPark {α : Type}
     (bank : Bank) (addr : Std.Net.SocketAddress)
     (action : LeanIn.Task.EAsync CarrierError α) :
@@ -602,6 +654,19 @@ private def spawnAndPark {α : Type}
   let before ← liftIOC (Bank.snapshot bank addr)
   let task ← spawnCarrierTask action
   Bank.awaitParked bank addr (after := some before.parkCount)
+  pure task
+
+/-- Spawn a client command task, prove the client loop drained it with a public round-trip
+command, and wait for the client endpoint to be parked on its retained receive. -/
+private def spawnClientAndPark {α : Type}
+    (bank : Bank) (addr : Std.Net.SocketAddress) (handle : ConnectionHandle)
+    (action : LeanIn.Task.EAsync CarrierError α) :
+    IOAsync (LeanIn.Task.Task (Except IO.Error (Except CarrierError α))) := do
+  let before ← liftIOC (Bank.snapshot bank addr)
+  let task ← spawnCarrierTask action
+  let _ ← mustCarrier "client command turn barrier"
+    (LeaninQuic.ConnectionHandle.waitEstablished handle)
+  Bank.awaitParkedRetained bank addr (after := some before.parkCount)
   pure task
 
 private def observe (handle : ConnectionHandle) : IOAsync ConnectionObservation :=
@@ -1522,9 +1587,9 @@ private def clientSendFailureProgram (hc : LeanIn.Runtime.HarnessClock) :
 
   let s ← mustCarrier "open s" (LeaninQuic.ConnectionHandle.openStream client .bidi)
   let _ ← mustCarrier "write boom" (LeaninQuic.StreamHandle.write s (bytesOf "boom"))
-  let acceptTask ← spawnAndPark bank clientAddrA
+  let acceptTask ← spawnClientAndPark bank clientAddrA client
     (LeaninQuic.ConnectionHandle.acceptStream client)
-  let waitTask ← spawnAndPark bank clientAddrA
+  let waitTask ← spawnClientAndPark bank clientAddrA client
     (LeaninQuic.ConnectionHandle.waitClosed client)
   let preServerSend ← liftIOC (Bank.snapshot bank serverAddr)
   liftIOC (Bank.setFailSend bank clientAddrA true)
@@ -1585,11 +1650,11 @@ private def clientRecvFailureProgram (hc : LeanIn.Runtime.HarnessClock) :
   let _ ← mustCarrier "client read r" (LeaninQuic.StreamHandle.read clientStream 1)
   Bank.awaitAllParked bank [serverAddr, clientAddrA]
 
-  let readTask ← spawnAndPark bank clientAddrA
+  let readTask ← spawnClientAndPark bank clientAddrA client
     (LeaninQuic.StreamHandle.read clientStream 4)
-  let acceptTask ← spawnAndPark bank clientAddrA
+  let acceptTask ← spawnClientAndPark bank clientAddrA client
     (LeaninQuic.ConnectionHandle.acceptStream client)
-  let waitTask ← spawnAndPark bank clientAddrA
+  let waitTask ← spawnClientAndPark bank clientAddrA client
     (LeaninQuic.ConnectionHandle.waitClosed client)
   let recvFailure : CarrierError := .transport (.io "injected receive failure")
   let _ ← Bank.failParkedReceive bank clientAddrA (.io "injected receive failure")
@@ -1630,7 +1695,7 @@ private def clientCloseFailureProgram (hc : LeanIn.Runtime.HarnessClock) :
   let bank ← liftIOC (Bank.new [serverAddr, clientAddrA])
   let (client, _serverConn, server) ← startPair clock bank
 
-  let acceptTask ← spawnAndPark bank clientAddrA
+  let acceptTask ← spawnClientAndPark bank clientAddrA client
     (LeaninQuic.ConnectionHandle.acceptStream client)
   liftIOC (Bank.setFailClose bank clientAddrA true)
   let closeError ← captureCarrier
@@ -1884,7 +1949,7 @@ private def runRaceSteps (bank : Bank)
     (carrierAddr peerAddr : Std.Net.SocketAddress)
     (conn : ConnectionHandle) (emission : PeerEmission) :
     IOAsync RaceObservations := do
-  let acceptTask ← spawnAndPark bank carrierAddr
+  let acceptTask ← spawnClientAndPark bank carrierAddr conn
     (LeaninQuic.ConnectionHandle.acceptStream conn)
   let beforeBatch ← liftIOC (Bank.snapshot bank carrierAddr)
   let batch := emission.streamDatagrams ++ emission.closeDatagrams

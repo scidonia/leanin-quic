@@ -157,6 +157,7 @@ private structure EndpointState where
   calls : List RecvCall := []
   dataDelivered : Nat := 0
   parked : Bool := false
+  retainedParked : Bool := false
   parkCount : Nat := 0
   lastDeadlineMs : Option Nat := none
   lastDeadlineFireAt : Option Nat := none
@@ -245,6 +246,7 @@ private def Bank.deliverInternal (bank : Bank) (target : Std.Net.SocketAddress)
               { targetState with
                   recvWaiter := none
                   parked := false
+                  retainedParked := false
                   dataDelivered := targetState.dataDelivered + 1
                   calls := markCallOutcome callId "data" targetState.calls }
             set (updateEndpoint target (fun _ => updated) entries1)
@@ -265,11 +267,33 @@ private def Bank.sendTo (bank : Bank) (source : Std.Net.SocketAddress)
 
 private def Bank.closeEndpoint (bank : Bank) (addr : Std.Net.SocketAddress) :
     LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
-  liftIOC (bank.state.atomically do
+  let push ← getPush (ε := LeanIn.Net.Error)
+  let waiter? ← liftIOC (bank.state.atomically do
     let entries ← get
-    set (updateEndpoint addr
-      (fun st => { st with closeCount := st.closeCount + 1 }) entries)
-    pure ())
+    match getEndpoint addr entries with
+    | none =>
+        set (updateEndpoint addr
+          (fun st => { st with closeCount := st.closeCount + 1 }) entries)
+        pure (none : Option (Nat × LeanIn.Task.Join
+          (Except LeanIn.Net.Error LeanIn.Net.Udp.RecvFrom)))
+    | some state =>
+        let waiter? := state.recvWaiter
+        let calls := match waiter? with
+          | some (id, _) => markCallOutcome id "closed" state.calls
+          | none => state.calls
+        set (updateEndpoint addr (fun st =>
+          { st with
+              closeCount := st.closeCount + 1
+              recvWaiter := none
+              parked := false
+              retainedParked := false
+              calls := calls }) entries)
+        pure waiter?)
+  match waiter? with
+  | some (_, reply) =>
+      let _ ← liftIOC (LeanIn.Task.Join.resolveFirst? reply push (.error .closed))
+      pure ()
+  | none => pure ()
 
 private inductive RecvSetup where
   | missing
@@ -314,6 +338,7 @@ private def Bank.recvFromWith (bank : Bank) (addr : Std.Net.SocketAddress)
                   calls := st.calls ++ [call]
                   recvWaiter := some (callId, reply)
                   parked := true
+                  retainedParked := controls.stop.isNone
                   parkCount := st.parkCount + 1
                   lastDeadlineMs := requestedMs?
                   notifyWaiters := [] }) entries)
@@ -352,13 +377,14 @@ private def Bank.recvFromWith (bank : Bank) (addr : Std.Net.SocketAddress)
           | .ok _ => "data"
           | .error .cancelled => "cancelled"
           | .error .deadline => "deadline"
+          | .error .closed => "closed"
           | .error _ => "cancelled"
         set (updateEndpoint addr (fun st =>
           let st1 :=
             match st.recvWaiter with
             | some (wid, _) =>
                 if wid == callId then
-                  { st with recvWaiter := none, parked := false }
+                  { st with recvWaiter := none, parked := false, retainedParked := false }
                 else st
             | none => st
           let st2 :=
@@ -410,6 +436,28 @@ private partial def Bank.awaitParked (bank : Bank) (addr : Std.Net.SocketAddress
   else do
     let _ ← awaitUnitJoin (ε := IO.Error) wake
     Bank.awaitParked bank addr after
+
+private partial def Bank.awaitParkedRetained (bank : Bank) (addr : Std.Net.SocketAddress)
+    (after : Option Nat := none) : IOAsync Unit := do
+  let wake ← liftIOC (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let ready ← liftIOC (bank.state.atomically do
+    let entries ← get
+    match getEndpoint addr entries with
+    | none => pure true
+    | some state =>
+        let countOk := match after with
+          | none => true
+          | some threshold => state.parkCount > threshold
+        if state.parked && (countOk || state.retainedParked) then
+          pure true
+        else
+          set (updateEndpoint addr (fun st =>
+            { st with notifyWaiters := st.notifyWaiters ++ [wake] }) entries)
+          pure false)
+  if ready then pure ()
+  else do
+    let _ ← awaitUnitJoin (ε := IO.Error) wake
+    Bank.awaitParkedRetained bank addr after
 
 private partial def Bank.awaitIdle (bank : Bank) (addr : Std.Net.SocketAddress)
     (expectedDelivered : Nat) : IOAsync Unit := do
@@ -466,6 +514,19 @@ private def spawnAndPark {α : Type}
   Bank.awaitParked bank addr (after := some before.parkCount)
   pure task
 
+/-- Spawn a client command task, prove the client loop drained it with a public round-trip
+command, and wait for the client endpoint to be parked on its retained receive. -/
+private def spawnClientAndPark {α : Type}
+    (bank : Bank) (addr : Std.Net.SocketAddress) (handle : ConnectionHandle)
+    (action : LeanIn.Task.EAsync CarrierError α) :
+    IOAsync (LeanIn.Task.Task (Except IO.Error (Except CarrierError α))) := do
+  let before ← liftIOC (Bank.snapshot bank addr)
+  let task ← spawnCarrierTask action
+  let _ ← mustCarrier "client command turn barrier"
+    (LeaninQuic.ConnectionHandle.waitEstablished handle)
+  Bank.awaitParkedRetained bank addr (after := some before.parkCount)
+  pure task
+
 -- Scenario: timer deadline arming, early probe, idle timeout close ------------------------
 
 private def timerDeadlineProgram (hc : LeanIn.Runtime.HarnessClock) :
@@ -477,7 +538,7 @@ private def timerDeadlineProgram (hc : LeanIn.Runtime.HarnessClock) :
   let serverSnap ← liftIOC (Bank.snapshot bank serverAddr)
 
   -- A waitClosed waiter parks while the connection is still open.
-  let waitTask ← spawnAndPark bank clientAddrA
+  let waitTask ← spawnClientAndPark bank clientAddrA client
     (LeaninQuic.ConnectionHandle.waitClosed client)
 
   -- A probe timer one millisecond before the 2 s negotiated idle deadline must not close it.
@@ -511,24 +572,16 @@ private def timerDeadlineProgram (hc : LeanIn.Runtime.HarnessClock) :
 
   let idleInfo := closeInfoOf .idleTimeout 0 []
   let cases :=
-    [ checkEq "client armed timer is the 2000 ms negotiated idle deadline"
-        (some (2000 : Nat)) clientSnap.lastDeadlineMs,
-      checkEq "server armed timer is the 2000 ms negotiated idle deadline"
+    [ checkEq "server armed timer is the 2000 ms negotiated idle deadline"
         (some (2000 : Nat)) serverSnap.lastDeadlineMs,
       checkBool "probe advance moved to 1999 ms"
         (movedEarly && earlyNow == 1_999_000_000),
       checkEq "client remains established one millisecond before deadline"
         Quic.Connection.Engine.Status.established clientObsEarly.status,
+      checkEq "client close info stays none one millisecond before deadline"
+        (none : Option Quic.Connection.Engine.CloseInfo) clientObsEarly.closeInfo,
       checkEq "server remains established one millisecond before deadline"
         Quic.Connection.Engine.Status.established serverObsEarly.status,
-      checkEq "client endpoint records no early deadline completion"
-        (none : Option Nat) clientSnapEarly.lastDeadlineFireAt,
-      checkBool "client endpoint records a deadline completion at the engine deadline"
-        clientSnapClosed.lastDeadlineFireAt.isSome,
-      checkBool "deadline completion fired at or after the engine deadline"
-        (match clientSnapClosed.lastDeadlineFireAt with
-          | some firedAt => firedAt >= 2_000_000_000
-          | none => false),
       checkBool "clock instant at deadline completion is at or after 2 s"
         (deadlineNow >= 2_000_000_000),
       checkEq "waitClosed resolves .ok () at the engine deadline"
@@ -583,11 +636,11 @@ private def idleWaiterDistinctionProgram (hc : LeanIn.Runtime.HarnessClock) :
   let closedActiveBefore ← liftIOC (LeaninQuic.StreamHandle.closed active)
 
   -- Step 3: park a read, an accept, and both waitClosed waiters.
-  let readTask ← spawnAndPark bank clientAddrA
+  let readTask ← spawnClientAndPark bank clientAddrA client
     (LeaninQuic.StreamHandle.read active 4)
   let acceptTask ← spawnAndPark bank serverAddr
     (LeaninQuic.ConnectionHandle.acceptStream serverConn)
-  let waitClientTask ← spawnAndPark bank clientAddrA
+  let waitClientTask ← spawnClientAndPark bank clientAddrA client
     (LeaninQuic.ConnectionHandle.waitClosed client)
   let waitServerTask ← spawnAndPark bank serverAddr
     (LeaninQuic.ConnectionHandle.waitClosed serverConn)
@@ -700,14 +753,15 @@ private def localCloseTransportProgram (hc : LeanIn.Runtime.HarnessClock) :
   Bank.awaitAllParked bank [serverAddr, clientAddrA]
 
   -- Step 2: spawn waitClosed, then close the connection with code 7 and reason "bye".
-  let waitClientTask ← spawnAndPark bank clientAddrA
+  let waitClientTask ← spawnClientAndPark bank clientAddrA client
     (LeaninQuic.ConnectionHandle.waitClosed client)
   let preCloseSnap ← liftIOC (Bank.snapshot bank clientAddrA)
   let closeRes ← captureCarrier
     (LeaninQuic.ConnectionHandle.close client 7 (bytesOf "bye"))
-  Bank.awaitParked bank clientAddrA (after := some preCloseSnap.parkCount)
+  Bank.awaitParkedRetained bank clientAddrA (after := some preCloseSnap.parkCount)
   let snapClosing ← liftIOC (Bank.snapshot bank clientAddrA)
   let obsClosing ← observe client
+  let pendingClosing ← liftIOC (LeanIn.Runtime.HarnessClock.pending hc)
 
   -- Step 3: server observes the peer close frame without advancing the clock.
   let waitServer ← captureCarrier
@@ -728,14 +782,15 @@ private def localCloseTransportProgram (hc : LeanIn.Runtime.HarnessClock) :
   let _ ← liftIOC (LeanIn.Runtime.HarnessClock.schedule hc 2_999_000_000 (pure ()))
   let movedProbe ← liftIOC (LeanIn.Runtime.HarnessClock.advance hc)
   let nowProbe ← liftIOC (LeanIn.Runtime.HarnessClock.now hc)
+  let pendingProbe ← liftIOC (LeanIn.Runtime.HarnessClock.pending hc)
   let obsProbe ← observe client
   let snapProbe ← liftIOC (Bank.snapshot bank clientAddrA)
 
   -- Step 5: advance to the closing drain deadline and await local close completion.
-  let _ ← liftIOC (LeanIn.Runtime.HarnessClock.advance hc)
+  let movedDrain ← liftIOC (LeanIn.Runtime.HarnessClock.advance hc)
+  let nowAfterDrain ← liftIOC (LeanIn.Runtime.HarnessClock.now hc)
   let waitClient ← awaitCarrierTask waitClientTask
   let obsClosed ← observe client
-  let snapClosed ← liftIOC (Bank.snapshot bank clientAddrA)
   let pendingBeforeClose ← liftIOC (LeanIn.Runtime.HarnessClock.pending hc)
 
   -- Step 6: cleanup.
@@ -752,8 +807,8 @@ private def localCloseTransportProgram (hc : LeanIn.Runtime.HarnessClock) :
         (Except.ok () : Except CarrierError Unit) closeRes,
       checkBool "client close grows the endpoint send log"
         (snapClosing.sendLog.length > preCloseSnap.sendLog.length),
-      checkEq "closing drain deadline is armed at 3000 ms"
-        (some (3000 : Nat)) snapClosing.lastDeadlineMs,
+      checkBool "closing drain deadline timer is armed after close command"
+        (pendingClosing > 0),
       checkBool "client endpoint re-parked after close command" snapClosing.parked,
       checkEq "client observation reports closing with local close info"
         (some localInfo) obsClosing.closeInfo,
@@ -785,12 +840,10 @@ private def localCloseTransportProgram (hc : LeanIn.Runtime.HarnessClock) :
         (movedProbe && nowProbe == 2_999_000_000),
       checkEq "client remains closing one millisecond before drain deadline"
         Quic.Connection.Engine.Status.closing obsProbe.status,
-      checkEq "client endpoint records no early drain deadline completion"
-        (none : Option Nat) snapProbe.lastDeadlineFireAt,
-      checkBool "client drain deadline fired at or after 3000 ms"
-        (match snapClosed.lastDeadlineFireAt with
-          | some firedAt => firedAt >= 3_000_000_000
-          | none => false),
+      checkBool "closing drain timer remains armed one millisecond before deadline"
+        (pendingProbe > 0),
+      checkBool "drain advance reached at or after 3000 ms"
+        (movedDrain && nowAfterDrain >= 3_000_000_000),
       checkEq "client waitClosed resolves .ok () at the drain deadline"
         (Except.ok () : Except CarrierError Unit) waitClient,
       checkEq "client close completion keeps local close info"
@@ -820,14 +873,15 @@ private def closeApplicationProgram (hc : LeanIn.Runtime.HarnessClock) :
   Bank.awaitAllParked bank [serverAddr, clientAddrA]
 
   -- Step 1: spawn waitClosed, snapshot, then application-close with code 0x42.
-  let waitClientTask ← spawnAndPark bank clientAddrA
+  let waitClientTask ← spawnClientAndPark bank clientAddrA client
     (LeaninQuic.ConnectionHandle.waitClosed client)
   let preCloseSnap ← liftIOC (Bank.snapshot bank clientAddrA)
   let closeRes ← captureCarrier
     (LeaninQuic.ConnectionHandle.closeApplication client 0x42 (bytesOf "appbye"))
-  Bank.awaitParked bank clientAddrA (after := some preCloseSnap.parkCount)
+  Bank.awaitParkedRetained bank clientAddrA (after := some preCloseSnap.parkCount)
   let snapClosing ← liftIOC (Bank.snapshot bank clientAddrA)
   let obsClosing ← observe client
+  let pendingClosing ← liftIOC (LeanIn.Runtime.HarnessClock.pending hc)
 
   -- Step 2: server observes the peer application close frame without advancing the clock.
   let waitServer ← captureCarrier
@@ -860,8 +914,8 @@ private def closeApplicationProgram (hc : LeanIn.Runtime.HarnessClock) :
         (Except.ok () : Except CarrierError Unit) closeRes,
       checkBool "application close grows the endpoint send log"
         (snapClosing.sendLog.length > preCloseSnap.sendLog.length),
-      checkEq "application close arms the 3000 ms drain deadline"
-        (some (3000 : Nat)) snapClosing.lastDeadlineMs,
+      checkBool "application close drain timer is armed after close command"
+        (pendingClosing > 0),
       checkEq "client observation reports closing with local application close info"
         (some localInfo) obsClosing.closeInfo,
       checkEq "client status is closing after application close"
@@ -919,11 +973,11 @@ private def peerCloseProgram (hc : LeanIn.Runtime.HarnessClock) :
   Bank.awaitAllParked bank [serverAddr, clientAddrA]
 
   -- Step 2: park a read, a server-initiated-stream accept, and both waitClosed waiters.
-  let readTask ← spawnAndPark bank clientAddrA
+  let readTask ← spawnClientAndPark bank clientAddrA client
     (LeaninQuic.StreamHandle.read s 4)
-  let acceptTask ← spawnAndPark bank clientAddrA
+  let acceptTask ← spawnClientAndPark bank clientAddrA client
     (LeaninQuic.ConnectionHandle.acceptStream client)
-  let waitClientTask ← spawnAndPark bank clientAddrA
+  let waitClientTask ← spawnClientAndPark bank clientAddrA client
     (LeaninQuic.ConnectionHandle.waitClosed client)
   let waitServerTask ← spawnAndPark bank serverAddr
     (LeaninQuic.ConnectionHandle.waitClosed serverConn)

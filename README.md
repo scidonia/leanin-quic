@@ -51,11 +51,19 @@ supplies a concrete `Quic.CryptoPrimitives` plus raw HKDF, AEAD (AES-128-GCM, AE
 ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and OS random bytes; the pure
 `Quic` library stays FFI-free, and its `CryptoPrimitives` interface maps only AES-128-GCM and
 ChaCha20-Poly1305, with AES-256-GCM on the package raw surface. The LeanIn carrier (Q6,
-`packages/leanin-quic`) is delivered over LeanIn v0.27.0: a client and server carrier on
-owner-pinned UDP endpoints with destination-CID demux, opaque connection and stream handles
+`packages/leanin-quic`) is delivered over LeanIn v0.29.0 (tag commit
+`494592a7937e45527a676d200f78b5e298e671c5`): a client and server carrier on owner-pinned UDP
+endpoints with destination-CID demux, opaque connection and stream handles
 (`read`/`write`/`flush`/`close` plus `finish`/`reset`/`stopSending`), explicit clock timers,
 close, and typed errors, with injectable deterministic fake handshake and crypto seams and a
-loopback UDP check. The delivered TLS handshake adapter (`packages/quic-tls`, over pinned
+loopback UDP check. The LeanIn #283/#284 adoption is complete. The client carrier loop adopts
+the LeanIn #283 owner-lane arms: it parks in `Runtime.selectOwner` over a retained
+`Submitted.start` UDP receive (`Endpoint.recvFromWith?` with `maxSize := 65536`,
+`deadline := none`, `stop := none`), a submitted `Mpsc.awaitOwner` mailbox wake attached on the
+strict `Mpsc.attachOwner` route, and an absolute `SelectArm.deadline` arm; losing arms and
+command wakes preserve the retained receive and its datagram (no per-command stop-token
+cancellation or `.busy`), while the server carrier loop keeps its stop-token receive. The
+delivered TLS handshake adapter (`packages/quic-tls`, over pinned
 `sc-tls-lean` v0.8.0) supplies a concrete IO `QuicTls.Adapter`/`QuicTls.adapter` over the
 upstream `Tls.Handshake.Session` (start, feed, drain, abort, free) with phase-tagged
 handshake events, per-direction traffic secrets, the opaque `quic_transport_parameters`
@@ -65,7 +73,7 @@ binding errors and close codes; its pure `QuicTls.Config`, mapping, and
 value, and the pure `Quic` library stays FFI-free. The delivered loopback connection driver
 (`packages/quic-driver`) requires the root `quic` package and the three adapter packages by
 path (`../quic-crypto`, `../leanin-quic`, `../quic-tls`) and pins `sc-crypto-ffi` v0.2.0,
-LeanIn v0.27.0, and `sc-tls-lean` v0.8.0 through its manifest. Its public `QuicDriver` module
+LeanIn v0.29.0, and `sc-tls-lean` v0.8.0 through its manifest. Its public `QuicDriver` module
 exposes typed `DriverError` (engine, transport, TLS, handle/stream closed, stream reset/stop
 codes, invalid configuration, endpoint failures, the owner-lane and turn refusals `wrongLane`,
 `turnReentrant`, `ownerWakeUnavailable`, `ownerWakeRefused`, and the stream lifecycle causes
@@ -87,17 +95,22 @@ LeanIn owner-pinned UDP endpoint through the pure engine, `QuicCrypto.primitives
 `QuicTls.adapter` TLS 1.3 sessions with caller-selected credentials, and explicit
 `LeanIn.Runtime.Clock` timers. The client connection in `QuicDriver.Session` runs as a
 serialized owner-lane session actor over `LaneHandoff.Mpsc` data/control rings drained by
-`MpscControl.turn`: the actor and one retained UDP receive task run on the owner lane captured
-at `Client.start` using LeanIn `Task.MonadAsync.spawn`; the single retained receive uses
-`recvFromWith?` with `deadline := none, stop := none` and is reissued only on completion;
-idle turns park in `Mpsc.awaitOwner` with a strict `Mpsc.attachOwner` wake from either the
-supplied `SessionOptions.ownerWake` `SharedWake` registration (`SharedWake.attach`) or the
-captured runtime owner-wake route, with no `resumeShared` fallback, and engine deadlines arm
-via `Clock.scheduleCancel`; wake helpers stay file-private to `Session.lean` so a later LeanIn
-owner-lane arms release can replace them without changing the public seam. Because LeanIn
-0.27.0's `PinnedConn` is not constructible over `Udp.PinnedClient`, the session uses this
-constructible serialized owner-lane task and `MpscControl` actor shape rather than a compiled
-pinned-body `async def` machine, which remains a later optimization toward #188. The turn hook
+`MpscControl.turn`: the actor and its retained owner-lane arms run on the owner lane captured at
+`Client.start` using LeanIn `Task.MonadAsync.spawn`. The actor parks in `Runtime.selectOwner`
+over a single retained `Submitted.start` UDP receive (`recvFromWith?` with `maxSize := 65536`,
+`deadline := none`, `stop := none`), a submitted `Mpsc.awaitOwner` mailbox wake attached on the
+strict `Mpsc.attachOwner` route from the supplied `SessionOptions.ownerWake` `SharedWake`
+registration (`SharedWake.attach`) or the captured runtime owner-wake route (with no
+`resumeShared` fallback), and a retained absolute `SelectArm.deadline` arm for the next engine
+deadline. A losing arm or command wake neither cancels nor consumes the accepted receive, a
+preserved datagram is delivered once on re-arm with no `.busy`, no per-command stop-token
+cancellation is used, owner-route continuation resolution keeps owner-lane affinity, and
+teardown retires the retained arms. Wake attachment, arm submission, and retirement helpers
+stay file-private to `Session.lean` without changing the public seam. Because LeanIn's
+`PinnedConn` is not constructible over `Udp.PinnedClient`, the session uses this constructible
+serialized owner-lane task and `MpscControl` actor shape rather than a compiled
+pinned-body `async def` machine, which remains a later optimization toward #188; the driver
+server loop keeps its controlled stop-token receive. The turn hook
 is a synchronous pure `TurnBatch → TurnResponse` function invoked once per non-idle owner-lane
 turn with bounded event, packet, and action caps each clamped to at least 1 (a configured zero
 is treated as 1 so pending work progresses); idle turns do not invoke the hook; returned
@@ -142,8 +155,12 @@ their semantics. The directional views `readView`/`writeView` are
 `BufReader`/`BufferedWriter`; every view operation is a `Task.EAsync` machine-op awaitable
 (as well as monadic), wrong-direction operations refuse `.wrongDirection`, the read view's
 `recv?` maps a winning stop to `none` and a deadline to `.deadline`, and the write view's
-`close` maps to `StreamHandle.finish` (write-half FIN) until LeanIn #284 supplies
-`ConnectedStream.finish`. Peer `MAX_STREAMS` credit-growth release after parking and the
+`finish?` adopts LeanIn #284's optional finish capability, mapping to `StreamHandle.finish`
+(write-half FIN after accepted writes, idempotent after success, leaving the read side and
+handle open) while its `close` is local release with no wire frame;
+`BufferedWriter.finish` drains buffered bytes, flushes, and finishes the write half,
+while `BufferedWriter.close` performs full local release. The read view offers no `finish?` and
+reports `.unsupported`. Peer `MAX_STREAMS` credit-growth release after parking and the
 withdrawn parked-open kind's index observation are not scenario-covered by the current
 contracts. The server handle provides destination-CID demultiplexed `acceptConnection`.
 `quic-driver-check` links OpenSSL and libuv (`-lssl -lcrypto -luv`) and runs 22 real loopback
@@ -175,13 +192,14 @@ credit observation, bounded send backpressure, directional views over `BufReader
 cover the new nullary causes' stable `Repr`/`BEq` and the ST17 machine check awaits the views
 as LeanIn machine operations. The package's `packages/quic-driver/tests/contract-package.sh`
 (PKG1) verifies its pinned manifest, tracked offline dependency fixture bundles, and a fresh
-offline loopback build and check, and
+offline loopback build and check (`lake build`, never `lake update`, which would regenerate the
+cross-package `leanin-core` path and break transitive builds), and
 `packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the FFI-free root
 `Quic` boundary with required root paths and approved-path drift checks and root `lake build`
 and `quic-check` green. The delivered independent OpenSSL QUIC peer interop package
 (`packages/quic-interop`) requires the root `quic` package and `packages/quic-driver` by path
 and inherits the driver's pinned
-`sc-crypto-ffi` v0.2.0, LeanIn v0.27.0, and `sc-tls-lean` v0.8.0 manifest pins; its
+`sc-crypto-ffi` v0.2.0, LeanIn v0.29.0, and `sc-tls-lean` v0.8.0 manifest pins; its
 `quic-interop-server` executable drives the delivered `QuicDriver.Server.start` with
 `QuicCrypto.primitives`, real `QuicTls.adapter`, and the live `LeanIn.Runtime.Clock.live` on
 loopback `127.0.0.1:0` with ALPN `h3`, and its executable `interop.sh` check drives that
@@ -242,9 +260,12 @@ behavior contracts (457 cases in 26 groups). The pure `Quic` library and root `l
 remain FFI-free. The package's `packages/quic-crypto/tests/contract-package.sh` and
 `packages/quic-crypto/tests/contract-root-ffi-free.sh` verify its pinned manifest and offline
 bundle provisioning, and the FFI-free root boundary, respectively. The LeanIn carrier is the
-separate `packages/leanin-quic` package (LeanIn v0.27.0 pinned); the package command builds
-`LeaninQuic` and runs `leanin-quic-check`, which covers deterministic fake handshake and crypto
-seams plus a loopback UDP exchange.
+separate `packages/leanin-quic` package (LeanIn v0.29.0 pinned); the package command builds
+`LeaninQuic` and runs `leanin-quic-check` (1598 cases, including `c1-package-pin` 23,
+`c1-pure-core-boundary` 5, and `slice1-client-arms` 18), which covers deterministic fake
+handshake and crypto seams plus a loopback UDP exchange. The carrier, driver, and interop
+manifests pin `leanin` at v0.29.0 and carry the inherited `«leanin-core»` path entry at
+`.lake/packages/leanin/leanin-core`; no package adds an explicit `leanin-core` require.
 
 `packages/quic-tls` is a separate Lake package that requires the root `quic` package and pins
 `sc-tls-lean` v0.8.0 from `scidonia/sc-tls-lean` (manifest rev
@@ -262,8 +283,9 @@ cases), respectively.
 
 `packages/quic-driver` is a separate Lake package that requires the root `quic` package and
 the three adapter packages by path (`../quic-crypto`, `../leanin-quic`, `../quic-tls`), pins
-`sc-crypto-ffi` v0.2.0, LeanIn v0.27.0, and `sc-tls-lean` v0.8.0 in its manifest, and ships
-three tracked offline dependency fixture bundles under `tests/fixtures/`. Its `lake build`
+`sc-crypto-ffi` v0.2.0, LeanIn v0.29.0, and `sc-tls-lean` v0.8.0 in its manifest, and ships
+three tracked offline dependency fixture bundles under `tests/fixtures/` (the LeanIn bundle is
+`leanin-v0.29.0.bundle`). Its `lake build`
 compiles the `QuicDriver` library, and `quic-driver-check` links OpenSSL and libuv
 (`-lssl -lcrypto -luv`) and runs 22 real loopback behavior contract groups (215 cases)
 through `tests/driver-check.sh` with credentials generated at run time under a temporary
@@ -283,13 +305,15 @@ causes, cancelable/deadline reads and opens, parked `MAX_STREAMS` admission and 
 observation, bounded send-buffer backpressure, directional `ConnectedStream` views with
 `BufReader`/`BufferedWriter`, error-surface breadth, and a compiled pinned-body machine
 check. The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies
-its pinned manifest, fixture bundles, and a fresh offline package build and check, and
+its pinned manifest, fixture bundles, and a fresh offline package build and check (running
+`lake build`, never `lake update`, which would regenerate the cross-package `leanin-core` path),
+and
 `packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the unchanged,
 FFI-free root `Quic` boundary with root `lake build` and `quic-check` green.
 
 `packages/quic-interop` is a separate Lake package that requires the root `quic` package and
 `packages/quic-driver` by path (`../..`, `../quic-driver`), inherits the same pinned
-`sc-crypto-ffi` v0.2.0, LeanIn v0.27.0, and `sc-tls-lean` v0.8.0 manifest graph, and carries
+`sc-crypto-ffi` v0.2.0, LeanIn v0.29.0, and `sc-tls-lean` v0.8.0 manifest graph, and carries
 no separate `PKG1`/`FFI1` scripts or offline dependency fixture bundles. Its
 `lake build quic-interop-server` compiles the `quic-interop-server` executable
 (`-lssl -lcrypto -luv`), which configures `QuicDriver.Server.start` from the environment
