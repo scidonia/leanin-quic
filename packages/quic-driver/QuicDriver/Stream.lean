@@ -174,6 +174,50 @@ def write {α : Type} (owner : OwnerCell α) (value : α) : IO Unit := do
 
 end OwnerCell
 
+/-- Owner-lane pool of reusable outgoing datagram buffers keyed by exact datagram length.
+LeanIn v0.29's owner-lane `PinnedClient.sendTo` takes a whole `ByteArray` and copies it
+synchronously into the native request shim before returning, with no offset/length argument or
+reusable native send buffer. The driver therefore reuses its own `ByteArray` of the requested
+length: a matching buffer is filled in place at the engine-action boundary, sent through the
+owner-lane send path, and returned to the pool only after that send completes. Reuse counts
+driver buffers only, not any allocation or copy inside LeanIn. The pool is accessed only on the
+owner lane that owns the session or server loop. -/
+structure OutputBufferPool where
+  private buffers : IO.Ref (List ByteArray)
+  private ne : Nonempty (List ByteArray)
+
+namespace OutputBufferPool
+
+/-- Allocate an empty owner-lane output buffer pool. -/
+def new : IO OutputBufferPool := do
+  let buffers ← IO.mkRef ([] : List ByteArray)
+  pure { buffers := buffers, ne := ⟨[]⟩ }
+
+private partial def fillAux (buffer : ByteArray) (bytes : Quic.Bytes) (index : Nat) :
+    ByteArray :=
+  match bytes with
+  | [] => buffer
+  | byte :: rest => fillAux (buffer.set! index byte) rest (index + 1)
+
+/-- Acquire a buffer holding exactly `bytes`. A pooled buffer of the same length is filled in
+place and reported as reused; otherwise a fresh buffer is allocated. -/
+def acquire (pool : OutputBufferPool) (bytes : Quic.Bytes) : IO (ByteArray × Bool) := do
+  let length := bytes.length
+  let pooled ← pool.buffers.get
+  match pooled.find? (fun buffer => buffer.size == length) with
+  | some buffer =>
+      pool.buffers.set (pooled.filter fun existing => existing.size != length)
+      pure (fillAux buffer bytes 0, true)
+  | none => pure (ByteArray.mk bytes.toArray, false)
+
+/-- Return a completed send buffer to the pool, keeping at most one buffer per exact length. -/
+def release (pool : OutputBufferPool) (buffer : ByteArray) : IO Unit := do
+  let pooled ← pool.buffers.get
+  unless pooled.any (fun existing => existing.size == buffer.size) do
+    pool.buffers.set (buffer :: pooled)
+
+end OutputBufferPool
+
 end StreamCore
 
 /-! ## Shared stream-local state -/

@@ -57,6 +57,19 @@ private def captureNet {α : Type} (action : LeanIn.Task.EAsync LeanIn.Net.Error
     LeanIn.Task.EAsync DriverError (Except LeanIn.Net.Error α) :=
   ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
+/-- Send one datagram through the owner-lane direct endpoint path, using a pooled owner-lane
+buffer keyed by exact datagram length when available. The buffer is returned to the pool only
+after the awaited send completes; LeanIn copies the payload synchronously into its native shim,
+so no buffer is retained after that await. -/
+private def sendDatagramPooled (pool : StreamCore.OutputBufferPool)
+    (endpoint : LeaninQuic.Endpoint) (bytes : Quic.Bytes)
+    (target : Std.Net.SocketAddress) :
+    LeanIn.Task.EAsync DriverError (Except LeanIn.Net.Error Unit × Bool) := do
+  let (payload, reused) ← liftIO (pool.acquire bytes)
+  let result ← captureNet (endpoint.sendTo payload target)
+  liftIO (pool.release payload)
+  pure (result, reused)
+
 private def loopFailureWithCloseResult (error : DriverError)
     (closeResult : Except LeanIn.Net.Error Unit) : DriverError :=
   match closeResult with
@@ -141,6 +154,9 @@ private structure Counters where
   datagramsReceived : Nat := 0
   bytesSent : Nat := 0
   bytesReceived : Nat := 0
+  /-- Driver-owned output buffers reused for outgoing datagrams; counts driver buffers only, not
+  any allocation or copy inside LeanIn. -/
+  sendBufferReuses : Nat := 0
 
 private def observationOf (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
     (pendingOpens : Nat := 0) : ConnectionObservation :=
@@ -153,6 +169,7 @@ private def observationOf (driver : LeaninQuic.DriverState Bridge.Trace) (counte
     datagramsReceived := counters.datagramsReceived
     bytesSent := counters.bytesSent
     bytesReceived := counters.bytesReceived
+    sendBufferReuses := counters.sendBufferReuses
     peerStreamCreditBidi := creditBidi
     peerStreamCreditUni := creditUni
     pendingStreamOpens := pendingOpens }
@@ -173,7 +190,8 @@ private structure ProcessedActions where
   closed? : Option Quic.Connection.Engine.CloseInfo := none
   signals : StreamSignals := {}
 
-private partial def processActionsAux (send : Bool) (endpoint : LeaninQuic.Endpoint)
+private partial def processActionsAux (send : Bool)
+    (pool : StreamCore.OutputBufferPool) (endpoint : LeaninQuic.Endpoint)
     (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
     (closed? : Option Quic.Connection.Engine.CloseInfo) (signals : StreamSignals)
     (actions : List Quic.Connection.Engine.Action) :
@@ -184,44 +202,47 @@ private partial def processActionsAux (send : Bool) (endpoint : LeaninQuic.Endpo
       match action with
       | .sendDatagram bytes =>
           if !send then
-            processActionsAux send endpoint driver counters closed? signals rest
+            processActionsAux send pool endpoint driver counters closed? signals rest
           else
             match driver.peerAddr with
             | none =>
                 throw (.endpoint "connection has no peer address for sendDatagram")
             | some target =>
-                let payload := ByteArray.mk bytes.toArray
-                match ← captureNet (endpoint.sendTo payload target) with
+                let (result, reused) ← sendDatagramPooled pool endpoint bytes target
+                match result with
                 | .ok () =>
-                    processActionsAux send endpoint driver
+                    processActionsAux send pool endpoint driver
                       { counters with
                           datagramsSent := counters.datagramsSent + 1
-                          bytesSent := counters.bytesSent + bytes.length }
+                          bytesSent := counters.bytesSent + bytes.length
+                          sendBufferReuses :=
+                            counters.sendBufferReuses + (if reused then 1 else 0) }
                       closed? signals rest
                 | .error error => throw (.transport error)
       | .connectionClosed info =>
-          processActionsAux send endpoint driver counters (some info) signals rest
+          processActionsAux send pool endpoint driver counters (some info) signals rest
       | .armTimer _ =>
-          processActionsAux send endpoint driver counters closed? signals rest
+          processActionsAux send pool endpoint driver counters closed? signals rest
       | .streamAccepted sid =>
-          processActionsAux send endpoint driver counters closed?
+          processActionsAux send pool endpoint driver counters closed?
             { signals with accepted := signals.accepted ++ [sid] } rest
       | .streamData sid data fin =>
-          processActionsAux send endpoint driver counters closed?
+          processActionsAux send pool endpoint driver counters closed?
             { signals with
                 datas := signals.datas ++ [(sid, ByteArray.mk data.toArray, fin)] } rest
       | .streamReset sid code =>
-          processActionsAux send endpoint driver counters closed?
+          processActionsAux send pool endpoint driver counters closed?
             { signals with resets := signals.resets ++ [(sid, code.value)] } rest
       | .streamStopped sid code =>
-          processActionsAux send endpoint driver counters closed?
+          processActionsAux send pool endpoint driver counters closed?
             { signals with stops := signals.stops ++ [(sid, code.value)] } rest
 
-private def processActions (endpoint : LeaninQuic.Endpoint)
+private def processActions (pool : StreamCore.OutputBufferPool)
+    (endpoint : LeaninQuic.Endpoint)
     (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
     (actions : List Quic.Connection.Engine.Action) :
     LeanIn.Task.EAsync DriverError ProcessedActions :=
-  processActionsAux true endpoint driver counters none {} actions
+  processActionsAux true pool endpoint driver counters none {} actions
 
 /-- Convert an engine deadline into a millisecond delay rounded up relative to `now`. -/
 private def deadlineOffset (now : Quic.Time) (deadline? : Option Quic.Time) :
@@ -1030,6 +1051,7 @@ private structure ServerLoopRuntime where
   crypto : Quic.CryptoPrimitives
   clock : LeanIn.Runtime.Clock
   endpoint : LeaninQuic.Endpoint
+  outputPool : StreamCore.OutputBufferPool
   control : ServerControl
   engineConfig : Quic.Connection.Engine.Config
   credentials : TlsCredentials
@@ -1125,7 +1147,7 @@ private def applyServerEffects (rt : ServerLoopRuntime) (connId : Nat)
     (counters : Counters) (actions : List Quic.Connection.Engine.Action)
     (prescanned : List (Quic.StreamId × Array StreamCore.ChunkSlice) := []) :
     LeanIn.Task.EAsync DriverError (Counters × StreamSignals) := do
-  let processed ← processActions rt.endpoint driver counters actions
+  let processed ← processActions rt.outputPool rt.endpoint driver counters actions
   liftIO (syncServerMirrors rt connId driver processed.signals prescanned)
   applyServerSignals rt connId processed.signals
   if processed.closed?.isSome || driver.state.status == .closed then
@@ -1962,7 +1984,7 @@ private partial def handleServerDatagram (rt : ServerLoopRuntime)
               let driver' := driverOf state' (some received.source) actions
               let processed ←
                 try
-                  processActions rt.endpoint driver' baseCounters actions
+                  processActions rt.outputPool rt.endpoint driver' baseCounters actions
                 catch error =>
                   liftIO (freeServerBridge rt connId)
                   throw (error : DriverError)
@@ -2111,10 +2133,12 @@ def startServerCarrier (config : ServerConfig) :
   let control ← liftIO
     (ServerControl.new ownerLane config.maxSendBufferBytes config.maxPendingOpens)
   let bridges ← liftIO (IO.mkRef ([] : List (Nat × Bridge.Context)))
+  let outputPool ← liftIO StreamCore.OutputBufferPool.new
   let rt : ServerLoopRuntime :=
     { crypto := config.crypto
       clock := config.clock
       endpoint := endpoint
+      outputPool := outputPool
       control := control
       engineConfig := config.engineConfig
       credentials := config.credentials
