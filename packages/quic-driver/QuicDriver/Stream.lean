@@ -785,13 +785,6 @@ end StreamLocal
 
 namespace StreamCore
 
-def awaitJoin {α : Type} (join : LeanIn.Task.Join (Except DriverError α)) :
-    LeanIn.Task.EAsync DriverError α :=
-  ⟨fun k ctx => LeanIn.Task.Join.onReady join ctx (fun result ctx' =>
-    match result with
-    | .ok value => k (.ok value) ctx'
-    | .error error => k (.error error) ctx')⟩
-
 /-- Absolute arm payload stored on one parked read/open. `deadlineAt?` is an absolute
 `Quic.Time` (monotone nanoseconds), not a relative offset; `none` means no arm. -/
 structure CancelArm where
@@ -813,9 +806,8 @@ private def completionSpecImpl (α : Type) : CompletionSpec α where
 
 private opaque completionSpec (α : Type) : CompletionSpec α := completionSpecImpl α
 
-/-- One-shot parked awaitable: either a captured `EAsync` continuation delivered through a push
-route or an S1 compatibility adapter over a `Join`. It allocates no `Task.Join`, spawns no task,
-and never calls `Leaf.race`. -/
+/-- One-shot parked awaitable: a captured `EAsync` continuation delivered through a push route.
+It allocates no `Task.Join`, spawns no task, and never runs a leaf race. -/
 def Completion (α : Type) : Type := (completionSpec α).ty
 
 namespace Completion
@@ -849,13 +841,6 @@ def ofStep {α : Type} (ctx : LeanIn.Task.Ctx)
             pure ()
         | none => pure () })
 
-/-- S1 compatibility adapter over a Join-backed reply. -/
-def fromJoin {α : Type} (reply : LeanIn.Task.Join (Except DriverError α)) :
-    Completion α :=
-  ofImpl
-    { deliver := fun push result =>
-        LeanIn.Task.Join.resolveFirst reply push result }
-
 /-- Deliver the result once through `push`; later deliveries are inert. -/
 def deliver {α : Type} (completion : Completion α)
     (push : LeanIn.Task.Item → BaseIO Unit) (result : Except DriverError α) : IO Unit :=
@@ -876,6 +861,24 @@ def suspend {α : Type}
       match result with
       | .ok () => pure ()
       | .error error => k (.error error) ctx') ctx⟩
+
+/-- Check a cancelable caller's stop cell and convert its relative deadline once into an
+absolute `Quic.Time` arm payload; a resolved stop or already-due deadline fails before any
+registration. -/
+def cancelArmPrecheck (clock : LeanIn.Runtime.Clock)
+    (stop : LeanIn.Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) :
+    LeanIn.Task.EAsync DriverError CancelArm := do
+  match ← streamLiftIO (LeanIn.Task.Join.value? stop.cell) with
+  | some () => throw .cancelled
+  | none => pure ()
+  let now ← streamLiftIO clock.now
+  match deadline with
+  | none => pure { stop? := some stop, deadlineAt? := none }
+  | some offset =>
+      let atNanos : Quic.Time := now + offset.toInt.toNat * 1000000
+      if decide (atNanos ≤ now) then throw .deadline
+      else pure { stop? := some stop, deadlineAt? := some atNanos }
 
 /-- One parked stream-open request in the FIFO admission queue. -/
 structure PendingOpen where
@@ -1273,12 +1276,10 @@ structure StreamBackendOps where
   finish : Quic.StreamId → StreamLocal → LeanIn.Task.EAsync DriverError Unit
   reset : Quic.StreamId → StreamLocal → Nat → LeanIn.Task.EAsync DriverError Unit
   stopSending : Quic.StreamId → StreamLocal → Nat → LeanIn.Task.EAsync DriverError Unit
-  /-- Enqueue a read request carrying a withdrawal token and reply cell, returning once the
-  request is queued on the owner lane. -/
+  /-- Enqueue a read request carrying its withdrawal token, completion, and arm metadata,
+  returning once the request is queued on the owner lane. -/
   beginRead : Quic.StreamId → StreamLocal → Nat → Nat →
-      LeanIn.Task.Join (Except DriverError ReadBytesResult) → LeanIn.Task.EAsync DriverError Unit
-  /-- Withdraw a still-pending read registration on the owner lane without consuming bytes. -/
-  withdrawRead : Quic.StreamId → Nat → LeanIn.Task.EAsync DriverError Unit
+      Completion ReadBytesResult → CancelArm → LeanIn.Task.EAsync DriverError Unit
   /-- Release the local handle idempotently: direct inline on the owner lane, or through the
   connection's safe cross-lane route (client mailbox / server queue). Defaults to the local
   mutex-backed close used by the server path. -/
@@ -1332,13 +1333,9 @@ structure OpenBackendOps where
   guard : LeanIn.Task.EAsync DriverError Unit
   /-- Allocate a local token identifying one open request for withdrawal. -/
   allocOpenToken : IO Nat
-  /-- Enqueue an open request carrying its withdrawal token and reply cell. -/
+  /-- Enqueue an open request carrying its withdrawal token, completion, and arm metadata. -/
   beginOpen : Quic.StreamType → Nat →
-      LeanIn.Task.Join (Except DriverError Quic.StreamId) →
-      LeanIn.Task.EAsync DriverError Unit
-  /-- Withdraw a still-pending open registration on the owner lane without consuming credit or
-  stream index. -/
-  withdrawOpen : Nat → LeanIn.Task.EAsync DriverError Unit
+      Completion Quic.StreamId → CancelArm → LeanIn.Task.EAsync DriverError Unit
   /-- Owner-lane direct open operations, dispatched only after `guard` confirms the owner lane. -/
   direct : Option DirectOpenOps := none
 private structure OpenBackendImpl where
@@ -1366,50 +1363,6 @@ def OpenBackend.make (ops : OpenBackendOps) : OpenBackend :=
 
 private def OpenBackend.opsOf (backend : OpenBackend) : OpenBackendOps :=
   ((openBackendSpec).toImpl backend).ops
-
-/-! ## Cancelable wait race -/
-
-inductive RaceOutcome (α : Type) where
-  | reply (value : Except DriverError α)
-  | stopped
-  | timedOut
-
-private def spawnAsync {α : Type} (action : LeanIn.Task.Async α) :
-    LeanIn.Task.EAsync DriverError (LeanIn.Task.Task α) :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn action)
-
-/-- Race a pending reply join against the caller's stop handle and optional deadline using the
-LeanIn leaf race and first-wins join resolution. The reply join is observed through a spawned
-wrapper so cancelling a losing watcher never writes into the pending registration. -/
-def awaitReplyRace {α : Type}
-    (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
-    (stop : LeanIn.Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset)
-    (reply : LeanIn.Task.Join (Except DriverError α)) :
-    LeanIn.Task.EAsync DriverError (RaceOutcome α) := do
-  let replyAction : LeanIn.Task.Async (Except DriverError α) :=
-    ⟨fun k ctx => LeanIn.Task.Join.onReady reply ctx k⟩
-  let hReply ← spawnAsync replyAction
-  let stopAction : LeanIn.Task.Async (Except DriverError α) := do
-    let _ ← LeanIn.Task.Async.await stop
-    pure (.error .cancelled)
-  let hStop ← spawnAsync stopAction
-  let others ← match deadline with
-    | none => pure ([hStop] : List (LeanIn.Task.Task (Except DriverError α)))
-    | some offset =>
-        let expiry : LeanIn.Task.Async (Except DriverError α) := do
-          let _ ← clock.sleep offset
-          pure (.error .deadline)
-        let hExpiry ← spawnAsync expiry
-        pure [hStop, hExpiry]
-  let loser : Except DriverError α := .error .cancelled
-  let (winner, result) ← LeanIn.Task.EAsync.ofAsync
-    (LeanIn.Runtime.Leaf.race hooks loser hReply others)
-  if winner == 0 then
-    pure (.reply result)
-  else if winner == 1 then
-    pure .stopped
-  else
-    pure .timedOut
 
 end StreamCore
 
@@ -1573,25 +1526,6 @@ private def finishReadResult (streamLocal : StreamLocal)
       | _ => pure r
   | .error error => throw error
 
-private def retireRead (id : Quic.StreamId) (streamLocal : StreamLocal)
-    (ops : StreamCore.StreamBackendOps) (token : Nat)
-    (reply : LeanIn.Task.Join (Except DriverError ReadBytesResult)) (cause : DriverError) :
-    LeanIn.Task.EAsync DriverError ReadBytesResult := do
-  match ← streamLiftIO (LeanIn.Task.Join.value? reply) with
-  | some result => finishReadResult streamLocal result
-  | none =>
-      let withdrawal : Except DriverError Unit ←
-        try
-          ops.withdrawRead id token
-          pure (.ok ())
-        catch error => pure (.error error)
-      match ← streamLiftIO (LeanIn.Task.Join.value? reply) with
-      | some result => finishReadResult streamLocal result
-      | none =>
-          match withdrawal with
-          | .error error => throw error
-          | .ok () => throw cause
-
 /-- Read up to `maxBytes` contiguous bytes from this stream as a `ByteArray` result with its FIN
 marker, or a reset/stopped terminal code, without list conversion. Waits while no data, FIN,
 reset, close, or complete-response outcome is available; a zero-byte bound returns the current
@@ -1611,12 +1545,9 @@ def readBytes (handle : StreamHandle) (maxBytes : Nat) :
       | .error error => throw error
       | .ok (some result) => pure result
       | .ok none =>
-          let reply ← streamLiftIO
-            (LeanIn.Task.Join.new :
-              IO (LeanIn.Task.Join (Except DriverError ReadBytesResult)))
           let token ← streamLiftIO (StreamLocal.allocPendingToken impl.streamLocal)
-          ops.beginRead impl.id impl.streamLocal maxBytes token reply
-          let result ← StreamCore.awaitJoin reply
+          let result ← StreamCore.suspend fun completion => do
+            ops.beginRead impl.id impl.streamLocal maxBytes token completion {}
           finishReadResult impl.streamLocal (.ok result)
 
 /-- Cancelable, deadline-bounded `ByteArray` read mirroring LeanIn's `recv?` idiom. A winning
@@ -1639,15 +1570,11 @@ def readBytes? (handle : StreamHandle) (maxBytes : Nat)
       | .error error => throw error
       | .ok (some result) => pure result
       | .ok none =>
-          let reply ← streamLiftIO
-            (LeanIn.Task.Join.new :
-              IO (LeanIn.Task.Join (Except DriverError ReadBytesResult)))
+          let arm ← StreamCore.cancelArmPrecheck clock stop deadline
           let token ← streamLiftIO (StreamLocal.allocPendingToken impl.streamLocal)
-          ops.beginRead impl.id impl.streamLocal maxBytes token reply
-          match ← StreamCore.awaitReplyRace hooks clock stop deadline reply with
-          | .reply result => finishReadResult impl.streamLocal result
-          | .stopped => retireRead impl.id impl.streamLocal ops token reply .cancelled
-          | .timedOut => retireRead impl.id impl.streamLocal ops token reply .deadline
+          let result ← StreamCore.suspend fun completion => do
+            ops.beginRead impl.id impl.streamLocal maxBytes token completion arm
+          finishReadResult impl.streamLocal (.ok result)
 
 private def adaptReadResult : ReadBytesResult → ReadResult
   | .data bytes fin => .data bytes.toList fin
@@ -1683,23 +1610,6 @@ end StreamHandle
 
 namespace StreamCore
 
-/-- Wait for one admitted stream-open identifier. -/
-private def awaitOpen (reply : LeanIn.Task.Join (Except DriverError Quic.StreamId)) :
-    LeanIn.Task.EAsync DriverError Quic.StreamId :=
-  awaitJoin reply
-
-/-- Validate and begin an open request, returning its reply cell and withdrawal token. -/
-private def beginOpenRequest (backend : OpenBackend) (kind : Quic.StreamType) :
-    LeanIn.Task.EAsync DriverError
-      (Nat × LeanIn.Task.Join (Except DriverError Quic.StreamId)) := do
-  let ops := OpenBackend.opsOf backend
-  ops.guard
-  let reply ← streamLiftIO (LeanIn.Task.Join.new :
-    IO (LeanIn.Task.Join (Except DriverError Quic.StreamId)))
-  let token ← streamLiftIO (ops.allocOpenToken)
-  ops.beginOpen kind token reply
-  pure (token, reply)
-
 /-- Park and wait for a stream-open admission, unbounded, returning its stream identifier. -/
 def openUnbounded (backend : OpenBackend) (kind : Quic.StreamType) :
     LeanIn.Task.EAsync DriverError Quic.StreamId := do
@@ -1709,43 +1619,16 @@ def openUnbounded (backend : OpenBackend) (kind : Quic.StreamType) :
       ops.guard
       direct.«open» kind none none
   | none =>
-      let (_, reply) ← beginOpenRequest backend kind
-      awaitOpen reply
-
-private def retireOpenWith (withdraw : LeanIn.Task.EAsync DriverError Unit)
-    (reply : LeanIn.Task.Join (Except DriverError Quic.StreamId)) (cause : DriverError) :
-    LeanIn.Task.EAsync DriverError Quic.StreamId := do
-  match ← streamLiftIO (LeanIn.Task.Join.value? reply) with
-  | some result =>
-      match result with
-      | .ok sid => pure sid
-      | .error error => throw error
-  | none =>
-      let withdrawal : Except DriverError Unit ←
-        try
-          withdraw
-          pure (.ok ())
-        catch error => pure (.error error)
-      match ← streamLiftIO (LeanIn.Task.Join.value? reply) with
-      | some result =>
-          match result with
-          | .ok sid => pure sid
-          | .error error => throw error
-      | none =>
-          match withdrawal with
-          | .error error => throw error
-          | .ok () => throw cause
-
-private def retireOpen (ops : OpenBackendOps) (token : Nat)
-    (reply : LeanIn.Task.Join (Except DriverError Quic.StreamId)) (cause : DriverError) :
-    LeanIn.Task.EAsync DriverError Quic.StreamId :=
-  retireOpenWith (ops.withdrawOpen token) reply cause
+      ops.guard
+      let token ← streamLiftIO ops.allocOpenToken
+      StreamCore.suspend fun completion => do
+        ops.beginOpen kind token completion {}
 
 /-- Cancelable, deadline-bounded stream open. A winning stop throws `DriverError.cancelled`; a
 winning deadline throws `DriverError.deadline`; both withdraw the parked FIFO entry without
 consuming stream credit or index, while an already-admitted open stands. -/
 def openCancelable (backend : OpenBackend) (kind : Quic.StreamType)
-    (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
+    (_hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
     (stop : LeanIn.Task.Task Unit)
     (deadline : Option Std.Time.Millisecond.Offset) :
     LeanIn.Task.EAsync DriverError Quic.StreamId := do
@@ -1755,14 +1638,11 @@ def openCancelable (backend : OpenBackend) (kind : Quic.StreamType)
       ops.guard
       direct.«open» kind (some stop) deadline
   | none =>
-      let (token, reply) ← beginOpenRequest backend kind
-      match ← awaitReplyRace hooks clock stop deadline reply with
-      | .reply result =>
-          match result with
-          | .ok sid => pure sid
-          | .error error => throw error
-      | .stopped => retireOpen ops token reply .cancelled
-      | .timedOut => retireOpen ops token reply .deadline
+      ops.guard
+      let arm ← cancelArmPrecheck clock stop deadline
+      let token ← streamLiftIO ops.allocOpenToken
+      StreamCore.suspend fun completion => do
+        ops.beginOpen kind token completion arm
 
 end StreamCore
 

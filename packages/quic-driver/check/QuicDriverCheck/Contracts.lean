@@ -18,6 +18,7 @@ import QuicDriverCheck.Contracts.StreamCause
 import QuicDriverCheck.Contracts.StreamCancelable
 import QuicDriverCheck.Contracts.StreamCancel2
 import QuicDriverCheck.Contracts.StreamCancel5
+import QuicDriverCheck.Contracts.StreamCancel6
 import QuicDriverCheck.Contracts.StreamAdmission
 import QuicDriverCheck.Contracts.StreamBackpressure
 import QuicDriverCheck.Contracts.StreamViews
@@ -50,7 +51,8 @@ def ownbaseGroup : CheckGroup :=
 
 def cancelableGroup : CheckGroup :=
   { StreamCancel2.group with
-      ioCases := StreamCancel2.group.ioCases ++ StreamCancel5.ioCases }
+      ioCases := StreamCancel2.group.ioCases ++ StreamCancel5.ioCases ++
+        StreamCancel6.ioCases }
 
 def groups : List CheckGroup :=
   [ Handshake.group, IdleTimeout.group, Close.group, Streams.group, FlowControl.group,

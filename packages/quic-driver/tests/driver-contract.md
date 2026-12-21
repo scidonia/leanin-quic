@@ -2588,3 +2588,48 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-cancel2'
   ```
+
+### CT6
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-cancel2`
+  under `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ServerHandle.close`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.closeApplication`, `ConnectionHandle.waitClosed`,
+  `ConnectionHandle.observation`, `ConnectionHandle.shutdown`, `StreamHandle.read?`,
+  `StreamHandle.write`, `StreamHandle.flush`, `StreamHandle.finish`, `StreamHandle.read`,
+  `StreamHandle.closed`, `ReadResult`, `DriverError.engine .connectionClosed`, explicit
+  `LeanIn.Runtime.Hooks`, a `HarnessClock` clock, and a deterministic
+  `LeanIn.Task.Task Unit` stop, over real loopback UDP endpoints and real TLS 1.3.
+- **Observable outcome**: on a settled loopback pair with a seeded accepted server-side
+  bidirectional stream and no unread data, a server `StreamHandle.read?` call with an unfired
+  stop and a future 100 ms deadline parks. After the deadline arm is observed
+  (`baseline < pendingWhileArmed`), the client peer calls `closeApplication` with code
+  `0x42` and reason `appbye`. The parked server read resolves exactly
+  `.error (.engine .connectionClosed)` (not `.cancelled` or `.deadline`);
+  `pendingAfterClose ≤ baseline` and `pendingAfterClose < pendingWhileArmed` (the losing
+  deadline arm is retired); the stop cell has zero waiters; the server stream handle reports
+  closed; the server connection observation reports `status == .closed` and exact peer close
+  info `{ errorCode := 0x42, frameType := none, reason := appbye, source := .peer }`; a stop
+  fired late is inert; teardown resolves `.ok ()` with no harness timers remaining.
+- **Reachability / Base observation**: `red` at
+  `d99d13e173099730ae58a1c92dffefda921f035e`; revised CT6 assertion decision record:
+  `/home/maren/.omp/agent/retro-journal/2026-12-21-leanin-quic-m8-ct-ct6-rev.md`. Base server
+  `StreamHandle.readBytes?` has no direct backend and goes through `beginRead`/reply Join plus
+  `StreamCore.awaitReplyRace` (`Stream.lean:1303-1331` before race removal);
+  `HarnessClock.clock.sleep` arms the losing expiry timer (`Runtime/Clock.lean:284-296`). On
+  application close the server resolves the pending read reply with
+  `.error (.engine .connectionClosed)`, but the reply winner does not retire the
+  `clock.sleep` harness timer. Base re-red observed the typed close cause, no-waiter,
+  handle/close-info, late-stop, and the three pending inequalities pass (engine timer drift
+  masked the stale operation timer), while the scenario's own teardown assertion failed:
+  `CT6: no harness timers remain after teardown: expected 0, observed 1` (exit 1). That
+  own-teardown assertion failure is accepted as CT6's assertion red; fixed S2 retires the
+  deadline arm and teardown observes `0`. Base isolate provenance is verified by production
+  file hashes against `git show d99d13e:<path>` and base-build oleans, not the isolate's
+  shared-gitdir `HEAD`.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-cancel2'
+  ```

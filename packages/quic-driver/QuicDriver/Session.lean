@@ -438,8 +438,6 @@ private inductive ControlMsg where
 private inductive DataMsg where
   | openStream (kind : Quic.StreamType) (token : Nat)
       (completion : Completion Quic.StreamId) (arm : CancelArm)
-  | withdrawOpen (token : Nat)
-      (reply : LeanIn.Task.Join (Except DriverError Unit))
   | acceptStream (reply : LeanIn.Task.Join (Except DriverError Quic.StreamId))
   | flushStream (sid : Quic.StreamId)
       (reply : LeanIn.Task.Join (Except DriverError Unit))
@@ -450,9 +448,7 @@ private inductive DataMsg where
   | stopSending (sid : Quic.StreamId) (code : Nat)
       (reply : LeanIn.Task.Join (Except DriverError Unit))
   | readStream (sid : Quic.StreamId) (maxBytes : Nat) (token : Nat)
-      (reply : LeanIn.Task.Join (Except DriverError ReadBytesResult))
-  | withdrawRead (sid : Quic.StreamId) (token : Nat)
-      (reply : LeanIn.Task.Join (Except DriverError Unit))
+      (completion : Completion ReadBytesResult) (arm : CancelArm)
   | closeStream (sid : Quic.StreamId)
       (reply : LeanIn.Task.Join (Except DriverError Unit))
 
@@ -1070,14 +1066,13 @@ private def resolveDataWithError (control : ClientControl) (msg : DataMsg)
     (error : DriverError) : IO Unit :=
   match msg with
   | .openStream _ _ completion _ => appendStreamCompletionResolution control completion (.error error)
-  | .withdrawOpen _ reply => appendUnitResolution control reply (.error error)
   | .acceptStream reply => appendStreamResolution control reply (.error error)
   | .flushStream _ reply => appendUnitResolution control reply (.error error)
   | .finishStream _ reply => appendUnitResolution control reply (.error error)
   | .resetStream _ _ reply => appendUnitResolution control reply (.error error)
   | .stopSending _ _ reply => appendUnitResolution control reply (.error error)
-  | .readStream _ _ _ reply => appendReadResolution control reply (.error error)
-  | .withdrawRead _ _ reply => appendUnitResolution control reply (.error error)
+  | .readStream _ _ _ completion _ =>
+      appendReadCompletionResolution control completion (.error error)
   | .closeStream _ reply => appendUnitResolution control reply (.error error)
 
 private def failWaitersAndDrain (control : ClientControl) (error : DriverError) :
@@ -1313,7 +1308,7 @@ private def enqueuePendingOpen (control : ClientControl) (token : Nat)
 
 private def clientReadStreamEngine (control : ClientControl) (now : Quic.Time)
     (policy : SendPolicy) (sid : Quic.StreamId) (maxBytes : Nat) (token : Nat)
-    (completion : Completion ReadBytesResult) :
+    (completion : Completion ReadBytesResult) (arm : CancelArm) :
     LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
   let (driver, counters) ← liftIO (impl.core.atomically do
@@ -1340,23 +1335,37 @@ private def clientReadStreamEngine (control : ClientControl) (now : Quic.Time)
               let st ← get
               let streams := st.streams
               let id := streams.nextReadId
-              set { st with streams := { streams with
-                    nextReadId := id + 1
-                    pendingReads := streams.pendingReads ++
-                      [({ id := id, sid := sid, token := token,
-                          maxBytes := maxBytes, completion := completion } :
-                        PendingStreamRead)] } })
+              let armInc :=
+                (if arm.stop?.isSome then 1 else 0) +
+                (if arm.deadlineAt?.isSome then 1 else 0)
+              set { st with
+                    counters := { st.counters with
+                      cancelArmRegistrations :=
+                        st.counters.cancelArmRegistrations + armInc }
+                    streams := { streams with
+                      nextReadId := id + 1
+                      pendingReads := streams.pendingReads ++
+                        [({ id := id, sid := sid, token := token,
+                            maxBytes := maxBytes, completion := completion, arm := arm } :
+                          PendingStreamRead)] } })
       | none =>
           liftIO (impl.core.atomically do
             let st ← get
             let streams := st.streams
             let id := streams.nextReadId
-            set { st with streams := { streams with
-                  nextReadId := id + 1
-                  pendingReads := streams.pendingReads ++
-                    [({ id := id, sid := sid, token := token,
-                        maxBytes := maxBytes, completion := completion } :
-                      PendingStreamRead)] } })
+            let armInc :=
+              (if arm.stop?.isSome then 1 else 0) +
+              (if arm.deadlineAt?.isSome then 1 else 0)
+            set { st with
+                  counters := { st.counters with
+                    cancelArmRegistrations :=
+                      st.counters.cancelArmRegistrations + armInc }
+                  streams := { streams with
+                    nextReadId := id + 1
+                    pendingReads := streams.pendingReads ++
+                      [({ id := id, sid := sid, token := token,
+                          maxBytes := maxBytes, completion := completion, arm := arm } :
+                        PendingStreamRead)] } })
 
 private def handleDataMsg (control : ClientControl) (now : Quic.Time)
     (policy : SendPolicy) (msg : DataMsg) : LeanIn.Task.EAsync DriverError Unit := do
@@ -1401,18 +1410,6 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
               | sid :: _ => .ok sid
               | [] => .error (.engine .invalidState)
             liftIO (appendStreamCompletionResolution control completion result)
-  | .withdrawOpen token reply =>
-      let removed ← liftIO (impl.core.atomically do
-        let st ← get
-        let (queue, found) := AdmissionQueue.removeToken st.streams.pendingOpens token
-        if found.isSome then
-          set { st with streams := { st.streams with pendingOpens := queue } }
-          pure true
-        else
-          pure false)
-      if removed then
-        refreshObservation control
-      liftIO (appendUnitResolution control reply (.ok ()))
   | .acceptStream reply =>
       liftIO (impl.core.atomically do
         let st ← get
@@ -1540,8 +1537,7 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
                   | some streamLocal => liftIO (streamLocal.markStopSendingSent code)
                   | none => pure ()
                   liftIO (appendUnitResolution control reply (.ok ()))
-  | .readStream sid maxBytes token reply =>
-      let completion := Completion.fromJoin reply
+  | .readStream sid maxBytes token completion arm =>
       match ← liftIO (impl.core.atomically do
           pure (StreamSideState.findLocal? (← get).streams sid)) with
       | some streamLocal =>
@@ -1551,7 +1547,7 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
           | .ok (some result) =>
               liftIO (appendReadCompletionResolution control completion (.ok result))
           | .ok none =>
-              clientReadStreamEngine control now policy sid maxBytes token completion
+              clientReadStreamEngine control now policy sid maxBytes token completion arm
       | none =>
           let terminal ← liftIO (impl.core.atomically do
             pure (StreamSideState.terminal? (← get).streams sid))
@@ -1559,15 +1555,7 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
           | some result =>
               liftIO (appendReadCompletionResolution control completion (.ok result))
           | none =>
-              clientReadStreamEngine control now policy sid maxBytes token completion
-  | .withdrawRead sid token reply =>
-      liftIO (impl.core.atomically do
-        let st ← get
-        let streams := st.streams
-        set { st with streams := { streams with
-              pendingReads := streams.pendingReads.filter
-                (fun entry => !(entry.sid == sid && entry.token == token)) } })
-      liftIO (appendUnitResolution control reply (.ok ()))
+              clientReadStreamEngine control now policy sid maxBytes token completion arm
   | .closeStream sid reply =>
       match ← liftIO (impl.core.atomically do
           pure (StreamSideState.findLocal? (← get).streams sid)) with
@@ -2852,16 +2840,10 @@ def streamBackend (control : ClientControl) : StreamCore.StreamBackend :=
             match ← enqueueDataRaw control (.stopSending sid code reply) with
             | .error error => throw error
             | .ok () => awaitResult reply
-      beginRead := fun sid _streamLocal maxBytes token reply => do
-        match ← enqueueDataRaw control (.readStream sid maxBytes token reply) with
+      beginRead := fun sid _streamLocal maxBytes token completion arm => do
+        match ← enqueueDataRaw control (.readStream sid maxBytes token completion arm) with
         | .error error => throw error
-        | .ok () => pure ()
-      withdrawRead := fun sid token => do
-        let reply ← liftIO
-          (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError Unit)))
-        match ← enqueueDataRaw control (.withdrawRead sid token reply) with
-        | .error error => throw error
-        | .ok () => awaitResult reply }
+        | .ok () => pure () }
 
 private def contextStreamPrecheck (control : ClientControl) (sid : Quic.StreamId) :
     IO (Except DriverError StreamLocal) := do
@@ -4100,43 +4082,23 @@ def allocOpenToken (control : ClientControl) : IO Nat :=
     set { st with streams := { streams with nextOpenToken := token + 1 } }
     pure token
 
-/-- Enqueue an open request carrying its withdrawal token and reply cell. -/
+/-- Enqueue an open request carrying its withdrawal token, completion, and arm metadata. -/
 def beginOpen (control : ClientControl) (kind : Quic.StreamType) (token : Nat)
-    (reply : LeanIn.Task.Join (Except DriverError Quic.StreamId)) :
+    (completion : Completion Quic.StreamId) (arm : CancelArm) :
     LeanIn.Task.EAsync DriverError Unit := do
   requireOwnerLane control
-  match ← enqueueDataRaw control (.openStream kind token (Completion.fromJoin reply) {}) with
+  match ← enqueueDataRaw control (.openStream kind token completion arm) with
   | .error error => throw error
   | .ok () => pure ()
 
-/-- Withdraw a pending open request on the owner lane, acknowledging once processed. -/
-def withdrawOpen (control : ClientControl) (token : Nat) :
-    LeanIn.Task.EAsync DriverError Unit := do
-  requireOwnerLane control
-  let reply ← liftIO (LeanIn.Task.Join.new :
-    IO (LeanIn.Task.Join (Except DriverError Unit)))
-  match ← enqueueDataRaw control (.withdrawOpen token reply) with
-  | .error error => throw error
-  | .ok () => awaitResult reply
-
-/-- Enqueue a read request carrying its withdrawal token and reply cell. -/
+/-- Enqueue a read request carrying its withdrawal token, completion, and arm metadata. -/
 def beginRead (control : ClientControl) (sid : Quic.StreamId) (maxBytes : Nat)
-    (token : Nat) (reply : LeanIn.Task.Join (Except DriverError ReadBytesResult)) :
+    (token : Nat) (completion : Completion ReadBytesResult) (arm : CancelArm) :
     LeanIn.Task.EAsync DriverError Unit := do
   requireOwnerLane control
-  match ← enqueueDataRaw control (.readStream sid maxBytes token reply) with
+  match ← enqueueDataRaw control (.readStream sid maxBytes token completion arm) with
   | .error error => throw error
   | .ok () => pure ()
-
-/-- Withdraw a pending read registration on the owner lane without consuming bytes. -/
-def withdrawRead (control : ClientControl) (sid : Quic.StreamId) (token : Nat) :
-    LeanIn.Task.EAsync DriverError Unit := do
-  requireOwnerLane control
-  let reply ← liftIO (LeanIn.Task.Join.new :
-    IO (LeanIn.Task.Join (Except DriverError Unit)))
-  match ← enqueueDataRaw control (.withdrawRead sid token reply) with
-  | .error error => throw error
-  | .ok () => awaitResult reply
 
 def acceptStream (control : ClientControl) :
     LeanIn.Task.EAsync DriverError Quic.StreamId := do
@@ -4216,10 +4178,8 @@ def openBackend (control : ClientControl) : StreamCore.OpenBackend :=
   OpenBackend.make
     { guard := requireOwnerLane control
       allocOpenToken := allocOpenToken control
-      beginOpen := fun kind token reply =>
-        beginOpen control kind token reply
-      withdrawOpen := fun token =>
-        withdrawOpen control token
+      beginOpen := fun kind token completion arm =>
+        beginOpen control kind token completion arm
       direct := some (directOpenOps control) }
 
 end ClientControl
