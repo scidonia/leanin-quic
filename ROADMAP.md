@@ -1164,7 +1164,13 @@ operations, delivered by TC), issue #16 (per-operation cancellation tokens), and
       ]
     }
   ],
-  "settlements": [],
+  "settlements": [
+    {
+      "interface": "TURN",
+      "commit": "b9da9f0ab1d1edfc22fe625779a84e43f43f4050",
+      "reason": "TC merged with directional STOP_SENDING and terminal precedence corrections"
+    }
+  ],
   "items": [
     {
       "id": "M",
