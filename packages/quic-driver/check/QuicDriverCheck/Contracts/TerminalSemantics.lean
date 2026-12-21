@@ -1,17 +1,22 @@
 import QuicDriverCheck
 import QuicDriverCheck.Contracts.Support
+import QuicDriver
+import QuicCrypto
+import Quic
+import LeanIn
+import LeanIn.Net.Udp
 import LeanIn.Net.BufReader
 import LeanIn.Net.BufWriter
 
 /-!
 # TERM — directional STOP_SENDING and complete-response terminal precedence
 
-Behavior of the public `QuicDriver` Revision 2 stream terminal semantics over real loopback UDP
-and TLS 1.3: peer STOP_SENDING stops only our sending side and is never a receive/read/takeData
-terminal; local `stopSending` remains independent on receive-capable streams; a complete unread
-response ending at FIN is delivered before later peer reset or connection-close/idle-timeout
-terminals; local handle close retains highest precedence and partial data without FIN is
-discarded on reset or close.
+Behavior of the public `QuicDriver` directional STOP_SENDING and complete-response terminal
+semantics over real loopback UDP and TLS 1.3: peer STOP_SENDING stops only our sending side
+and is never a receive/read/takeData terminal; local `stopSending` remains independent on
+receive-capable streams; a complete unread response ending at FIN is delivered before later
+peer reset or connection-close/idle-timeout terminals; local handle close retains highest
+precedence and partial data without FIN is discarded on reset or close.
 -/
 
 namespace QuicDriverCheck
@@ -326,6 +331,172 @@ private partial def driveClientToClosed (hc : LeanIn.Runtime.HarnessClock)
   let waitRes ← awaitAsync waitTask
   liftIO (ensureEq "client waitClosed resolves .ok ()"
     (.ok () : Except DriverError Unit) waitRes)
+
+private abbrev Term5NetAsync (α : Type) := LeanIn.Task.EAsync LeanIn.Net.Error α
+
+private def term5NetErrorText : LeanIn.Net.Error → String
+  | .connect message => s!"connect: {message}"
+  | .dns message => s!"dns: {message}"
+  | .deadline => "deadline"
+  | .cancelled => "cancelled"
+  | .busy => "busy"
+  | .closed => "closed"
+  | .io message => s!"io: {message}"
+
+private def term5LiftNet {α : Type} (action : Term5NetAsync α) : IOAsync α :=
+  ⟨fun k ctx => action.step (fun result ctx' => k (match result with
+    | .ok value => .ok value
+    | .error error =>
+        .error (.userError s!"TERM5 peer transport: {term5NetErrorText error}")) ctx') ctx⟩
+
+private def term5CaptureNet {α : Type} (action : Term5NetAsync α) :
+    IOAsync (Except LeanIn.Net.Error α) :=
+  ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+private partial def term5SendPeerActions (peer : LeanIn.Net.Udp.PinnedClient)
+    (target : Std.Net.SocketAddress) (actions : List Quic.Connection.Engine.Action) :
+    IOAsync Unit := do
+  match actions with
+  | [] => pure ()
+  | action :: rest =>
+      match action with
+      | .sendDatagram payload =>
+          let bytes := ByteArray.mk payload.toArray
+          match ← term5CaptureNet (LeanIn.Net.Udp.PinnedClient.sendTo peer bytes target) with
+          | .ok () => term5SendPeerActions peer target rest
+          | .error error =>
+              throw (.userError s!"TERM5 peer send failed: {term5NetErrorText error}")
+      | _ => term5SendPeerActions peer target rest
+
+private def term5PeerRecv (peer : LeanIn.Net.Udp.PinnedClient)
+    (clock : LeanIn.Runtime.Clock) : IOAsync (Quic.Bytes × Std.Net.SocketAddress) := do
+  let controls : LeanIn.Net.Udp.RecvFromControls := { maxSize := 65536 }
+  match ← term5CaptureNet (LeanIn.Net.Udp.PinnedClient.recvFromWith? peer clock controls) with
+  | .ok received => pure (received.payload.toList, received.source)
+  | .error error =>
+      throw (.userError s!"TERM5 peer receive failed: {term5NetErrorText error}")
+
+private def term5PeerStep (bridge : QuicDriver.Bridge.Context)
+    (state : Quic.Connection.Engine.State QuicDriver.Bridge.Trace)
+    (now : Quic.Time) (event : Quic.Connection.Engine.Event) :
+    IOAsync (Quic.Connection.Engine.State QuicDriver.Bridge.Trace ×
+      List Quic.Connection.Engine.Action) := do
+  match ← liftIO (QuicDriver.Bridge.step bridge QuicCrypto.primitives now state event) with
+  | .ok result => pure result
+  | .error error =>
+      throw (.userError s!"TERM5 peer bridge step failed: {reprStr error}")
+
+private def term5PeerServerEngineConfig : Quic.Connection.Engine.Config :=
+  let base := serverEngineConfigWithLimits 2000 65536 65536 16
+  { base with
+      localTransportParameters :=
+        { base.localTransportParameters with
+            initialSourceConnectionId := some serverScid
+            originalDestinationConnectionId := some initialDcid } }
+
+private partial def term5PeerHandshake (peer : LeanIn.Net.Udp.PinnedClient)
+    (clock : LeanIn.Runtime.Clock) (bridge : QuicDriver.Bridge.Context)
+    (state : Quic.Connection.Engine.State QuicDriver.Bridge.Trace)
+    (consumed : Nat) (fuel : Nat) :
+    IOAsync (Quic.Connection.Engine.State QuicDriver.Bridge.Trace × Nat) := do
+  if fuel == 0 then
+    throw (.userError "TERM5 peer handshake did not complete within fuel")
+  let (bytes, source) ← term5PeerRecv peer clock
+  let (state', actions) ← term5PeerStep bridge state 0 (.receiveDatagram bytes)
+  term5SendPeerActions peer source actions
+  if state'.status == .established && state'.handshakeComplete then
+    pure (state', consumed + 1)
+  else
+    term5PeerHandshake peer clock bridge state' (consumed + 1) (fuel - 1)
+
+private partial def term5DrainPeerInbox (client : ConnectionHandle)
+    (peer : LeanIn.Net.Udp.PinnedClient) (clock : LeanIn.Runtime.Clock)
+    (bridge : QuicDriver.Bridge.Context)
+    (state : Quic.Connection.Engine.State QuicDriver.Bridge.Trace)
+    (consumed : Nat) (fuel : Nat) :
+    IOAsync (Quic.Connection.Engine.State QuicDriver.Bridge.Trace × Nat) := do
+  let obs ← observationOf client
+  if consumed >= obs.datagramsSent then
+    pure (state, consumed)
+  else if fuel == 0 then
+    throw (.userError
+      s!"TERM5 peer inbox drain did not settle: consumed {consumed} of {obs.datagramsSent}")
+  else
+    let (bytes, source) ← term5PeerRecv peer clock
+    let (state', actions) ← term5PeerStep bridge state 0 (.receiveDatagram bytes)
+    term5SendPeerActions peer source actions
+    term5DrainPeerInbox client peer clock bridge state' (consumed + 1) (fuel - 1)
+
+private partial def term5SettleClientQuiet (label : String)
+    (client : ConnectionHandle) : IOAsync Unit := do
+  let mut previous ← observationOf client
+  let mut stable := 0
+  let mut rounds := 0
+  while stable < 3 && rounds < 64 do
+    requestTurnAndBarrier label client
+    let current ← observationOf client
+    if current == previous then stable := stable + 1 else stable := 0
+    previous := current
+    rounds := rounds + 1
+  liftIO (ensure s!"{label}: client observation settled across barriers" (stable >= 3))
+
+private def term5PairBarrier (label : String) (client serverConn : ConnectionHandle) :
+    IOAsync Unit := do
+  requestTurnAndBarrier label client
+  let _ ← captureDriver (ConnectionHandle.waitEstablished serverConn)
+  pure ()
+
+private partial def term5SettlePairQuiet (label : String)
+    (client serverConn : ConnectionHandle) : IOAsync Unit := do
+  let mut previousClient ← observationOf client
+  let mut previousServer ← observationOf serverConn
+  let mut stable := 0
+  let mut rounds := 0
+  while stable < 3 && rounds < 64 do
+    term5PairBarrier label client serverConn
+    let currentClient ← observationOf client
+    let currentServer ← observationOf serverConn
+    if currentClient == previousClient && currentServer == previousServer then
+      stable := stable + 1
+    else
+      stable := 0
+    previousClient := currentClient
+    previousServer := currentServer
+    rounds := rounds + 1
+  liftIO (ensure s!"{label}: pair observations settled across barriers" (stable >= 3))
+
+private def term5RunWithClientCleanup (hc : LeanIn.Runtime.HarnessClock)
+    (peer : LeanIn.Net.Udp.PinnedClient) (bridge : QuicDriver.Bridge.Context)
+    (client : ConnectionHandle) (body : IOAsync Unit) : IOAsync Unit := do
+  let failure ← try
+      body
+      pure (none : Option String)
+    catch error =>
+      pure (some (toString error))
+  let closeResult ← term5CaptureNet (LeanIn.Net.Udp.PinnedClient.close peer)
+  let shutdownResult ← captureDriver (ConnectionHandle.shutdown client)
+  liftIO (QuicDriver.Bridge.freeSession bridge)
+  let pending ← liftIO (LeanIn.Runtime.HarnessClock.pending hc)
+  match failure with
+  | some message => throw (.userError message)
+  | none =>
+      liftIO (do
+        match closeResult with
+        | .ok () => pure ()
+        | .error error =>
+            throw (IO.userError s!"TERM5 peer close failed: {term5NetErrorText error}")
+        ensureEq "TERM5 client shutdown resolves .ok ()"
+          (.ok () : Except DriverError Unit) shutdownResult
+        ensureEq "TERM5 no harness timers remain after custom-peer cleanup"
+          (0 : Nat) pending)
+
+private def term5MarkerSid (batch : TurnBatch) (tag : Quic.Bytes) (fin : Bool) :
+    Option Quic.StreamId :=
+  batch.events.findSome? fun event =>
+    match event with
+    | .streamData sid bytes eventFin =>
+        if bytes == tag && eventFin == fin then some sid else none
+    | _ => none
 
 /-! ## TERM1 — directional peer STOP_SENDING on bidi and unidirectional streams -/
 
@@ -1284,6 +1455,501 @@ private def term4Program : IOAsync Unit := do
         && !snapDBefore.closed))
   shutdownPair "TERM4" hc pair.client pair.serverConn pair.server
 
+/-! ## TERM5 — complete response data+FIN co-arriving with RESET_STREAM in one transition -/
+
+private def term5Program : IOAsync Unit := do
+  let hc ← liftIO LeanIn.Runtime.HarnessClock.new
+  let files ← liftIO readCredentials
+  pureHookControl hc files
+  -- Client-side receiver: a check-local loopback peer built on the real server Bridge
+  -- engine (the DRV10 peer pattern) coalesces STREAM(data, FIN) and RESET_STREAM for the
+  -- same stream into one datagram through engine loss retransmission.
+  let clock := LeanIn.Runtime.HarnessClock.clock hc
+  let responseA := "term5-client-A"
+  let responseB := "term5-client-B"
+  let responseC := "term5-client-C"
+  let partialD := "term5-partial-D"
+  let partialE := "term5-partial-E"
+  let resetA : Nat := 0x91
+  let resetB : Nat := 0x92
+  let resetC : Nat := 0x93
+  let resetD : Nat := 0x94
+  let resetE : Nat := 0x95
+  let sidARef ← liftIO (IO.mkRef (none : Option Quic.StreamId))
+  let sidBRef ← liftIO (IO.mkRef (none : Option Quic.StreamId))
+  let sidCRef ← liftIO (IO.mkRef (none : Option Quic.StreamId))
+  let sidDRef ← liftIO (IO.mkRef (none : Option Quic.StreamId))
+  let sidERef ← liftIO (IO.mkRef (none : Option Quic.StreamId))
+  let stageRef ← liftIO (IO.mkRef (999 : Nat))
+  let takeA1Ref ← liftIO (IO.mkRef (none : Option TakeDataResult))
+  let takeA2Ref ← liftIO (IO.mkRef (none : Option TakeDataResult))
+  let takeA3Ref ← liftIO (IO.mkRef (none : Option TakeDataResult))
+  let snapAPreRef ← liftIO (IO.mkRef (none : Option StreamSnapshot))
+  let snapAPostRef ← liftIO (IO.mkRef (none : Option StreamSnapshot))
+  let snapBPreRef ← liftIO (IO.mkRef (none : Option StreamSnapshot))
+  let snapBPostRef ← liftIO (IO.mkRef (none : Option StreamSnapshot))
+  let takeDRef ← liftIO (IO.mkRef (none : Option TakeDataResult))
+  let snapDPreRef ← liftIO (IO.mkRef (none : Option StreamSnapshot))
+  let snapEPreRef ← liftIO (IO.mkRef (none : Option StreamSnapshot))
+  let hook : LiveTurnHook := fun ctx _batch => do
+    if (← stageRef.get) == 1 then
+      match ← sidARef.get with
+      | some sid =>
+          match ← snapshotOf ctx sid with
+          | some snap =>
+              if snap.resetReceived == some resetA && snap.finReceived then
+                let first ← TurnContext.takeData ctx sid 64
+                let second ← TurnContext.takeData ctx sid 64
+                let third ← TurnContext.takeData ctx sid 64
+                let snapAfter ← snapshotOf ctx sid
+                snapAPreRef.set (some snap)
+                match snapAfter with
+                | some after => snapAPostRef.set (some after)
+                | none => pure ()
+                takeA1Ref.set (some first)
+                takeA2Ref.set (some second)
+                takeA3Ref.set (some third)
+                stageRef.set 2
+          | none => pure ()
+      | none => pure ()
+    else if (← stageRef.get) == 4 then
+      match ← sidDRef.get with
+      | some sid =>
+          match ← snapshotOf ctx sid with
+          | some snap =>
+              if snap.resetReceived == some resetD then
+                let result ← TurnContext.takeData ctx sid 64
+                snapDPreRef.set (some snap)
+                takeDRef.set (some result)
+                stageRef.set 5
+          | none => pure ()
+      | none => pure ()
+    else if (← stageRef.get) == 21 then
+      match ← sidBRef.get with
+      | some sid =>
+          match ← snapshotOf ctx sid with
+          | some snap =>
+              snapBPostRef.set (some snap)
+              stageRef.set 22
+          | none => pure ()
+      | none => pure ()
+    match ← sidBRef.get with
+    | some sid =>
+        if (← snapBPreRef.get).isNone then
+          match ← snapshotOf ctx sid with
+          | some snap =>
+              if snap.resetReceived == some resetB && snap.finReceived then
+                snapBPreRef.set (some snap)
+          | none => pure ()
+    | none => pure ()
+    match ← sidERef.get with
+    | some sid =>
+        if (← snapEPreRef.get).isNone then
+          match ← snapshotOf ctx sid with
+          | some snap =>
+              if snap.resetReceived == some resetE then
+                snapEPreRef.set (some snap)
+          | none => pure ()
+    | none => pure ()
+    pure (.ok ())
+  let peerClient ← term5LiftNet
+    (LeanIn.Net.Udp.PinnedClient.«open» (LeanIn.Runtime.loopback 0))
+  let peerAddr ← liftIO (LeanIn.Net.Udp.PinnedClient.localAddr peerClient)
+  liftIO (ensure "TERM5 peer bound on IPv4 loopback with nonzero port"
+    (addressIsLoopback peerAddr))
+  let peerBridge ← liftIO
+    (QuicDriver.Bridge.Context.new term5PeerServerEngineConfig (serverCredentials files))
+  let created ← liftIO (QuicDriver.Bridge.create peerBridge QuicCrypto.primitives)
+  let (peerInitState, peerInitActions) ← match created with
+    | .ok result => pure result
+    | .error error =>
+        let _ ← term5CaptureNet (LeanIn.Net.Udp.PinnedClient.close peerClient)
+        liftIO (QuicDriver.Bridge.freeSession peerBridge)
+        liftIO (throw (.userError s!"TERM5 peer Bridge.create refused: {reprStr error}"))
+  let config := clientConfig clock files peerAddr 2000
+  let clientStart ← captureDriver (Client.startWithOptions config { liveHook := some hook })
+  let client ← match clientStart with
+    | .ok handle => pure handle
+    | .error error =>
+        let _ ← term5CaptureNet (LeanIn.Net.Udp.PinnedClient.close peerClient)
+        liftIO (QuicDriver.Bridge.freeSession peerBridge)
+        liftIO (throw (.userError s!"TERM5 Client.startWithOptions refused: {reprStr error}"))
+  let clientAddr ← liftIO (ConnectionHandle.localAddr client)
+  term5RunWithClientCleanup hc peerClient peerBridge client do
+    term5SendPeerActions peerClient clientAddr peerInitActions
+    let (peerState0, consumed0) ← term5PeerHandshake peerClient clock peerBridge peerInitState 0 32
+    let _ ← mustDriver "TERM5 client waitEstablished" (ConnectionHandle.waitEstablished client)
+    term5SettleClientQuiet "TERM5 client handshake" client
+    let (peerState1, consumed1) ←
+      term5DrainPeerInbox client peerClient clock peerBridge peerState0 consumed0 32
+    let peerStateRef ← liftIO (IO.mkRef peerState1)
+    let consumedRef ← liftIO (IO.mkRef consumed1)
+    let peerStepRecv (now : Quic.Time) : IOAsync (List Quic.Connection.Engine.Action) := do
+      let (bytes, source) ← term5PeerRecv peerClient clock
+      let state ← liftIO peerStateRef.get
+      let (state', actions) ← term5PeerStep peerBridge state now (.receiveDatagram bytes)
+      liftIO (peerStateRef.set state')
+      liftIO (consumedRef.modify fun count => count + 1)
+      term5SendPeerActions peerClient source actions
+      pure actions
+    let peerEvent (now : Quic.Time) (event : Quic.Connection.Engine.Event) :
+        IOAsync (List Quic.Connection.Engine.Action) := do
+      let state ← liftIO peerStateRef.get
+      let (state', actions) ← term5PeerStep peerBridge state now event
+      liftIO (peerStateRef.set state')
+      pure actions
+    let openTriggerActions ← peerEvent 0 (.openStream .bidi)
+    let triggerSid ← match openTriggerActions.findSome? (fun action =>
+        match action with
+        | .streamAccepted sid => some sid
+        | _ => none) with
+      | some sid => pure sid
+      | none => throw (.userError "TERM5 peer trigger open emitted no streamAccepted")
+    let seedTarget (label : String) (handle : StreamHandle) : IOAsync Unit := do
+      let _ ← mustDriver s!"{label} seed write" (StreamHandle.write handle (bytesOf "r"))
+      let _ ← mustDriver s!"{label} seed flush" (StreamHandle.flush handle)
+      requestTurnAndBarrier label client
+      let actions ← peerStepRecv 0
+      let sends := actions.filter fun action =>
+        match action with
+        | .sendDatagram _ => true
+        | _ => false
+      liftIO (ensure s!"{label}: peer acknowledged seed stream frame" (sends.length == 1))
+    let openTarget (label : String) (sidRef : IO.Ref (Option Quic.StreamId)) :
+        IOAsync StreamHandle := do
+      let handle ← mustDriver s!"{label} open bidi" (ConnectionHandle.openStream client .bidi)
+      let sid := StreamHandle.streamId handle
+      liftIO (sidRef.set (some sid))
+      seedTarget label handle
+      pure handle
+    let pubA ← openTarget "TERM5 client A" sidARef
+    let pubB ← openTarget "TERM5 client B" sidBRef
+    let pubC ← openTarget "TERM5 client C" sidCRef
+    let pubD ← openTarget "TERM5 client D" sidDRef
+    let pubE ← openTarget "TERM5 client E" sidERef
+    term5SettleClientQuiet "TERM5 client seeds" client
+    let stateSeeds ← liftIO peerStateRef.get
+    let consumedSeeds ← liftIO consumedRef.get
+    let (stateDrained, consumedDrained) ←
+      term5DrainPeerInbox client peerClient clock peerBridge stateSeeds consumedSeeds 32
+    liftIO (do
+      peerStateRef.set stateDrained
+      consumedRef.set consumedDrained)
+    let sidA ← expectToken "TERM5 client A streamId" (← liftIO sidARef.get)
+    let sidB ← expectToken "TERM5 client B streamId" (← liftIO sidBRef.get)
+    let sidC ← expectToken "TERM5 client C streamId" (← liftIO sidCRef.get)
+    let sidD ← expectToken "TERM5 client D streamId" (← liftIO sidDRef.get)
+    let sidE ← expectToken "TERM5 client E streamId" (← liftIO sidERef.get)
+    let sendCoalesced (label : String) (sid : Quic.StreamId) (data : Quic.Bytes)
+        (fin : Bool) (code : Nat) (base : Nat) : IOAsync Unit := do
+      let ghostNow := base
+      let trigNow := base + 1_000_000_000
+      let ackNow := base + 1_001_000_000
+      let ack2Now := base + 1_050_000_000
+      let writeActions ← peerEvent ghostNow (.writeStream sid data fin)
+      let writeSends := writeActions.filter fun action =>
+        match action with
+        | .sendDatagram _ => true
+        | _ => false
+      liftIO (ensure s!"{label}: ghost STREAM action emitted one datagram"
+        (writeSends.length == 1))
+      let resetActions ← peerEvent ghostNow (.resetStream sid (varintOf code))
+      let resetSends := resetActions.filter fun action =>
+        match action with
+        | .sendDatagram _ => true
+        | _ => false
+      liftIO (ensure s!"{label}: ghost RESET action emitted one datagram"
+        (resetSends.length == 1))
+      let triggerActions ← peerEvent trigNow (.writeStream triggerSid (bytesOf "t") false)
+      term5SendPeerActions peerClient clientAddr triggerActions
+      let state1 ← liftIO peerStateRef.get
+      let (bytes1, source1) ← term5PeerRecv peerClient clock
+      let (state1', actions1) ← term5PeerStep peerBridge state1 ackNow (.receiveDatagram bytes1)
+      liftIO (peerStateRef.set state1')
+      liftIO (consumedRef.modify fun count => count + 1)
+      let coalesced := actions1.filterMap fun action =>
+        match action with
+        | .sendDatagram payload => some payload
+        | _ => none
+      liftIO (ensure s!"{label}: lost ghost frames coalesced into one datagram"
+        (coalesced.length == 1))
+      term5SendPeerActions peerClient source1 actions1
+      let state2 ← liftIO peerStateRef.get
+      let (bytes2, source2) ← term5PeerRecv peerClient clock
+      let (state2', actions2) ← term5PeerStep peerBridge state2 ack2Now (.receiveDatagram bytes2)
+      liftIO (peerStateRef.set state2')
+      liftIO (consumedRef.modify fun count => count + 1)
+      term5SendPeerActions peerClient source2 actions2
+      pure ()
+    -- Stream A: takeData delivers complete data+FIN, then reset once, then empty.
+    liftIO (stageRef.set 1)
+    sendCoalesced "TERM5 client A" sidA (bytesOf responseA) true resetA 0
+    let takeA1 ← expectToken "TERM5 client takeData A first" (← liftIO takeA1Ref.get)
+    let takeA2 ← expectToken "TERM5 client takeData A second" (← liftIO takeA2Ref.get)
+    let takeA3 ← expectToken "TERM5 client takeData A third" (← liftIO takeA3Ref.get)
+    let snapAPre ← expectToken "TERM5 client snapshot A before reads"
+      (← liftIO snapAPreRef.get)
+    let snapAPost ← expectToken "TERM5 client snapshot A after reads"
+      (← liftIO snapAPostRef.get)
+    let closedA ← liftIO (StreamHandle.closed pubA)
+    liftIO (do
+      expectTakeDataData "TERM5 client takeData delivers complete data+FIN before reset"
+        responseA true takeA1
+      expectTakeDataEq "TERM5 client takeData then returns reset code once"
+        (.reset resetA) takeA2
+      expectTakeDataEq "TERM5 client takeData after reset returns .empty" .empty takeA3
+      ensureEq "TERM5 client snapshot A records resetReceived" (some resetA : Option Nat)
+        snapAPre.resetReceived
+      ensure "TERM5 client snapshot A before reads records finReceived, undelivered FIN and buffered response"
+        (snapAPre.finReceived && !snapAPre.finDelivered
+          && snapAPre.recvAvailable == responseA.length && !snapAPre.closed)
+      ensure "TERM5 client snapshot A after reads records FIN delivered and zero recvAvailable"
+        (snapAPost.finReceived && snapAPost.finDelivered
+          && snapAPost.recvAvailable == 0 && !snapAPost.closed)
+      ensureEq "TERM5 client handle A reports closed == false after peer reset"
+        false closedA)
+    -- Stream B: public StreamHandle.read chunks reach data+FIN then sticky reset.
+    sendCoalesced "TERM5 client B" sidB (bytesOf responseB) true resetB 2_000_000_000
+    let chunksB ← readChunksUntilFin "TERM5 client read B" pubB 5
+    liftIO (validateChunks "TERM5 client StreamHandle.read B" (bytesOf responseB) chunksB)
+    let readBReset1 ← captureDriver (StreamHandle.read pubB 8)
+    let readBReset2 ← captureDriver (StreamHandle.read pubB 8)
+    let snapBPre ← expectToken "TERM5 client snapshot B before reads"
+      (← liftIO snapBPreRef.get)
+    liftIO (do
+      ensureEq "TERM5 client StreamHandle.read returns sticky reset after complete response"
+        (.ok (.reset resetB) : Except DriverError ReadResult) readBReset1
+      ensureEq "TERM5 client StreamHandle.read repeats the reset"
+        (.ok (.reset resetB) : Except DriverError ReadResult) readBReset2
+      ensureEq "TERM5 client snapshot B records resetReceived" (some resetB : Option Nat)
+        snapBPre.resetReceived
+      ensure "TERM5 client snapshot B before reads records complete buffered response"
+        (snapBPre.finReceived && !snapBPre.finDelivered
+          && snapBPre.recvAvailable == responseB.length && !snapBPre.closed))
+    liftIO (stageRef.set 21)
+    let _ ← awaitCondition 24 (liveBarrier "TERM5 client snapshot B post" client)
+      (do pure ((← liftIO snapBPostRef.get).isSome))
+    let snapBPost ← expectToken "TERM5 client snapshot B after reads"
+      (← liftIO snapBPostRef.get)
+    let closedB ← liftIO (StreamHandle.closed pubB)
+    liftIO (do
+      ensure "TERM5 client snapshot B after reads records FIN delivered and zero recvAvailable"
+        (snapBPost.finReceived && snapBPost.finDelivered
+          && snapBPost.recvAvailable == 0 && !snapBPost.closed)
+      ensureEq "TERM5 client handle B reports closed == false after peer reset"
+        false closedB)
+    -- Stream C: parked StreamHandle.read delivers data+FIN before reset.
+    let readCDone ← liftIO (IO.mkRef (none : Option (Except DriverError ReadResult)))
+    let readCTask ← spawnAsync (do
+      let result ← captureDriver (StreamHandle.read pubC (responseC.length + 8))
+      liftIO (readCDone.set (some result)))
+    for _ in List.range 2 do
+      requestTurnAndBarrier "TERM5 client parked C" client
+    let parkedCPre ← liftIO readCDone.get
+    liftIO (ensureEq "TERM5 parked read C stays parked before coalesced response"
+      (none : Option (Except DriverError ReadResult)) parkedCPre)
+    sendCoalesced "TERM5 client C" sidC (bytesOf responseC) true resetC 4_000_000_000
+    let readCRes ← awaitRefValue "TERM5 client parked read C" 24
+      (liveBarrier "TERM5 client parked C await" client) readCDone
+    let _ ← awaitAsync readCTask
+    let firstC ← match readCRes with
+      | .ok (.data bytes fin) => pure (bytes, fin)
+      | other => throw (.userError
+          s!"TERM5 parked StreamHandle.read C expected response data+FIN, observed {reprStr other}")
+    liftIO (do
+      ensureEq "TERM5 parked read C delivers exact response bytes" (bytesOf responseC) firstC.1
+      ensureEq "TERM5 parked read C carries FIN" true firstC.2)
+    let readCReset1 ← captureDriver (StreamHandle.read pubC 8)
+    let readCReset2 ← captureDriver (StreamHandle.read pubC 8)
+    let closedC ← liftIO (StreamHandle.closed pubC)
+    liftIO (do
+      ensureEq "TERM5 parked stream C next read returns reset code"
+        (.ok (.reset resetC) : Except DriverError ReadResult) readCReset1
+      ensureEq "TERM5 parked stream C repeats reset code"
+        (.ok (.reset resetC) : Except DriverError ReadResult) readCReset2
+      ensureEq "TERM5 client handle C reports closed == false after peer reset"
+        false closedC)
+    -- Stream D: partial data without FIN co-arriving with reset returns reset directly.
+    liftIO (stageRef.set 4)
+    sendCoalesced "TERM5 client D" sidD (bytesOf partialD) false resetD 6_000_000_000
+    let takeD ← expectToken "TERM5 client takeData D" (← liftIO takeDRef.get)
+    let snapDPre ← expectToken "TERM5 client snapshot D" (← liftIO snapDPreRef.get)
+    let closedD ← liftIO (StreamHandle.closed pubD)
+    liftIO (do
+      expectTakeDataEq
+        "TERM5 partial data without FIN co-arriving with reset returns reset directly"
+        (.reset resetD) takeD
+      ensureEq "TERM5 client snapshot D records resetReceived" (some resetD : Option Nat)
+        snapDPre.resetReceived
+      ensure "TERM5 client snapshot D records partial discard, zero recvAvailable and open handle"
+        (!snapDPre.finReceived && snapDPre.recvAvailable == 0 && !snapDPre.closed)
+      ensureEq "TERM5 client handle D reports closed == false after peer reset"
+        false closedD)
+    -- Stream E: partial data without FIN co-arriving with reset is discarded for public reads.
+    sendCoalesced "TERM5 client E" sidE (bytesOf partialE) false resetE 8_000_000_000
+    let snapEPre ← expectToken "TERM5 client snapshot E" (← liftIO snapEPreRef.get)
+    let readEReset1 ← captureDriver (StreamHandle.read pubE 8)
+    let readEReset2 ← captureDriver (StreamHandle.read pubE 8)
+    liftIO (do
+      ensureEq "TERM5 partial data without FIN co-arriving with reset read returns reset directly"
+        (.ok (.reset resetE) : Except DriverError ReadResult) readEReset1
+      ensureEq "TERM5 partial control read repeats reset code"
+        (.ok (.reset resetE) : Except DriverError ReadResult) readEReset2
+      ensureEq "TERM5 client snapshot E records resetReceived" (some resetE : Option Nat)
+        snapEPre.resetReceived
+      ensure "TERM5 client snapshot E records partial discard and zero recvAvailable"
+        (!snapEPre.finReceived && snapEPre.recvAvailable == 0 && !snapEPre.closed))
+  -- Symmetric server-side receiver: the real client deterministic step records ghost
+  -- STREAM and RESET packets, and a later acknowledged trigger packet loss-retransmits both
+  -- coalesced into one datagram that the real server loop receives and mirrors.
+  let responseS := "term5-server-response"
+  let partialS := "term5-server-partial"
+  let resetS1 : Nat := 0xB1
+  let resetS2 : Nat := 0xB2
+  let tagDataFin := bytesOf "term5-arm-datafin"
+  let tagPartial := bytesOf "term5-arm-partial"
+  let hook : TurnHook := fun batch =>
+    match term5MarkerSid batch tagDataFin true with
+    | some sid =>
+        { actions := [.write sid (bytesOf responseS) true true, .resetStream sid resetS1] }
+    | none =>
+        match term5MarkerSid batch tagPartial false with
+        | some sid =>
+            { actions := [.write sid (bytesOf partialS) false true, .resetStream sid resetS2] }
+        | none => { actions := [] }
+  let pair ← establishLivePair hc files 2000 { hook := some hook }
+  settleEstablished pair.client pair.serverConn
+  let clientS1 ← mustDriver "TERM5 server stream 1 open"
+    (ConnectionHandle.openStream pair.client .bidi)
+  let sid1 := StreamHandle.streamId clientS1
+  let _ ← mustDriver "TERM5 server stream 1 seed write"
+    (StreamHandle.write clientS1 (bytesOf "r"))
+  let _ ← mustDriver "TERM5 server stream 1 seed flush" (StreamHandle.flush clientS1)
+  let serverS1 ← mustDriver "TERM5 server stream 1 accept"
+    (ConnectionHandle.acceptStream pair.serverConn)
+  let seed1 ← mustDriver "TERM5 server stream 1 seed read" (StreamHandle.read serverS1 8)
+  liftIO (ensureEq "TERM5 server stream 1 seed read exact"
+    (.data (bytesOf "r") false) seed1)
+  let triggerHandle ← mustDriver "TERM5 server trigger open"
+    (ConnectionHandle.openStream pair.client .bidi)
+  let _ ← mustDriver "TERM5 server trigger seed write"
+    (StreamHandle.write triggerHandle (bytesOf "t"))
+  let _ ← mustDriver "TERM5 server trigger seed flush" (StreamHandle.flush triggerHandle)
+  let serverTrigger ← mustDriver "TERM5 server trigger accept"
+    (ConnectionHandle.acceptStream pair.serverConn)
+  let triggerSeed ← mustDriver "TERM5 server trigger seed read"
+    (StreamHandle.read serverTrigger 8)
+  liftIO (ensureEq "TERM5 server trigger seed read exact"
+    (.data (bytesOf "t") false) triggerSeed)
+  term5SettlePairQuiet "TERM5 server phase stream 1" pair.client pair.serverConn
+  let beforeStep1 ← observationOf pair.client
+  let dryOut1 ← mustDriver "TERM5 server dry ghost step 1"
+    (ConnectionHandle.step pair.client 0 [.streamData sid1 tagDataFin true])
+  let afterStep1 ← observationOf pair.client
+  liftIO (do
+    ensureEq "TERM5 dry ghost step 1 applied write and reset actions"
+      (2 : Nat) dryOut1.applied.length
+    ensureEq "TERM5 dry ghost step 1 sends no datagram on the wire"
+      beforeStep1.datagramsSent afterStep1.datagramsSent
+    ensureEq "TERM5 dry ghost step 1 leaves bytesSent unchanged"
+      beforeStep1.bytesSent afterStep1.bytesSent)
+  let _ ← mustDriver "TERM5 clock arm 1" (ConnectionHandle.requestTurnAt pair.client 1_000_000)
+  mailboxBarrier pair.client
+  mailboxBarrier pair.client
+  let moved1 ← liftIO (LeanIn.Runtime.HarnessClock.advance hc)
+  let now1 ← liftIO (LeanIn.Runtime.HarnessClock.now hc)
+  liftIO (do
+    ensure "TERM5 clock arm 1 advanced the harness clock" moved1
+    ensureEq "TERM5 harness clock advanced to the 1ms marker" (1_000_000 : Nat) now1)
+  let _ ← mustDriver "TERM5 server trigger 1 write" (StreamHandle.write triggerHandle (bytesOf "t"))
+  let _ ← mustDriver "TERM5 server trigger 1 flush" (StreamHandle.flush triggerHandle)
+  let stopped1 ← awaitCondition 24
+    (term5PairBarrier "TERM5 server wait 1" pair.client pair.serverConn) (do
+    let obs ← observationOf pair.client
+    pure (obs.datagramsSent ≥ afterStep1.datagramsSent + 2))
+  liftIO (ensure "TERM5 client emitted the coalesced retransmission after the trigger ACK"
+    stopped1)
+  let srvRead1 ← captureDriver (StreamHandle.read serverS1 (responseS.length + 8))
+  let firstServer ← match srvRead1 with
+    | .ok (.data bytes fin) => pure (bytes, fin)
+    | other => throw (.userError
+        s!"TERM5 server read stream 1 expected coalesced response data+FIN, observed {reprStr other}")
+  liftIO (do
+    ensureEq "TERM5 server stream 1 read exact coalesced response bytes"
+      (bytesOf responseS) firstServer.1
+    ensureEq "TERM5 server stream 1 read response FIN" true firstServer.2)
+  let srvReset11 ← captureDriver (StreamHandle.read serverS1 8)
+  let srvReset12 ← captureDriver (StreamHandle.read serverS1 8)
+  let closedS1 ← liftIO (StreamHandle.closed serverS1)
+  liftIO (do
+    ensureEq "TERM5 server stream 1 next read returns sticky reset after complete response"
+      (.ok (.reset resetS1) : Except DriverError ReadResult) srvReset11
+    ensureEq "TERM5 server stream 1 read repeats reset code"
+      (.ok (.reset resetS1) : Except DriverError ReadResult) srvReset12
+    ensureEq "TERM5 server stream 1 handle reports closed == false after peer reset"
+      false closedS1)
+  term5SettlePairQuiet "TERM5 server phase settle 1" pair.client pair.serverConn
+  let clientS2 ← mustDriver "TERM5 server stream 2 open"
+    (ConnectionHandle.openStream pair.client .bidi)
+  let sid2 := StreamHandle.streamId clientS2
+  let _ ← mustDriver "TERM5 server stream 2 seed write"
+    (StreamHandle.write clientS2 (bytesOf "r"))
+  let _ ← mustDriver "TERM5 server stream 2 seed flush" (StreamHandle.flush clientS2)
+  let serverS2 ← mustDriver "TERM5 server stream 2 accept"
+    (ConnectionHandle.acceptStream pair.serverConn)
+  let seed2 ← mustDriver "TERM5 server stream 2 seed read" (StreamHandle.read serverS2 8)
+  liftIO (ensureEq "TERM5 server stream 2 seed read exact"
+    (.data (bytesOf "r") false) seed2)
+  term5SettlePairQuiet "TERM5 server phase stream 2" pair.client pair.serverConn
+  let now2 ← liftIO (LeanIn.Runtime.HarnessClock.now hc)
+  let beforeStep2 ← observationOf pair.client
+  let dryOut2 ← mustDriver "TERM5 server dry ghost step 2"
+    (ConnectionHandle.step pair.client now2 [.streamData sid2 tagPartial false])
+  let afterStep2 ← observationOf pair.client
+  liftIO (do
+    ensureEq "TERM5 dry ghost step 2 applied write and reset actions"
+      (2 : Nat) dryOut2.applied.length
+    ensureEq "TERM5 dry ghost step 2 sends no datagram on the wire"
+      beforeStep2.datagramsSent afterStep2.datagramsSent
+    ensureEq "TERM5 dry ghost step 2 leaves bytesSent unchanged"
+      beforeStep2.bytesSent afterStep2.bytesSent)
+  let deadline2 := now2 + 2_000_000
+  let _ ← mustDriver "TERM5 clock arm 2"
+    (ConnectionHandle.requestTurnAt pair.client deadline2)
+  mailboxBarrier pair.client
+  mailboxBarrier pair.client
+  let moved2 ← liftIO (LeanIn.Runtime.HarnessClock.advance hc)
+  let now3 ← liftIO (LeanIn.Runtime.HarnessClock.now hc)
+  liftIO (do
+    ensure "TERM5 clock arm 2 advanced the harness clock" moved2
+    ensureEq "TERM5 harness clock advanced to the second marker" deadline2 now3)
+  let _ ← mustDriver "TERM5 server trigger 2 write" (StreamHandle.write triggerHandle (bytesOf "u"))
+  let _ ← mustDriver "TERM5 server trigger 2 flush" (StreamHandle.flush triggerHandle)
+  let stopped2 ← awaitCondition 24
+    (term5PairBarrier "TERM5 server wait 2" pair.client pair.serverConn) (do
+    let obs ← observationOf pair.client
+    pure (obs.datagramsSent ≥ afterStep2.datagramsSent + 2))
+  liftIO (ensure "TERM5 client emitted the partial coalesced retransmission after the trigger ACK"
+    stopped2)
+  let srvRead2 ← captureDriver (StreamHandle.read serverS2 8)
+  let srvRead2Again ← captureDriver (StreamHandle.read serverS2 8)
+  let closedS2 ← liftIO (StreamHandle.closed serverS2)
+  let clientObsEnd ← observationOf pair.client
+  let serverObsEnd ← observationOf pair.serverConn
+  liftIO (do
+    ensureEq
+      "TERM5 server partial data without FIN co-arriving with reset returns reset directly"
+      (.ok (.reset resetS2) : Except DriverError ReadResult) srvRead2
+    ensureEq "TERM5 server partial control read repeats reset code"
+      (.ok (.reset resetS2) : Except DriverError ReadResult) srvRead2Again
+    ensureEq "TERM5 server stream 2 handle reports closed == false after peer reset"
+      false closedS2
+    ensureEq "TERM5 client connection remains established after peer resets"
+      Quic.Connection.Engine.Status.established clientObsEnd.status
+    ensureEq "TERM5 server connection remains established after peer resets"
+      Quic.Connection.Engine.Status.established serverObsEnd.status)
+  shutdownPair "TERM5 server phase" hc pair.client pair.serverConn pair.server
+
 def group : CheckGroup :=
   { name := "contract/drv-term1"
     cases := []
@@ -1295,7 +1961,9 @@ def group : CheckGroup :=
         checkIO "TERM3 complete response data+FIN precedes peer RESET_STREAM while partial unread data without FIN is discarded"
           (runScenario "TERM3" term3Program),
         checkIO "TERM4 local close precedence, send-side independence, directional readView response and no .stopped terminal"
-          (runScenario "TERM4" term4Program) ] }
+          (runScenario "TERM4" term4Program),
+        checkIO "TERM5 complete response data+FIN co-arriving with RESET_STREAM in one transition precedes the reset terminal with partial-discard control"
+          (runScenario "TERM5" term5Program) ] }
 
 end TerminalSemantics
 end Contracts

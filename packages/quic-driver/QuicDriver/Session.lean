@@ -678,12 +678,14 @@ private def hasOverflow (control : ClientControl) : IO Bool :=
 private def stoppingFlag (control : ClientControl) : IO Bool := isStopped control
 
 private def syncClientStreamMirrorsIO (control : ClientControl)
-    (driver : LeaninQuic.DriverState Bridge.Trace) (skipSids : List Quic.StreamId) :
+    (driver : LeaninQuic.DriverState Bridge.Trace) (skipSids : List Quic.StreamId)
+    (prescanned : List (Quic.StreamId × Quic.Bytes) := []) :
     IO Unit := do
   let impl := toImpl control
   let locals ← impl.core.atomically do
     let st ← get
     let streams := st.streams.syncMirrorsFromEngine driver.state skipSids
+    let streams := streams.seedCompleteMirrors prescanned
     set { st with streams := streams }
     pure streams.locals
   for (sid, streamLocal) in locals do
@@ -691,6 +693,10 @@ private def syncClientStreamMirrorsIO (control : ClientControl)
       match StreamCore.engineRecvMirror driver.state sid with
       | some (unread, completeFin) => streamLocal.syncRecv unread completeFin
       | none => pure ()
+  for (sid, unread) in prescanned do
+    match locals.find? (fun item => item.1 == sid) with
+    | some (_, streamLocal) => streamLocal.seedCompleteResponse unread
+    | none => pure ()
 
 private def applyClientSignalsIO (control : ClientControl) (signals : StreamSignals) :
     IO Unit := do
@@ -818,7 +824,8 @@ private def retireWakeOnce (control : ClientControl) : IO Unit := do
 counters, queue any coalesced datagram payloads, apply stream signals, fail waiters on close,
 publish the observation, and perform terminal close cleanup. -/
 private def finishClientEffectsIO (control : ClientControl)
-    (driver : LeaninQuic.DriverState Bridge.Trace) (processed : ProcessedActions) :
+    (driver : LeaninQuic.DriverState Bridge.Trace) (processed : ProcessedActions)
+    (prescanned : List (Quic.StreamId × Quic.Bytes) := []) :
     IO (Counters × StreamSignals) := do
   let impl := toImpl control
   impl.core.atomically do
@@ -826,7 +833,7 @@ private def finishClientEffectsIO (control : ClientControl)
       driver := driver
       counters := processed.counters
       pendingDatagrams := st.pendingDatagrams ++ processed.datagrams }
-  syncClientStreamMirrorsIO control driver (processed.signals.resets.map Prod.fst)
+  syncClientStreamMirrorsIO control driver (processed.signals.resets.map Prod.fst) prescanned
   applyClientSignalsIO control processed.signals
   if processed.closed?.isSome || driver.state.status == .closed then
     let cause := connectionCloseError processed.closed? driver.state.closeInfo
@@ -839,7 +846,8 @@ private def finishClientEffectsIO (control : ClientControl)
 
 private def applyClientEffects (control : ClientControl)
     (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
-    (actions : List Quic.Connection.Engine.Action) (policy : SendPolicy) :
+    (actions : List Quic.Connection.Engine.Action) (policy : SendPolicy)
+    (prescanned : List (Quic.StreamId × Quic.Bytes) := []) :
     LeanIn.Task.EAsync DriverError (Counters × StreamSignals) := do
   let impl := toImpl control
   let processed ←
@@ -847,7 +855,7 @@ private def applyClientEffects (control : ClientControl)
     | .eager => processActions impl.endpoint driver counters actions
     | .queue => pure (collectQueuedActions counters actions)
     | .dry => processActionsDry impl.endpoint driver counters actions
-  liftIO (finishClientEffectsIO control driver processed)
+  liftIO (finishClientEffectsIO control driver processed prescanned)
 
 /-- Apply one transition's actions synchronously on the owner lane with datagrams queued for
 the turn's coalesced emission pass. Used by live `TurnContext` operations (`IO` result). -/
@@ -1127,6 +1135,7 @@ private def processPacketEngine (control : ClientControl) (now : Quic.Time)
       bytesReceived := st.counters.bytesReceived + bytes.length }
     set { st with counters := c }
     pure (st.driver, c))
+  let prescanned := StreamCore.preScanCompleteResponses impl.crypto driver.state bytes
   match ← liftIO (Bridge.step impl.bridge impl.crypto now driver.state (.receiveDatagram bytes)) with
   | .error error =>
       match error with
@@ -1134,7 +1143,7 @@ private def processPacketEngine (control : ClientControl) (now : Quic.Time)
       | _ => throw error
   | .ok (state', actions) =>
       let driver' := driverOf state' driver.peerAddr actions
-      let (_, signals) ← applyClientEffects control driver' counters actions policy
+      let (_, signals) ← applyClientEffects control driver' counters actions policy prescanned
       liftIO (if toCurrent then recordSignalsCurrent control signals
               else recordSignalsPending control signals)
 

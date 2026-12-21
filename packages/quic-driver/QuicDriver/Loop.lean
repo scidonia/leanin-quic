@@ -812,7 +812,8 @@ private def ServerControl.streamSendTerminal (control : ServerControl) (connId :
     | some (_, entry) => pure (entry.streams.sendTerminal? sid)
 
 private def ServerControl.syncRecvMirrors {S : Type} (control : ServerControl)
-    (connId : Nat) (engine : Quic.Connection.Engine.State S) (skipSids : List Quic.StreamId) :
+    (connId : Nat) (engine : Quic.Connection.Engine.State S) (skipSids : List Quic.StreamId)
+    (prescanned : List (Quic.StreamId × Quic.Bytes) := []) :
     IO (List (Quic.StreamId × StreamLocal)) :=
   control.state.atomically do
     let state ← get
@@ -820,6 +821,7 @@ private def ServerControl.syncRecvMirrors {S : Type} (control : ServerControl)
     | none => pure []
     | some (_, entry) =>
         let streams := entry.streams.syncMirrorsFromEngine engine skipSids
+        let streams := streams.seedCompleteMirrors prescanned
         set { state with
           connections := updateServerStreams connId (fun _ => streams) state.connections }
         pure streams.locals
@@ -1102,21 +1104,27 @@ private def applyServerSignals (rt : ServerLoopRuntime) (connId : Nat)
     | none => pure ()
 
 private def syncServerMirrors (rt : ServerLoopRuntime) (connId : Nat)
-    (driver : LeaninQuic.DriverState Bridge.Trace) (signals : StreamSignals) : IO Unit := do
+    (driver : LeaninQuic.DriverState Bridge.Trace) (signals : StreamSignals)
+    (prescanned : List (Quic.StreamId × Quic.Bytes) := []) : IO Unit := do
   let skipSids := signals.resets.map Prod.fst
-  let locals ← rt.control.syncRecvMirrors connId driver.state skipSids
+  let locals ← rt.control.syncRecvMirrors connId driver.state skipSids prescanned
   for (sid, streamLocal) in locals do
     if !skipSids.contains sid then
       match StreamCore.engineRecvMirror driver.state sid with
       | some (unread, completeFin) => streamLocal.syncRecv unread completeFin
       | none => pure ()
+  for (sid, unread) in prescanned do
+    match locals.find? (fun item => item.1 == sid) with
+    | some (_, streamLocal) => streamLocal.seedCompleteResponse unread
+    | none => pure ()
 
 private def applyServerEffects (rt : ServerLoopRuntime) (connId : Nat)
     (driver : LeaninQuic.DriverState Bridge.Trace)
-    (counters : Counters) (actions : List Quic.Connection.Engine.Action) :
+    (counters : Counters) (actions : List Quic.Connection.Engine.Action)
+    (prescanned : List (Quic.StreamId × Quic.Bytes) := []) :
     LeanIn.Task.EAsync DriverError (Counters × StreamSignals) := do
   let processed ← processActions rt.endpoint driver counters actions
-  liftIO (syncServerMirrors rt connId driver processed.signals)
+  liftIO (syncServerMirrors rt connId driver processed.signals prescanned)
   applyServerSignals rt connId processed.signals
   if processed.closed?.isSome || driver.state.status == .closed then
     let cause := connectionCloseError processed.closed? driver.state.closeInfo
@@ -1904,6 +1912,8 @@ private partial def handleServerDatagram (rt : ServerLoopRuntime)
             let counters := { conn.counters with
               datagramsReceived := conn.counters.datagramsReceived + 1
               bytesReceived := conn.counters.bytesReceived + bytes.length }
+            let prescanned :=
+              StreamCore.preScanCompleteResponses rt.crypto conn.driver.state bytes
             match ← liftIO (Bridge.step conn.bridge rt.crypto now conn.driver.state
                 (.receiveDatagram bytes)) with
             | .error error =>
@@ -1919,7 +1929,7 @@ private partial def handleServerDatagram (rt : ServerLoopRuntime)
             | .ok (state', actions) =>
                 let driver' := driverOf state' conn.driver.peerAddr actions
                 let (counters', _) ←
-                  applyServerEffects rt conn.id driver' counters actions
+                  applyServerEffects rt conn.id driver' counters actions prescanned
                 pure (replaceServerConn
                   { conn with driver := driver', counters := counters' } connections, nextId)
   | .newConnection dcid _scid =>
@@ -1957,7 +1967,8 @@ private partial def handleServerDatagram (rt : ServerLoopRuntime)
               else
                 liftIO (rt.control.registerConnection connId
                   (observationOf driver' processed.counters))
-                liftIO (syncServerMirrors rt connId driver' processed.signals)
+                liftIO (syncServerMirrors rt connId driver' processed.signals
+                  (StreamCore.preScanCompleteResponses rt.crypto state0 bytes))
                 applyServerSignals rt connId processed.signals
                 publishServerObservation rt connId driver' processed.counters
                 if processed.closed?.isSome then

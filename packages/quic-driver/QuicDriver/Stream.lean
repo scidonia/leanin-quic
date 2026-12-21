@@ -445,6 +445,17 @@ def seedRecv (streamLocal : StreamLocal) (unread : Quic.Bytes) (completeFin : Bo
           recvUnread := unread
           recvFin := completeFin && !st.finDelivered }
 
+/-- Record a complete FIN-bearing response before a terminal transition whose engine receive
+state no longer carries those bytes, leaving terminal or already-delivered handles untouched. -/
+def seedCompleteResponse (streamLocal : StreamLocal) (unread : Quic.Bytes) : IO Unit :=
+  (toImpl streamLocal).storage.atomically do
+    let st ← get
+    if st.localClosed || st.peerReset.isSome || st.connectionClosed || st.idleTimedOut
+        || st.finDelivered then
+      pure ()
+    else
+      set { st with recvUnread := unread, recvFin := true }
+
 /-- Consume a bounded prefix of a preserved complete response from the receive mirror. -/
 def takeMirror (streamLocal : StreamLocal) (maxBytes : Nat) :
     IO (Option (Quic.Bytes × Bool)) :=
@@ -767,6 +778,150 @@ def StreamSideState.syncMirrorsFromEngine {S : Type} (streams : StreamSideState)
         | some (unread, completeFin) => current.setMirror entry.id unread completeFin
         | none => current)
     streams
+
+/-- Seed complete FIN-bearing responses scanned from a received datagram into the side mirror. -/
+def StreamSideState.seedCompleteMirrors (streams : StreamSideState)
+    (complete : List (Quic.StreamId × Quic.Bytes)) : StreamSideState :=
+  complete.foldl (fun current (sid, unread) => current.setMirror sid unread true) streams
+
+/-- Receive reassembly accumulated for one stream while scanning a received datagram. -/
+private structure PreScanStream where
+  recv : Quic.RecvData
+  readOffset : Nat
+  finSeen : Bool
+  finDelivered : Bool
+
+private structure PreScanState where
+  streams : List (Quic.StreamId × PreScanStream) := []
+  resetSids : List Quic.StreamId := []
+  touched : List Quic.StreamId := []
+  closed : Bool := false
+
+private def preScanInitial (table : Quic.Connection.Engine.StreamTable)
+    (sid : Quic.StreamId) : Option PreScanStream :=
+  match table.entries.find? (fun entry => entry.id == sid) with
+  | some entry =>
+      if entry.recv.stream.state == .reset then
+        none
+      else
+        some
+          { recv := entry.recv
+            readOffset := entry.readOffset
+            finSeen := entry.finSeen
+            finDelivered := entry.finDelivered }
+  | none =>
+      some
+        { recv := Quic.RecvData.initial (2 ^ 62)
+          readOffset := 0
+          finSeen := false
+          finDelivered := false }
+
+private def preScanPut (streams : List (Quic.StreamId × PreScanStream))
+    (sid : Quic.StreamId) (entry : PreScanStream) :
+    List (Quic.StreamId × PreScanStream) :=
+  if streams.any (fun item => item.1 == sid) then
+    streams.map (fun item => if item.1 == sid then (sid, entry) else item)
+  else
+    streams ++ [(sid, entry)]
+
+private def preScanFrame (table : Quic.Connection.Engine.StreamTable)
+    (frame : Quic.Frame) (acc : PreScanState) : PreScanState :=
+  match frame with
+  | .connectionClose _ _ _ | .connectionCloseApp _ _ =>
+      { acc with closed := true }
+  | .resetStream streamId _ _ =>
+      let sid : Quic.StreamId := ⟨streamId.value, streamId.isLt⟩
+      { acc with
+          resetSids :=
+            if acc.resetSids.contains sid then acc.resetSids else acc.resetSids ++ [sid] }
+  | .stream streamId offset fin data =>
+      let sid : Quic.StreamId := ⟨streamId.value, streamId.isLt⟩
+      if acc.resetSids.contains sid then
+        acc
+      else
+        let current? :=
+          match acc.streams.find? (fun item => item.1 == sid) with
+          | some item => some item.2
+          | none => preScanInitial table sid
+        match current? with
+        | none => acc
+        | some current =>
+            match Quic.RecvData.receiveData current.recv offset.value data fin with
+            | .error _ => acc
+            | .ok recv' =>
+                let updated : PreScanStream :=
+                  { current with
+                      recv := recv'
+                      finSeen := current.finSeen || fin }
+                { acc with
+                    streams := preScanPut acc.streams sid updated
+                    touched :=
+                      if acc.touched.contains sid then acc.touched else acc.touched ++ [sid] }
+  | _ => acc
+
+private partial def preScanDecodeIter {S : Type} (prim : Quic.CryptoPrimitives)
+    (state : Quic.Connection.Engine.State S) (fuel : Nat) (remaining : Quic.Bytes)
+    (acc : List Quic.Connection.Engine.DecodedPacket) :
+    List Quic.Connection.Engine.DecodedPacket :=
+  match fuel with
+  | 0 => acc
+  | fuel + 1 =>
+      match remaining with
+      | [] => acc
+      | _ =>
+          match Quic.Connection.Engine.decodeFirstPacket prim state remaining with
+          | .error _ => acc
+          | .ok (pkt, rest) =>
+              let acc' := acc ++ [pkt]
+              if rest.length >= remaining.length then acc'
+              else preScanDecodeIter prim state fuel rest acc'
+
+private def preScanPackets {S : Type} (prim : Quic.CryptoPrimitives)
+    (state : Quic.Connection.Engine.State S) (bytes : Quic.Bytes) :
+    List Quic.Connection.Engine.DecodedPacket :=
+  if !(state.status == .handshaking || state.status == .established) then
+    []
+  else if bytes.length < 1200 then
+    match Quic.Connection.Engine.decodeDatagram prim state bytes with
+    | .error _ => []
+    | .ok packets =>
+        if packets.any (fun pkt => pkt.space == .initial) then [] else packets
+  else
+    match Quic.Connection.Engine.decodeDatagram prim state bytes with
+    | .ok packets => packets
+    | .error _ => preScanDecodeIter prim state (bytes.length + 1) bytes []
+
+/-- Scan the STREAM frames of a received datagram against the pre-transition engine receive
+state and return each touched stream whose in-order unread bytes now reach FIN. This preserves a
+complete response even when the same engine transition applies RESET_STREAM or connection close
+and discards the engine's buffered receive segments. -/
+def preScanCompleteResponses {S : Type} (prim : Quic.CryptoPrimitives)
+    (state : Quic.Connection.Engine.State S) (bytes : Quic.Bytes) :
+    List (Quic.StreamId × Quic.Bytes) :=
+  let packets := preScanPackets prim state bytes
+  let scanned := packets.foldl
+    (fun (acc : PreScanState) (pkt : Quic.Connection.Engine.DecodedPacket) =>
+      if acc.closed then
+        acc
+      else
+        pkt.frames.foldl
+          (fun (inner : PreScanState) (frame : Quic.Frame) =>
+            if inner.closed then inner else preScanFrame state.streams frame inner)
+          acc)
+    ({ } : PreScanState)
+  scanned.touched.filterMap fun sid =>
+    match scanned.streams.find? (fun item => item.1 == sid) with
+    | none => none
+    | some (_, current) =>
+        let unread :=
+          (Quic.Connection.Engine.StreamTable.contiguousBytes current.recv).drop
+            current.readOffset
+        let reachesFin :=
+          current.finSeen && !current.finDelivered &&
+            match current.recv.stream.finalSize with
+            | some finalSize => decide (finalSize ≤ current.readOffset + unread.length)
+            | none => false
+        if reachesFin then some (sid, unread) else none
 
 def StreamSideState.appendCode (entries : List (Quic.StreamId × Nat))
     (sid : Quic.StreamId) (code : Nat) : List (Quic.StreamId × Nat) :=
