@@ -1030,178 +1030,97 @@ at `.lake/packages/leanin/leanin-core` with no explicit `leanin-core` require; f
 provisioning runs `lake build` and never `lake update`, which would regenerate the
 cross-package path. The LeanIn pin is `v0.29.0`.
 
+## Milestone 7 — fast path for H3 adoption
+
+Milestone 6 made the client session and stream API usable; the next milestone makes the hot
+path suitable for an application protocol such as HTTP/3 in `sc-http-lean`: no HTTP/3 or QPACK
+logic belongs in this repository, but the driver's per-operation cost and byte copies should not
+force a protocol handler into parked reads and command/join round-trips. Tracked work items:
+issue #13 (hot-path measurement), issue #14 (live `TurnContext` and lane-local stream
+operations), issue #16 (per-operation cancellation tokens), and issue #15 (ByteArray chunks,
+owned writes and pinned output buffers).
+
+1. **M — measure the hot-path legs first.** A benchmark/measurement harness reports the cost of
+   command mailbox + `Task.Join` per operation, list/`ByteArray` conversions and stream buffer
+   copies, datagrams per turn, turn dispatch, and the read cancel/deadline race on the current
+   tree. The report decides whether the pure core's `List UInt8` representation must change or
+   whether driver-level `ByteArray` chunks and owner-lane operations are enough.
+2. **TC — live `TurnContext` and lane-local stream operations.** Keep the deterministic pure
+   turn seam for contracts; add an owner-lane synchronous hook that receives the bounded batch
+   plus an opaque `TurnContext` with non-blocking `takeData`, `open`, `write(ByteArray, fin)`,
+   `flush`, `finish`, `reset`, `stopSending` and close operations. Same-owner-lane
+   `StreamHandle` operations apply directly to owner-lane state instead of posting a mailbox
+   command and awaiting a `Join`; outbound packets are coalesced per turn, and cross-lane
+   callers keep the existing path. The draft API shape is reviewed against the H3 consumer
+   requirements before implementation.
+3. **BP — `ByteArray` chunks and pinned output buffers.** Stream buffers hold owned
+   `ByteArray` chunks/slices; `writeOwned` transfers ownership without copying; reads return
+   chunks without list conversion; output packets assemble into reusable owner-lane buffers and
+   use owner-lane direct send. Conversion to the pure core's list representation happens at the
+   engine boundary, and the list path remains as the reference and deterministic seam.
+4. **CT — per-operation cancellation tokens.** Replace the spawned race task and `Join` in
+   `read?`/cancelable `open` with owner-lane arm registration (stop observer plus optional
+   absolute deadline) preserving the existing typed outcomes and no-loss semantics.
+
 ```json
 {
   "version": 2,
-  "amendments": [
-    {
-      "revision": 2,
-      "source": "#steering",
-      "reason": "Include LeanIn compiled pinned-body async def machine and Awaitable requirements in SD and ST; client turn seam must use LeanIn's intended owner-lane machine path and currentOwnerLane?/MpscControl primitives",
-      "changes": [
-        {
-          "item": "SD",
-          "field": "evidence",
-          "kind": "criterion",
-          "from": [
-            "turn hook contracts for bounded batches, single synchronous non-reentrant invocation, same-turn action application, idle parking without per-command stop-token cancellation and deferred outcomes on the next turn",
-            "owner-lane observation, typed wrong-lane refusal, owner-routed close/shutdown/observation from an unpinned task and shared ConnectionHandle close/refcount contracts",
-            "deterministic caller-driven step seam and full root and package gate green"
-          ],
-          "to": [
-            "compiled pinned-body async def or ParkedLane/MpscControl owner-actor shape and owner-lane turn seam verified by contracts, with no closure-CPS shim, dynamic callback-record machine-call syntax or #188 machine-entry dependency",
-            "turn hook contracts for bounded batches, single synchronous non-reentrant invocation, same-turn action application, idle parking without per-command stop-token cancellation, one retained UDP receive and deferred outcomes on the next turn",
-            "owner-lane observation, typed wrong-lane refusal, owner-routed close/shutdown/observation from an unpinned task, cross-lane wake through Mpsc/SharedWake and shared ConnectionHandle close/refcount contracts",
-            "deterministic caller-driven step seam and full root and package gate green"
-          ]
-        },
-        {
-          "item": "SD",
-          "field": "outcome",
-          "kind": "criterion",
-          "from": "QuicDriver.Client runs its connection as a serialized owner-lane session actor with a synchronous non-reentrant turn hook that delivers a bounded batch of packet, timer and stream events plus the owner-lane identity and applies returned stream actions in the same turn where credit and buffers allow; idle turns park without busy-spin or per-command stop-token cancellation; owner-lane affinity is observable and wrong-lane data operations are refused typed while close/shutdown/observation remain owner-routed; shared ConnectionHandle close/refcount ownership is documented and enforced; a deterministic caller-driven step seam is available for contracts.",
-          "to": "QuicDriver.Client runs its connection as a serialized owner-lane session actor built on LeanIn's compiled pinned-body async def machine path (protocol state in carried fields or parameters, static callback and Awaitable boundaries, direct pinned-body machine-call invocation; #188 machine-entry native driver remains out of scope) with a synchronous non-reentrant turn hook that delivers a bounded batch of packet, timer and stream events plus the owner-lane identity and applies returned stream actions in the same turn where credit and buffers allow; idle turns park without busy-spin or per-command stop-token cancellation; owner-lane affinity is observed through Task.Async.currentOwnerLane? and wrong-lane data operations are refused typed while close/shutdown/observation remain owner-routed; cross-lane wakes use LaneHandoff.Mpsc/MpscControl/SharedWake/PinnedConn.attachWake rather than resumeShared; shared ConnectionHandle close/refcount ownership is documented and enforced; a deterministic caller-driven step seam callable inline from the machine is available for contracts."
-        },
-        {
-          "item": "ST",
-          "field": "evidence",
-          "kind": "criterion",
-          "from": [
-            "contracts for FIN and repeated-read EOF, finish/reset/stopSending/release, cancelable and deadline-bounded reads and opens, parked MAX_STREAMS admission, bounded send backpressure and typed failures",
-            "BufReader and BufferedWriter over directional QUIC ConnectedStream views with write-half FIN and typed stream errors",
-            "full root and package gate green with existing contracts preserved"
-          ],
-          "to": [
-            "contracts for FIN and repeated-read EOF, finish/reset/stopSending/release, cancelable and deadline-bounded reads and opens, parked MAX_STREAMS admission, bounded send backpressure and typed failures",
-            "BufReader and BufferedWriter over directional Awaitable/machine-compatible QUIC ConnectedStream views with write-half FIN and typed stream errors, including a compiled pinned-body machine check",
-            "full root and package gate green with existing contracts preserved"
-          ]
-        },
-        {
-          "item": "ST",
-          "field": "outcome",
-          "kind": "criterion",
-          "from": "QuicDriver stream handles expose explicit finish, reset(code), stopSending(code) and local release with deterministic repeated-read-after-FIN EOF and typed failure causes (peer reset, stopped, cancel or deadline, connection close, idle timeout, flow-control refusal); reads and opens are cancelable and deadline-bounded; openStream parks on peer MAX_STREAMS credit with a bounded FIFO and observable peer credit; per-stream send buffers are bounded with backpressure; directional ConnectedStream views let LeanIn BufReader and BufferedWriter work over QUIC streams with write-half close or finish and typed errors, pinned by contracts.",
-          "to": "QuicDriver stream handles expose explicit finish, reset(code), stopSending(code) and local release with deterministic repeated-read-after-FIN EOF and typed failure causes (peer reset, stopped, cancel or deadline, connection close, idle timeout, flow-control refusal); reads and opens are cancelable and deadline-bounded; openStream parks on peer MAX_STREAMS credit with a bounded FIFO and observable peer credit; per-stream send buffers are bounded with backpressure; directional ConnectedStream views are Awaitable and machine-compatible, letting LeanIn BufReader and BufferedWriter work over QUIC streams from compiled pinned-body machines as well as monadic task code, with write-half close or finish and typed errors pinned by contracts."
-        }
-      ]
-    },
-    {
-      "revision": 3,
-      "source": "#proposal",
-      "reason": "ST needs client stream-local buffers and command handling in QuicDriver/Session.lean, owned by merged SD; no other active writer",
-      "changes": [
-        {
-          "item": "ST",
-          "field": "ownedPaths",
-          "kind": "ownership",
-          "from": [
-            "packages/quic-driver/QuicDriver/Loop.lean",
-            "packages/quic-driver/QuicDriver/Types.lean",
-            "packages/quic-driver/QuicDriver/Stream.lean",
-            "packages/quic-driver/QuicDriver/ConnectedStream.lean",
-            "packages/quic-driver/check",
-            "packages/quic-driver/tests/driver-check.sh",
-            "packages/quic-driver/tests/driver-contract.md",
-            "README.md",
-            "AGENTS.md",
-            "ROADMAP.md"
-          ],
-          "to": [
-            "packages/quic-driver/QuicDriver/Loop.lean",
-            "packages/quic-driver/QuicDriver/Types.lean",
-            "packages/quic-driver/QuicDriver/Stream.lean",
-            "packages/quic-driver/QuicDriver/ConnectedStream.lean",
-            "packages/quic-driver/QuicDriver/Session.lean",
-            "packages/quic-driver/check",
-            "packages/quic-driver/tests/driver-check.sh",
-            "packages/quic-driver/tests/driver-contract.md",
-            "README.md",
-            "AGENTS.md",
-            "ROADMAP.md"
-          ],
-          "basis": "boundary"
-        }
-      ]
-    }
-  ],
-  "collector": "dag/m6-client-seam",
-  "base": "b6506b516ae0748e027b729184b664f0906d38fe",
+  "collector": "dag/m8-fastpath",
+  "base": "origin/main",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
   "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && lake exe quic-check && (test ! -f packages/quic-crypto/lakefile.lean || (cd packages/quic-crypto && lake build && lake exe quic-crypto-check)) && for d in packages/*leanin*; do [ -f \"$d/lakefile.lean\" ] || continue; (cd \"$d\" && lake build && lake exe \"$(basename \"$d\")-check\") || exit 1; done && (test ! -f packages/quic-tls/lakefile.lean || (cd packages/quic-tls && lake build && lake exe quic-tls-check)) && (test ! -f packages/quic-driver/lakefile.lean || (cd packages/quic-driver && lake build && lake exe quic-driver-check)) && (test ! -x packages/quic-interop/interop.sh || packages/quic-interop/interop.sh)'",
   "interfaces": [
     {
-      "id": "PKG",
-      "name": "renamed leanin-quic package identity and module layout",
-      "owner": "RN",
-      "surface": [
-        "packages/leanin-quic/lakefile.lean",
-        "packages/leanin-quic/LeaninQuic.lean",
-        "packages/quic-driver/lakefile.lean"
-      ]
-    },
-    {
-      "id": "SESS",
-      "name": "QuicDriver owner-lane client session turn seam",
-      "owner": "SD",
+      "id": "TURN",
+      "name": "owner-lane TurnContext and lane-local stream operation contract",
+      "owner": "TC",
       "surface": [
         "packages/quic-driver/QuicDriver/Turn.lean",
-        "packages/quic-driver/QuicDriver/Carrier.lean"
+        "packages/quic-driver/QuicDriver/Stream.lean"
       ]
     }
   ],
-  "settlements": [
-    {
-      "interface": "PKG",
-      "commit": "a94e50bf955bdbd13669935c35ae13255e4e21e5"
-    }
-  ],
+  "settlements": [],
   "items": [
     {
-      "id": "RN",
-      "title": "Rename the LeanIn carrier package to leanin-quic",
-      "outcome": "packages/quic-leanin is packages/leanin-quic with package name «leanin-quic», library root LeaninQuic, check executable leanin-quic-check and check support LeaninQuicCheckSupport; every lakefile, manifest, module import, behavior contract, fixture check, document and the repository gate build and check the renamed package, and the root and package gates are green.",
+      "id": "M",
+      "title": "Measure driver hot-path costs",
+      "outcome": "A reproducible benchmark and measurement report on the current driver quantifies per-operation command mailbox and Join overhead, list/ByteArray conversions and stream buffer copies, datagrams per turn, turn dispatch cost, and read cancellation overhead, with a prioritized list of dominant costs and no production behavior change.",
       "dependsOn": [],
       "ownedPaths": [
-        "packages/leanin-quic/",
-        "packages/quic-leanin/",
-        "packages/quic-driver/",
-        "packages/quic-interop/",
-        "lakefile.lean",
+        "packages/quic-driver/bench/",
+        "packages/quic-driver/lakefile.lean",
+        "packages/quic-driver/lake-manifest.json",
         "README.md",
         "AGENTS.md",
         "ROADMAP.md"
       ],
       "overlap": "advisory",
-      "overlapNote": "RN is the first item and touches the package paths plus root documentation; later items consume PKG after it lands.",
+      "overlapNote": "documentation and the driver package manifest are shared with TC, BP and CT; M owns the benchmark directory and executable; concurrent documentation edits are merged as textual glue.",
       "profile": "Standard",
       "workflow": "build-first",
-      "branch": "wi/rn-package-rename",
+      "branch": "wi/m-hotpath-measure",
       "evidence": [
-        "root lake build and quic-check plus every package build and check, including leanin-quic-check, quic-driver-check and the OpenSSL interop gate",
-        "packages/quic-driver/tests/contract-package.sh PKG1 green against the renamed path dependency and materialized manifests",
-        "no old quic-leanin or QuicLeanin names remain in package paths, build files, module imports, contracts, fixture checks or root documentation"
+        "benchmark executable or script committed and runnable through the package, with the exact command and observed output for each measured leg",
+        "report of per-leg measurements and prioritized dominant costs, used to decide whether pure-core byte representation changes are required",
+        "root and package builds and checks remain green with no production behavior change"
       ],
-      "commit": "carrier: rename package to leanin-quic"
+      "commit": "driver: add hot-path measurement harness"
     },
     {
-      "id": "SD",
-      "title": "Owner-lane client session and turn seam",
-      "outcome": "QuicDriver.Client runs its connection as a serialized owner-lane session actor built on LeanIn's compiled pinned-body async def machine path (protocol state in carried fields or parameters, static callback and Awaitable boundaries, direct pinned-body machine-call invocation; #188 machine-entry native driver remains out of scope) with a synchronous non-reentrant turn hook that delivers a bounded batch of packet, timer and stream events plus the owner-lane identity and applies returned stream actions in the same turn where credit and buffers allow; idle turns park without busy-spin or per-command stop-token cancellation; owner-lane affinity is observed through Task.Async.currentOwnerLane? and wrong-lane data operations are refused typed while close/shutdown/observation remain owner-routed; cross-lane wakes use LaneHandoff.Mpsc/MpscControl/SharedWake/PinnedConn.attachWake rather than resumeShared; shared ConnectionHandle close/refcount ownership is documented and enforced; a deterministic caller-driven step seam callable inline from the machine is available for contracts.",
-      "dependsOn": [
-        "RN"
-      ],
-      "consumes": [
-        "PKG"
-      ],
+      "id": "TC",
+      "title": "Live TurnContext and lane-local stream operations",
+      "outcome": "The driver keeps its deterministic pure turn seam and adds an owner-lane synchronous LiveTurnHook receiving a bounded TurnBatch plus an opaque TurnContext with non-blocking takeData, stream snapshot observation, open, write(ByteArray, fin), flush, finish, reset, stopSending and close operations applying directly to live engine and stream state; same-owner-lane StreamHandle operations apply directly over owner-lane state without an Mpsc command or Task.Join round-trip while cross-lane callers keep the existing path, outbound datagrams coalesce once per turn under the configured bounds with ACK/timer fairness, and the hook stays protocol-agnostic with no HTTP/3 or QPACK vocabulary.",
+      "dependsOn": [],
       "ownedPaths": [
-        "packages/quic-driver/QuicDriver/Loop.lean",
-        "packages/quic-driver/QuicDriver/Carrier.lean",
-        "packages/quic-driver/QuicDriver/Types.lean",
         "packages/quic-driver/QuicDriver/Turn.lean",
         "packages/quic-driver/QuicDriver/Session.lean",
+        "packages/quic-driver/QuicDriver/Stream.lean",
+        "packages/quic-driver/QuicDriver/Loop.lean",
+        "packages/quic-driver/QuicDriver/ConnectedStream.lean",
+        "packages/quic-driver/QuicDriver/Types.lean",
         "packages/quic-driver/check/",
         "packages/quic-driver/tests/driver-check.sh",
         "packages/quic-driver/tests/driver-contract.md",
@@ -1210,71 +1129,72 @@ cross-package path. The LeanIn pin is `v0.29.0`.
         "ROADMAP.md"
       ],
       "overlap": "advisory",
-      "overlapNote": "driver source and check registry are shared with ST, which depends on SD; docs are reconciled at acceptance.",
+      "overlapNote": "driver source and documentation are shared with M for documentation; BP and CT depend on TC and land after it.",
       "profile": "Assurance",
       "workflow": "build-first",
-      "branch": "wi/sd-session-turn-seam",
+      "branch": "wi/tc-turn-context",
       "evidence": [
-        "compiled pinned-body async def or ParkedLane/MpscControl owner-actor shape and owner-lane turn seam verified by contracts, with no closure-CPS shim, dynamic callback-record machine-call syntax or #188 machine-entry dependency",
-        "turn hook contracts for bounded batches, single synchronous non-reentrant invocation, same-turn action application, idle parking without per-command stop-token cancellation, one retained UDP receive and deferred outcomes on the next turn",
-        "owner-lane observation, typed wrong-lane refusal, owner-routed close/shutdown/observation from an unpinned task, cross-lane wake through Mpsc/SharedWake and shared ConnectionHandle close/refcount contracts",
-        "deterministic caller-driven step seam and full root and package gate green"
+        "behavior contracts for live TurnContext open/write/finish/takeData with an H3-shaped protocol state machine, bounded batches, one coalesced emission per turn and preserved ACK/timer fairness",
+        "contracts showing same-owner-lane StreamHandle operations match cross-lane results with no parked-read wake for data consumed in the hook, and existing pure hook and deterministic step contracts preserved",
+        "API shape reviewed against the sc-http-lean H3 client requirements with the review recorded on issue #14 or the pull request",
+        "full root and package gate green, including driver and OpenSSL interop checks"
       ],
-      "commit": "driver: add owner-lane client session turn seam"
+      "commit": "driver: add live turn context and lane-local stream operations"
     },
     {
-      "id": "ST",
-      "title": "Stream lifecycle, backpressure, admission and ConnectedStream views",
-      "outcome": "QuicDriver stream handles expose explicit finish, reset(code), stopSending(code) and local release with deterministic repeated-read-after-FIN EOF and typed failure causes (peer reset, stopped, cancel or deadline, connection close, idle timeout, flow-control refusal); reads and opens are cancelable and deadline-bounded; openStream parks on peer MAX_STREAMS credit with a bounded FIFO and observable peer credit; per-stream send buffers are bounded with backpressure; directional ConnectedStream views are Awaitable and machine-compatible, letting LeanIn BufReader and BufferedWriter work over QUIC streams from compiled pinned-body machines as well as monadic task code, with write-half close or finish and typed errors pinned by contracts.",
+      "id": "BP",
+      "title": "ByteArray chunks, owned writes and pinned output buffers",
+      "outcome": "The driver hot path carries ByteArray chunks instead of converting through List UInt8 on every stream operation: stream send buffers hold owned ByteArray chunks or slices, writeOwned transfers ownership without copying, reads return chunks without list conversion, and outgoing packets assemble into reusable owner-lane buffers sent through the LeanIn owner-lane direct send path, while conversion to the pure core list representation happens at the engine boundary and the list path remains the reference and deterministic seam.",
       "dependsOn": [
-        "SD"
+        "M",
+        "TC"
       ],
       "consumes": [
-        "SESS"
+        "TURN"
       ],
       "ownedPaths": [
+        "packages/quic-driver/QuicDriver/Stream.lean",
+        "packages/quic-driver/QuicDriver/Session.lean",
+        "packages/quic-driver/QuicDriver/Loop.lean",
+        "packages/quic-driver/QuicDriver/Turn.lean",
+        "packages/quic-driver/QuicDriver/ConnectedStream.lean",
+        "packages/quic-driver/QuicDriver/Types.lean",
+        "packages/quic-driver/check/",
+        "packages/quic-driver/tests/driver-check.sh",
+        "packages/quic-driver/tests/driver-contract.md",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "overlap": "serialize",
+      "order": 1,
+      "overlapNote": "Stream.lean, Session.lean, Loop.lean, Turn.lean and the driver check registry are shared with CT, which is independent of BP and cannot land concurrently; BP lands first by declared order, CT second.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/bp-byte-path",
+      "evidence": [
+        "contracts for owned-write immutability after writeOwned, chunk slice bounds and offsets, and identical wire bytes against the list path",
+        "before/after measurements from the M benchmark showing copied bytes and throughput per leg, with the measurement command and observed output",
+        "full root and package gate green including OpenSSL interop, with pure-core proof and contract files unchanged unless an approved amendment authorizes a core fast variant"
+      ],
+      "commit": "driver: carry ByteArray chunks and pinned output buffers"
+    },
+    {
+      "id": "CT",
+      "title": "Per-operation cancellation tokens for reads and opens",
+      "outcome": "QuicDriver cancelable reads and opens register a stop observer and optional absolute deadline on the owner-lane arm set instead of spawning a race task and allocating a Task.Join per parked operation, preserving typed cancelled, deadline, stream-cause and immediate-data outcomes, first-winner rules, no-loss receive semantics and same-lane direct completion without arming when the operation resolves immediately.",
+      "dependsOn": [
+        "M",
+        "TC"
+      ],
+      "consumes": [
+        "TURN"
+      ],
+      "ownedPaths": [
+        "packages/quic-driver/QuicDriver/Stream.lean",
+        "packages/quic-driver/QuicDriver/Session.lean",
         "packages/quic-driver/QuicDriver/Loop.lean",
         "packages/quic-driver/QuicDriver/Types.lean",
-        "packages/quic-driver/QuicDriver/Stream.lean",
-        "packages/quic-driver/QuicDriver/ConnectedStream.lean",
-        "packages/quic-driver/QuicDriver/Session.lean",
-        "packages/quic-driver/check",
-        "packages/quic-driver/tests/driver-check.sh",
-        "packages/quic-driver/tests/driver-contract.md",
-        "README.md",
-        "AGENTS.md",
-        "ROADMAP.md"
-      ],
-      "overlap": "advisory",
-      "overlapNote": "driver loop, error types and check registry are shared with SD, which lands first; stream and ConnectedStream modules are new.",
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "branch": "wi/st-stream-lifecycle",
-      "evidence": [
-        "contracts for FIN and repeated-read EOF, finish/reset/stopSending/release, cancelable and deadline-bounded reads and opens, parked MAX_STREAMS admission, bounded send backpressure and typed failures",
-        "BufReader and BufferedWriter over directional Awaitable/machine-compatible QUIC ConnectedStream views with write-half FIN and typed stream errors, including a compiled pinned-body machine check",
-        "full root and package gate green with existing contracts preserved"
-      ],
-      "commit": "driver: add stream lifecycle and ConnectedStream views"
-    },
-    {
-      "id": "RT",
-      "title": "Client-side QUIC Retry handling",
-      "outcome": "The pure Quic connection engine processes a server Retry packet for a client Initial: it verifies the Retry Integrity Tag against the original destination CID, adopts the Retry connection ID and token, derives new Initial keys, resends Initial with the token while preserving the original destination CID for transport-parameter validation, accepts at most one Retry, and rejects malformed or unexpected Retry with typed errors; engine vectors and contracts and a driver connection over a Retry-issuing peer prove the behavior.",
-      "dependsOn": [
-        "RN"
-      ],
-      "consumes": [
-        "PKG"
-      ],
-      "ownedPaths": [
-        "Quic/Connection/Engine/",
-        "Quic/Error.lean",
-        "Quic/Proof/",
-        "tests/QuicCheck/Vectors.lean",
-        "tests/QuicCheck/Contracts.lean",
-        "tests/QuicCheck/Vectors/",
-        "tests/QuicCheck/Contracts/",
         "packages/quic-driver/check/",
         "packages/quic-driver/tests/driver-check.sh",
         "packages/quic-driver/tests/driver-contract.md",
@@ -1282,17 +1202,18 @@ cross-package path. The LeanIn pin is `v0.29.0`.
         "AGENTS.md",
         "ROADMAP.md"
       ],
-      "overlap": "advisory",
-      "overlapNote": "shared driver check registry and docs with SD and ST; pure engine files are separate, and concurrent check-registry edits are merged as textual glue and re-gated.",
+      "overlap": "serialize",
+      "order": 2,
+      "overlapNote": "Stream.lean, Session.lean, Loop.lean and the driver check registry are shared with BP; CT lands second by declared order after BP.",
       "profile": "Assurance",
       "workflow": "build-first",
-      "branch": "wi/rt-client-retry",
+      "branch": "wi/ct-cancel-tokens",
       "evidence": [
-        "pure engine Retry vectors and contracts for valid Retry, Retry Integrity Tag failure, duplicate or unexpected Retry, token resend and original DCID preservation",
-        "driver connection over a Retry-issuing peer completes the handshake",
-        "proof modules and axiom checks remain clean and the full root and package gate is green"
+        "behavior contracts for stop-before-data, deadline-before-data, data-before-stop-or-deadline, repeated and late calls, close while parked, and immediate-data fast-path without arming or allocation",
+        "measurement from the M benchmark showing per-read overhead before and after on the same setup",
+        "full root and package gate green with loopback driver checks unchanged"
       ],
-      "commit": "engine: handle client Retry"
+      "commit": "driver: use owner-lane arms for per-operation cancellation"
     }
   ]
 }
