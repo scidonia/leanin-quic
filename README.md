@@ -309,7 +309,12 @@ its pinned manifest, fixture bundles, and a fresh offline package build and chec
 `lake build`, never `lake update`, which would regenerate the cross-package `leanin-core` path),
 and
 `packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the unchanged,
-FFI-free root `Quic` boundary with root `lake build` and `quic-check` green.
+FFI-free root `Quic` boundary with root `lake build` and `quic-check` green. The package
+also carries the non-default, measurement-only `quic-driver-bench` executable (same
+`-lssl -lcrypto -luv` link arguments), run through
+`nix develop "path:$PWD" -c bash -c 'bash packages/quic-driver/bench/run.sh'` with
+runtime-generated temporary credentials; it is not part of `lake build` or
+`quic-driver-check`, and its recorded run is in `packages/quic-driver/bench/REPORT.md`.
 
 `packages/quic-interop` is a separate Lake package that requires the root `quic` package and
 `packages/quic-driver` by path (`../..`, `../quic-driver`), inherits the same pinned
