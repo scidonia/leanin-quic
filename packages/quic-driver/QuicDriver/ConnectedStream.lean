@@ -27,21 +27,18 @@ awaitability below. No operation blocks the calling thread or uses a special awa
 
 namespace QuicDriver
 
-private def bytesToByteArray (bytes : Quic.Bytes) : ByteArray :=
-  ByteArray.mk bytes.toArray
-
 /-- The maximum unsized chunk a read-view `recv?` asks the stream for, matching LeanIn's native
 read cap. -/
 private def recvChunkSize : Nat := 65536
 
-private def readResultToView (result : ReadResult) :
+private def readBytesResultToView (result : ReadBytesResult) :
     LeanIn.Task.EAsync DriverError (Option ByteArray) := do
   match result with
   | .data bytes _ =>
       if bytes.isEmpty then
         pure none
       else
-        pure (some (bytesToByteArray bytes))
+        pure (some bytes)
   | .reset code => throw (.streamReset code)
   | .stopped code => throw (.streamStopped code)
 
@@ -54,8 +51,8 @@ Peer reset and stop-sending become typed errors.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 private def readViewRead (handle : StreamHandle) (size : UInt64) :
     LeanIn.Task.EAsync DriverError (Option ByteArray) := do
-  match ← StreamHandle.read handle size.toNat with
-  | result => readResultToView result
+  match ← StreamHandle.readBytes handle size.toNat with
+  | result => readBytesResultToView result
 
 /-- Cancelable read through the read view's `recv?` field. A winning caller stop reports the outer
 `none`, a winning deadline throws `DriverError.deadline`, data reports `some (some bytes)`, FIN or
@@ -66,9 +63,9 @@ private def readViewRecv? (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime
     (handle : StreamHandle) (stop : LeanIn.Task.Task Unit)
     (deadline : Option Std.Time.Millisecond.Offset) :
     LeanIn.Task.EAsync DriverError (Option (Option ByteArray)) := do
-  let outcome : Except DriverError ReadResult ←
+  let outcome : Except DriverError ReadBytesResult ←
     try
-      pure (.ok (← StreamHandle.read? handle recvChunkSize hooks clock stop deadline))
+      pure (.ok (← StreamHandle.readBytes? handle recvChunkSize hooks clock stop deadline))
     catch error =>
       pure (.error error)
   match outcome with
@@ -78,7 +75,7 @@ private def readViewRecv? (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime
       if bytes.isEmpty then
         pure (some none)
       else
-        pure (some (some (bytesToByteArray bytes)))
+        pure (some (some bytes))
   | .ok (.reset code) => throw (.streamReset code)
   | .ok (.stopped code) => throw (.streamStopped code)
 
@@ -106,7 +103,7 @@ refusals surface unchanged.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 private def writeViewWrite (handle : StreamHandle) (bytes : ByteArray) :
     LeanIn.Task.EAsync DriverError Nat := do
-  StreamHandle.write handle bytes.toList
+  StreamHandle.writeBytes handle bytes
   pure bytes.size
 
 /-- Submit the stream's buffered bytes through the write view.

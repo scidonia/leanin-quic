@@ -133,18 +133,20 @@ private structure WaiterGroups where
 first (bounded by the waiter's `maxBytes`), otherwise the failure cause is reported. -/
 private def clientPendingReadResult
     (locals : List (Quic.StreamId × StreamLocal)) (entry : PendingStreamRead)
-    (error : DriverError) : IO (Except DriverError ReadResult) := do
+    (error : DriverError) : IO (Except DriverError ReadBytesResult) := do
   match locals.find? (fun item => item.1 == entry.sid) with
   | some (_, streamLocal) =>
       match ← StreamLocal.readPrecheck streamLocal entry.maxBytes with
-      | .ok (some result) => pure (.ok (result : ReadResult))
+      | .ok (some result) => pure (.ok (result : ReadBytesResult))
       | _ => pure (.error (error : DriverError))
   | none => pure (.error error)
 
-/-- Engine stream notifications collected from one transition's action list. -/
+/-- Engine stream notifications collected from one transition's action list. Stream data carries
+both the owned `ByteArray` converted once from the engine list representation and the original
+engine `Quic.Bytes` for turn-event recording without a reverse conversion. -/
 private structure StreamSignals where
   accepted : List Quic.StreamId := []
-  datas : List (Quic.StreamId × Quic.Bytes × Bool) := []
+  datas : List (Quic.StreamId × ByteArray × Quic.Bytes × Bool) := []
   resets : List (Quic.StreamId × Nat) := []
   stops : List (Quic.StreamId × Nat) := []
 
@@ -230,7 +232,8 @@ private partial def processActionsAux (send : Bool) (endpoint : LeaninQuic.Endpo
             { signals with accepted := signals.accepted ++ [sid] } rest
       | .streamData sid data fin =>
           processActionsAux send endpoint driver counters closed?
-            { signals with datas := signals.datas ++ [(sid, data, fin)] } rest
+            { signals with
+                datas := signals.datas ++ [(sid, ByteArray.mk data.toArray, data, fin)] } rest
       | .streamReset sid code =>
           processActionsAux send endpoint driver counters closed?
             { signals with resets := signals.resets ++ [(sid, code.value)] } rest
@@ -270,7 +273,9 @@ private def collectQueuedActions (counters : Counters)
               signals := { acc.signals with accepted := acc.signals.accepted ++ [sid] } }
         | .streamData sid data fin =>
             go tail { acc with
-              signals := { acc.signals with datas := acc.signals.datas ++ [(sid, data, fin)] } }
+              signals := { acc.signals with
+                datas := acc.signals.datas ++
+                  [(sid, ByteArray.mk data.toArray, data, fin)] } }
         | .streamReset sid code =>
             go tail { acc with
               signals := { acc.signals with
@@ -382,8 +387,8 @@ private inductive Resolution where
       (result : Except DriverError Unit)
   | stream (join : LeanIn.Task.Join (Except DriverError Quic.StreamId))
       (result : Except DriverError Quic.StreamId)
-  | read (join : LeanIn.Task.Join (Except DriverError ReadResult))
-      (result : Except DriverError ReadResult)
+  | read (join : LeanIn.Task.Join (Except DriverError ReadBytesResult))
+      (result : Except DriverError ReadBytesResult)
 
 private inductive ControlMsg where
   | datagram (bytes : Quic.Bytes)
@@ -411,7 +416,7 @@ private inductive DataMsg where
   | stopSending (sid : Quic.StreamId) (code : Nat)
       (reply : LeanIn.Task.Join (Except DriverError Unit))
   | readStream (sid : Quic.StreamId) (maxBytes : Nat) (token : Nat)
-      (reply : LeanIn.Task.Join (Except DriverError ReadResult))
+      (reply : LeanIn.Task.Join (Except DriverError ReadBytesResult))
   | withdrawRead (sid : Quic.StreamId) (token : Nat)
       (reply : LeanIn.Task.Join (Except DriverError Unit))
   | closeStream (sid : Quic.StreamId)
@@ -534,7 +539,8 @@ private def recordPendingTurnEvent (control : ClientControl) (ev : TurnEvent) : 
 
 private def eventsOfSignals (signals : StreamSignals) : List TurnEvent :=
   (signals.accepted.map fun sid => TurnEvent.streamAccepted sid)
-    ++ (signals.datas.map fun (sid, data, fin) => TurnEvent.streamData sid data fin)
+    ++ (signals.datas.map fun (sid, _, engineBytes, fin) =>
+      TurnEvent.streamData sid engineBytes fin)
     ++ (signals.resets.map fun (sid, code) => TurnEvent.streamReset sid code)
     ++ (signals.stops.map fun (sid, code) => TurnEvent.streamStopped sid code)
 
@@ -557,8 +563,8 @@ private def appendStreamResolution (control : ClientControl)
   recordResolution control (.stream join result)
 
 private def appendReadResolution (control : ClientControl)
-    (join : LeanIn.Task.Join (Except DriverError ReadResult))
-    (result : Except DriverError ReadResult) : IO Unit :=
+    (join : LeanIn.Task.Join (Except DriverError ReadBytesResult))
+    (result : Except DriverError ReadBytesResult) : IO Unit :=
   recordResolution control (.read join result)
 
 private def resolveResolution (r : Resolution) : LeanIn.Task.EAsync DriverError Unit := do
@@ -679,20 +685,19 @@ private def stoppingFlag (control : ClientControl) : IO Bool := isStopped contro
 
 private def syncClientStreamMirrorsIO (control : ClientControl)
     (driver : LeaninQuic.DriverState Bridge.Trace) (skipSids : List Quic.StreamId)
-    (prescanned : List (Quic.StreamId × Quic.Bytes) := []) :
+    (prescanned : List (Quic.StreamId × Array StreamCore.ChunkSlice) := []) :
     IO Unit := do
   let impl := toImpl control
-  let locals ← impl.core.atomically do
+  let (locals, updates) ← impl.core.atomically do
     let st ← get
-    let streams := st.streams.syncMirrorsFromEngine driver.state skipSids
+    let (streams, updates) := st.streams.syncMirrorsFromEngine driver.state skipSids
     let streams := streams.seedCompleteMirrors prescanned
     set { st with streams := streams }
-    pure streams.locals
+    pure (streams.locals, updates)
   for (sid, streamLocal) in locals do
-    if !skipSids.contains sid then
-      match StreamCore.engineRecvMirror driver.state sid with
-      | some (unread, completeFin) => streamLocal.syncRecv unread completeFin
-      | none => pure ()
+    match updates.find? (fun item => item.1 == sid) with
+    | some (_, unread, completeFin) => streamLocal.syncRecv unread completeFin
+    | none => pure ()
   for (sid, unread) in prescanned do
     match locals.find? (fun item => item.1 == sid) with
     | some (_, streamLocal) => streamLocal.seedCompleteResponse unread
@@ -825,7 +830,7 @@ counters, queue any coalesced datagram payloads, apply stream signals, fail wait
 publish the observation, and perform terminal close cleanup. -/
 private def finishClientEffectsIO (control : ClientControl)
     (driver : LeaninQuic.DriverState Bridge.Trace) (processed : ProcessedActions)
-    (prescanned : List (Quic.StreamId × Quic.Bytes) := []) :
+    (prescanned : List (Quic.StreamId × Array StreamCore.ChunkSlice) := []) :
     IO (Counters × StreamSignals) := do
   let impl := toImpl control
   impl.core.atomically do
@@ -847,7 +852,7 @@ private def finishClientEffectsIO (control : ClientControl)
 private def applyClientEffects (control : ClientControl)
     (driver : LeaninQuic.DriverState Bridge.Trace) (counters : Counters)
     (actions : List Quic.Connection.Engine.Action) (policy : SendPolicy)
-    (prescanned : List (Quic.StreamId × Quic.Bytes) := []) :
+    (prescanned : List (Quic.StreamId × Array StreamCore.ChunkSlice) := []) :
     LeanIn.Task.EAsync DriverError (Counters × StreamSignals) := do
   let impl := toImpl control
   let processed ←
@@ -1245,7 +1250,7 @@ private def enqueuePendingOpen (control : ClientControl) (token : Nat)
 
 private def clientReadStreamEngine (control : ClientControl) (now : Quic.Time)
     (policy : SendPolicy) (sid : Quic.StreamId) (maxBytes : Nat) (token : Nat)
-    (reply : LeanIn.Task.Join (Except DriverError ReadResult)) :
+    (reply : LeanIn.Task.Join (Except DriverError ReadBytesResult)) :
     LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
   let (driver, counters) ← liftIO (impl.core.atomically do
@@ -1264,8 +1269,8 @@ private def clientReadStreamEngine (control : ClientControl) (now : Quic.Time)
       let (_, signals) ← applyClientEffects control driver' counters actions policy
       liftIO (recordSignalsCurrent control signals)
       match signals.datas.find? (fun entry => entry.1 == sid) with
-      | some (_, data, fin) =>
-          if data.length > 0 || fin || maxBytes == 0 then
+      | some (_, data, _, fin) =>
+          if data.size > 0 || fin || maxBytes == 0 then
             liftIO (appendReadResolution control reply (.ok (.data data fin)))
           else
             liftIO (impl.core.atomically do
@@ -1632,8 +1637,8 @@ private partial def retryClientReads (control : ClientControl) (now : Quic.Time)
               let (_, signals) ← applyClientEffects control driver' counters actions policy
               liftIO (recordSignalsCurrent control signals)
               match signals.datas.find? (fun item => item.1 == entry.sid) with
-              | some (_, data, fin) =>
-                  if data.length > 0 || fin || entry.maxBytes == 0 then
+              | some (_, data, _, fin) =>
+                  if data.size > 0 || fin || entry.maxBytes == 0 then
                     liftIO (appendReadResolution control entry.reply (.ok (.data data fin)))
                     retryClientReads control now policy rest (entry.id :: resolvedIds)
                   else
@@ -1940,8 +1945,11 @@ private def streamSnapshotOf (driver : LeaninQuic.DriverState Bridge.Trace)
             if view.localClosed then 0
             else if viewRecvTerminal then
               if viewCompleteMirror then viewMirrorAvailable else 0
-            else (driver.state.streamDataAvailable sid).length
-        | none => (driver.state.streamDataAvailable sid).length
+            else viewMirrorAvailable
+        | none =>
+            match streams.mirrorOf? sid with
+            | some (chunks, _) => StreamCore.slicesLength chunks
+            | none => (driver.state.streamDataAvailable sid).length
       pure (some
         { initiator := entry.initiator
           kind := entry.kind
@@ -2468,8 +2476,8 @@ private def directStopSending (control : ClientControl) (sid : Quic.StreamId)
                   liftIO (streamLocal.markStopSendingSent code)
                   settleDirectTurn control
 
-private def finishDirectRead (streamLocal : StreamLocal) (result : ReadResult) :
-    IO ReadResult := do
+private def finishDirectRead (streamLocal : StreamLocal) (result : ReadBytesResult) :
+    IO ReadBytesResult := do
   match result with
   | .data _ true => streamLocal.markFinDelivered
   | _ => pure ()
@@ -2477,7 +2485,7 @@ private def finishDirectRead (streamLocal : StreamLocal) (result : ReadResult) :
 
 private def directReadAttemptIO (control : ClientControl) (now : Quic.Time)
     (sid : Quic.StreamId) (maxBytes : Nat) :
-    IO (Except DriverError (Option ReadResult)) := do
+    IO (Except DriverError (Option ReadBytesResult)) := do
   let terminal ← (toImpl control).core.atomically do
     pure ((← get).streams.terminal? sid)
   match terminal with
@@ -2487,21 +2495,22 @@ private def directReadAttemptIO (control : ClientControl) (now : Quic.Time)
     | .error error => pure (.error error)
     | .ok signals =>
         match signals.datas.find? (fun item => item.1 == sid) with
-        | some (_, data, fin) =>
-            if data.length > 0 || fin || maxBytes == 0 then
-                let result : ReadResult :=
-                  if data.length > 0 then .data data fin
-                  else if fin then .data [] true
-                  else .data [] false
+        | some (_, data, _, fin) =>
+            if data.size > 0 || fin || maxBytes == 0 then
+                let result : ReadBytesResult :=
+                  if data.size > 0 then .data data fin
+                  else if fin then .data ByteArray.empty true
+                  else .data ByteArray.empty false
                 pure (.ok (some result))
               else pure (.ok none)
           | none =>
-              if maxBytes == 0 then pure (.ok (some (.data [] false)))
+              if maxBytes == 0 then
+                pure (.ok (some (.data ByteArray.empty false)))
               else pure (.ok none)
 
 private def registerPendingReadIO (control : ClientControl) (sid : Quic.StreamId)
     (maxBytes : Nat) (token : Nat)
-    (reply : LeanIn.Task.Join (Except DriverError ReadResult)) : IO Unit :=
+    (reply : LeanIn.Task.Join (Except DriverError ReadBytesResult)) : IO Unit :=
   (toImpl control).core.atomically do
     let st ← get
     let streams := st.streams
@@ -2514,7 +2523,7 @@ private def registerPendingReadIO (control : ClientControl) (sid : Quic.StreamId
 
 private def directRead (control : ClientControl) (sid : Quic.StreamId)
     (streamLocal : StreamLocal) (maxBytes : Nat) :
-    LeanIn.Task.EAsync DriverError ReadResult := do
+    LeanIn.Task.EAsync DriverError ReadBytesResult := do
   directIdleOK control
   match ← liftIO (StreamLocal.readPrecheck streamLocal maxBytes) with
   | .error error => throw error
@@ -2528,7 +2537,8 @@ private def directRead (control : ClientControl) (sid : Quic.StreamId)
           liftIO (finishDirectRead streamLocal result)
       | .ok none =>
           let reply ← liftIO
-            (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError ReadResult)))
+            (LeanIn.Task.Join.new :
+              IO (LeanIn.Task.Join (Except DriverError ReadBytesResult)))
           let token ← liftIO (StreamLocal.allocPendingToken streamLocal)
           liftIO (registerPendingReadIO control sid maxBytes token reply)
           settleDirectTurn control
@@ -2537,8 +2547,8 @@ private def directRead (control : ClientControl) (sid : Quic.StreamId)
 
 private def retireDirectRead (control : ClientControl) (sid : Quic.StreamId)
     (streamLocal : StreamLocal) (token : Nat)
-    (reply : LeanIn.Task.Join (Except DriverError ReadResult)) (cause : DriverError) :
-    LeanIn.Task.EAsync DriverError ReadResult := do
+    (reply : LeanIn.Task.Join (Except DriverError ReadBytesResult)) (cause : DriverError) :
+    LeanIn.Task.EAsync DriverError ReadBytesResult := do
   match ← liftIO (LeanIn.Task.Join.value? reply) with
   | some result =>
       match result with
@@ -2563,7 +2573,7 @@ private def directReadCancelable (control : ClientControl) (sid : Quic.StreamId)
     (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
     (stop : LeanIn.Task.Task Unit)
     (deadline : Option Std.Time.Millisecond.Offset) :
-    LeanIn.Task.EAsync DriverError ReadResult := do
+    LeanIn.Task.EAsync DriverError ReadBytesResult := do
   directIdleOK control
   match ← liftIO (StreamLocal.readPrecheck streamLocal maxBytes) with
   | .error error => throw error
@@ -2577,7 +2587,8 @@ private def directReadCancelable (control : ClientControl) (sid : Quic.StreamId)
           liftIO (finishDirectRead streamLocal result)
       | .ok none =>
           let reply ← liftIO
-            (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except DriverError ReadResult)))
+            (LeanIn.Task.Join.new :
+              IO (LeanIn.Task.Join (Except DriverError ReadBytesResult)))
           let token ← liftIO (StreamLocal.allocPendingToken streamLocal)
           liftIO (registerPendingReadIO control sid maxBytes token reply)
           settleDirectTurn control
@@ -3125,11 +3136,11 @@ private def contextTakeDataIO (control : ClientControl) (now : Quic.Time)
                 | some (bytes, fin) =>
                     impl.core.atomically do
                       modify fun st => { st with
-                        dataBytesUsed := st.dataBytesUsed + bytes.length }
+                        dataBytesUsed := st.dataBytesUsed + bytes.size }
                     if bytes.isEmpty then
                       if fin then pure .fin else pure .empty
                     else
-                      pure (.data (ByteArray.mk bytes.toArray) fin)
+                      pure (.data bytes fin)
         else
           let closedCause? : Option DriverError :=
             if view.idleTimedOut then some .idleTimeout
@@ -3173,13 +3184,13 @@ private def contextTakeDataIO (control : ClientControl) (now : Quic.Time)
                     | .ok (_, signals) =>
                         match signals.datas.find? (fun item => item.1 == sid) with
                         | none => pure .empty
-                        | some (_, data, fin) =>
+                        | some (_, data, _, fin) =>
                             impl.core.atomically do
                               modify fun st => { st with
-                                dataBytesUsed := st.dataBytesUsed + data.length }
-                            if data.length > 0 then
+                                dataBytesUsed := st.dataBytesUsed + data.size }
+                            if data.size > 0 then
                               if fin then streamLocal.markFinDelivered
-                              pure (.data (ByteArray.mk data.toArray) fin)
+                              pure (.data data fin)
                             else if fin then
                               streamLocal.markFinDelivered
                               pure .fin
@@ -3965,7 +3976,7 @@ def withdrawOpen (control : ClientControl) (token : Nat) :
 
 /-- Enqueue a read request carrying its withdrawal token and reply cell. -/
 def beginRead (control : ClientControl) (sid : Quic.StreamId) (maxBytes : Nat)
-    (token : Nat) (reply : LeanIn.Task.Join (Except DriverError ReadResult)) :
+    (token : Nat) (reply : LeanIn.Task.Join (Except DriverError ReadBytesResult)) :
     LeanIn.Task.EAsync DriverError Unit := do
   requireOwnerLane control
   match ← enqueueDataRaw control (.readStream sid maxBytes token reply) with
