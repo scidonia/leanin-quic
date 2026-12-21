@@ -1886,13 +1886,13 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   client observation's `datagramsSent`, `bytesSent`, and `.established` status are unchanged
   across a command-turn barrier. Teardown resolves `.ok ()` with no harness timers remaining.
 - **Reachability / Base observation**: `new surface` at
-  `0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94`. Base observation: absence evidence
-  `git -C /home/maren/.omp/wt/leanin-quic-m8/BP show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/QuicDriver/Stream.lean | grep -nE 'writeOwned|writeBytes|readBytes|ReadBytesResult'`
+  `0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94`. Base observation (commands run from the repository root): absence evidence
+  `git show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/QuicDriver/Stream.lean | grep -nE 'writeOwned|writeBytes|readBytes|ReadBytesResult'`
   exits 1 with 0 matches (no public `StreamHandle.writeOwned` at base; only legacy list
   `write` at line 1188). The detector-validity control
-  `git -C /home/maren/.omp/wt/leanin-quic-m8/BP show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/QuicDriver/Stream.lean | grep -nE '^def (write|flush|read) \(handle'`
+  `git show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/QuicDriver/Stream.lean | grep -nE '^def (write|flush|read) \(handle'`
   finds `1188:def write`, `1203:def flush`, `1296:def read` (exit 0), and
-  `git -C /home/maren/.omp/wt/leanin-quic-m8/BP show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/tests/driver-contract.md | grep -nE '^### (DRV4|ST8|LIVOP3)$'`
+  `git show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/tests/driver-contract.md | grep -nE '^### (DRV4|ST8|LIVOP3)$'`
   finds lines 87/1191/1708 (exit 0); E2 confirms
   `ReadBytesResult|sendBufferReuses` absent in base `Types.lean` (exit 1, 0 matches). No
   pre-fix assertion run is constructed and no cut is staged.
