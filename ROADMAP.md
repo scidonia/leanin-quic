@@ -77,10 +77,10 @@ concurrent-shutdown completion. The client session also provides an owner-lane s
 `TurnBatch` wakes/events/readable fairness, one coalesced emission per turn, fatal hook error
 teardown, and a same-owner-lane direct `StreamHandle` path over `OwnerLaneCell` state that
 retains the cross-lane mailbox path and the server queue path, with directional peer
-STOP_SENDING (send-side only) and unread complete-response delivery before connection
-close/idle-timeout/reset terminals, including a complete `STREAM(data, FIN)` response
-co-arriving with reset or close in one transition preserved via receive pre-scan/mirror and
-delivered before the reset/close terminal; its client connection is checked by 27 behavior
+STOP_SENDING (send-side only) and unread complete-response delivery before a following
+connection-close/idle-timeout/reset terminal, including a complete `STREAM(data, FIN)`
+response coalesced with `RESET_STREAM` in one transition preserved via receive pre-scan/mirror
+and delivered before the reset terminal; its client connection is checked by 27 behavior
 contract groups (261 cases, including a client Retry handshake over a Retry-issuing peer and
 a compiled pinned-body machine check).
 The delivered independent OpenSSL QUIC peer
@@ -872,7 +872,7 @@ against an independent QUIC peer.
   `contract/drv-term1` (5 cases, `TERM1`–`TERM5`) pins directional peer STOP_SENDING and local
   `stopSending`, separate snapshot codes and `peerClosed`, no `.stopped` read/takeData
   terminal, complete-response data+FIN precedence over connection close/idle timeout/reset
-  including same-transition co-arriving complete `STREAM(data, FIN)` before reset/close
+  including same-transition coalesced complete `STREAM(data, FIN)` before `RESET_STREAM`
   preserved via receive pre-scan/mirror, discarded partial data on reset/close, local close
   precedence, directional read-view delivery, and `takeData` `maxBytes=0` non-consumption. `contract-package.sh` (`PKG1`) verifies the pinned
   manifest, offline fixture bundles, and a fresh offline package build and check (running
@@ -1102,14 +1102,14 @@ operations, delivered by TC), issue #16 (per-operation cancellation tokens), and
    `.engine (.stream .invalidTransition)` only on a send-only local unidirectional stream,
    snapshots split `stopSendingReceived` (peer code) from `stopSendingSent` (local code) with
    `peerClosed` excluding STOP_SENDING and no readable wake from STOP_SENDING alone, and unread
-   complete received responses are mirrored per stream and delivered before connection
-   close/idle/reset terminals across `takeData`, `StreamHandle.read`/`read?`, parked reads,
-   directional read views, and server-accepted handles (`takeData` terminals exactly once,
-   `StreamHandle.read` errors sticky, local `close`/shutdown highest and discarding the
-   mirrored buffer); a complete `STREAM(data, FIN)` response co-arriving with `RESET_STREAM`
-   or connection close in the same received datagram/transition is preserved via a receive
-   pre-scan into the per-stream mirror and likewise delivered as data+FIN before the
-   reset/close terminal, while partial unread data without FIN is discarded. `TurnConfig`
+   complete received responses are mirrored per stream and delivered before a following
+   connection-close/idle-timeout/reset terminal across `takeData`, `StreamHandle.read`/`read?`,
+   parked reads, directional read views, and server-accepted handles (`takeData` terminals
+   exactly once, `StreamHandle.read` errors sticky, local `close`/shutdown highest and
+   discarding the mirrored buffer); a complete `STREAM(data, FIN)` response coalesced with
+   `RESET_STREAM` in the same received datagram/transition is preserved via a receive pre-scan
+   into the per-stream mirror and delivered as data+FIN before the reset terminal, while partial
+   unread data without FIN is discarded. `TurnConfig`
    bounds events, packets, actions, data bytes, write bytes,
    operations, and readable streams per turn (each clamped to at least 1); excess work queues
    with a wake, readable streams rotate round-robin, outbound packets coalesce once per turn
@@ -1131,8 +1131,8 @@ operations, delivered by TC), issue #16 (per-operation cancellation tokens), and
    `contract/drv-live-turn1` (7 cases, `LIVET1`–`LIVET7`), `contract/drv-live-ops1` (6 cases,
    `LIVOP1`–`LIVOP6`), and `contract/drv-lane1` (5 cases, `LDIR1`–`LDIR5`), 41 cases in total,
    plus the terminal group `contract/drv-term1` (5 cases, `TERM1`–`TERM5`) pinning directional
-   STOP_SENDING, complete-response precedence including same-transition co-arriving complete
-   response before reset/close, and snapshot/read semantics, bringing `quic-driver-check` to
+   STOP_SENDING, complete-response precedence including same-transition coalesced complete
+   `STREAM(data, FIN)` before `RESET_STREAM`, and snapshot/read semantics, bringing `quic-driver-check` to
    27 groups and 261 cases through `tests/driver-check.sh`
    and the register `tests/driver-contract.md`.
 3. **BP — `ByteArray` chunks and pinned output buffers.** Stream buffers hold owned

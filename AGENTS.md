@@ -180,12 +180,12 @@ which of the two ran.
   on receive-capable streams including after peer STOP_SENDING (refused `.engine (.stream
   .invalidTransition)` only on a send-only local unidirectional stream) recording its code in
   `stopSendingSent`. Unread complete received responses are mirrored per stream and delivered
-  before connection close, idle timeout, or peer reset terminals across `takeData`,
+  before a following connection close, idle timeout, or peer reset terminal across `takeData`,
   `StreamHandle.read`/`read?`, parked reads, directional read views, and server-accepted
-  handles; a complete `STREAM(data, FIN)` response co-arriving with `RESET_STREAM` or
-  connection close in the same received datagram/transition is preserved via a receive
-  pre-scan into the per-stream mirror and likewise delivered as data+FIN before the
-  reset/close terminal, while partial unread data without FIN is discarded. `takeData`
+  handles; a complete `STREAM(data, FIN)` response coalesced with `RESET_STREAM` in the same
+  received datagram/transition is preserved via a receive pre-scan into the per-stream mirror
+  and delivered as data+FIN before the reset terminal, while partial unread data without FIN
+  is discarded. `takeData`
   terminals are delivered exactly once while `StreamHandle.read` errors are sticky, and local
   handle `close`/shutdown takes precedence over every terminal and discards the mirrored buffer.
   Each stream's local
@@ -395,7 +395,7 @@ which of the two ran.
   `contract/drv-term1` (5 cases, `TERM1`–`TERM5`) pinning directional peer STOP_SENDING and
   local `stopSending`, separate snapshot codes and `peerClosed`, no `.stopped` terminal,
   complete-response data+FIN precedence over close/idle/reset including same-transition
-  co-arriving complete `STREAM(data, FIN)` before reset/close, discarded partial data, local
+  coalesced complete `STREAM(data, FIN)` before `RESET_STREAM`, discarded partial data, local
   close precedence, directional read-view delivery, and `takeData` `maxBytes=0` non-consumption. The
   package carries PKG1 and FFI1 boundary checks. The delivered independent OpenSSL QUIC peer interop package
   (`packages/quic-interop`) composes the delivered `QuicDriver.Server.start` with real

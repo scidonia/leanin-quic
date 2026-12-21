@@ -193,12 +193,12 @@ STOP_SENDING and no readable wake arises from STOP_SENDING alone. Local `stopSen
 independent receive-side request allowed on receive-capable streams including after peer
 STOP_SENDING (refused `.engine (.stream .invalidTransition)` only on a send-only local
 unidirectional stream) and records its code in `stopSendingSent`. Unread complete received
-responses are mirrored per stream and delivered before connection close, idle timeout, or
-peer reset terminals across `takeData`, `StreamHandle.read`/`read?`, parked reads, directional
-read views, and server-accepted handles; a complete `STREAM(data, FIN)` response co-arriving
-with `RESET_STREAM` or connection close in the same received datagram/transition is preserved
-via a receive pre-scan into the per-stream mirror and likewise delivered as data+FIN before
-the reset/close terminal, while partial unread data without FIN is discarded. `takeData`
+responses are mirrored per stream and delivered before a following connection close, idle
+timeout, or peer reset terminal across `takeData`, `StreamHandle.read`/`read?`, parked reads,
+directional read views, and server-accepted handles; a complete `STREAM(data, FIN)` response
+coalesced with `RESET_STREAM` in the same received datagram/transition is preserved via a
+receive pre-scan into the per-stream mirror and delivered as data+FIN before the reset
+terminal, while partial unread data without FIN is discarded. `takeData`
 terminals are delivered exactly once while `StreamHandle.read` errors are sticky, and local
 handle `close`/shutdown takes precedence over every terminal and discards the mirrored buffer.
 `openStream` parks after the peer's transport parameters are
@@ -261,8 +261,8 @@ registry, and same-owner-lane direct-path ordering/equivalence, parked waits, ca
 and preserved server queue path. The terminal group `contract/drv-term1` (5 cases,
 `TERM1`–`TERM5`) pins directional peer STOP_SENDING and local `stopSending`, separate snapshot
 codes and `peerClosed`, no `.stopped` read/takeData terminal, complete-response data+FIN
-precedence over connection close/idle timeout/reset including same-transition co-arriving
-complete `STREAM(data, FIN)` before reset/close, discarded partial data on reset/close,
+precedence over connection close/idle timeout/reset including same-transition coalesced
+complete `STREAM(data, FIN)` before `RESET_STREAM`, discarded partial data on reset/close,
 local close precedence, directional read-view delivery, and `takeData` `maxBytes=0` non-consumption. The package's
 `packages/quic-driver/tests/contract-package.sh`
 (PKG1) verifies its pinned manifest, tracked offline dependency fixture bundles, and a fresh
@@ -383,7 +383,7 @@ check; and the four live groups (41 cases) are `contract/drv-live-api1` (23 case
 `contract/drv-live-ops1` (6 cases, `LIVOP1`–`LIVOP6`), `contract/drv-lane1` (5 cases,
 `LDIR1`–`LDIR5`), and the terminal group `contract/drv-term1` (5 cases, `TERM1`–`TERM5`,
 pinning directional STOP_SENDING and complete-response terminal precedence including
-same-transition co-arriving complete response before reset/close). The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies
+same-transition coalesced complete response before reset). The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies
 its pinned manifest, fixture bundles, and a fresh offline package build and check (running
 `lake build`, never `lake update`, which would regenerate the cross-package `leanin-core` path),
 and
