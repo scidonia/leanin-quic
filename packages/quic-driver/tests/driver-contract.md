@@ -1578,3 +1578,33 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   ```bash
   bash packages/quic-driver/tests/contract-root-ffi-free.sh
   ```
+
+### LAPI1
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-api1'`.
+- **Boundary**: public `QuicDriver` exports from `Turn.lean`/`Types.lean`/`Stream.lean`/`Loop.lean`, including `TurnWake`, `OpDeferCause`, `StreamOp`, `WriteAccepted`, `TakeDataResult`, `ConnectionSnapshot`, `StreamSnapshot`, `TurnContext` public `IO` accessor/operation signatures, the new `TurnEvent` constructors, `TurnConfig` bounds and defaults, `TurnBatch.wakes`/`readable`, `LiveTurnHook`, `SessionOptions.liveHook`, `TurnObservation` new fields, `ClientControl.requestTurn`/`requestTurnAt`, and `ConnectionHandle.requestTurn`/`requestTurnAt`.
+- **Observable outcome**: compile/type probes bind every named public type, constructor, field, and signature, including `TurnContext` accessors and operations and `LiveTurnHook`; value and parsed checks confirm `TurnWake` and `OpDeferCause` values are constructible, distinct under `BEq`, and distinct under `Repr`; `StreamOp` variants construct and match their constructors with distinct `Repr` strings; `WriteAccepted` equality and inequality hold; `TakeDataResult` variants construct with exact `Repr` labels; `ConnectionSnapshot` and `StreamSnapshot` construct field-by-field with reflexive/inequal `BEq` and distinct `Repr`; every new `TurnEvent` constructor is constructible and comparable; `TurnConfig` defaults equal `64/16/64/65536/65536/128/64`; `TurnBatch` constructs with default and explicit `wakes := []` and `readable := []` and a matching owner lane; `TurnObservation` new fields default to `0/0/none/0`; and `SessionOptions` defaults `hook` and `liveHook` to `none`. No live hook invocation is asserted.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-api1'
+  ```
+
+### LAPI2
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-api1'`.
+- **Boundary**: public `Client.startWithOptions`/`Client.start` and `SessionOptions` carrying both `hook := some pureHook` and `liveHook := some liveHook`, with a valid loopback bind configuration and a deliberately unusable bind configuration; and an owner-lane valid control with only `hook := some pureHook` and `liveHook := none` over real loopback UDP and TLS 1.3 with `HarnessClock` and runtime credentials.
+- **Observable outcome**: on the scenario owner lane, `Client.startWithOptions` with both hooks resolves exactly `.error (.invalidConfiguration "hook and liveHook are mutually exclusive")` on both the valid and unusable bind configurations, produces no connection handle, and leaves no harness timers; the unusable configuration still returns the mutual-exclusion error rather than a transport or endpoint error or a started session. The valid pure-hook control starts, accepts the connection, reaches established status on both endpoints, and tears down with `.ok ()` client shutdown, server connection shutdown, and server close, leaving no harness timers.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-api1'
+  ```
+
+### LAPI3
+
+- **Actor**: package consumer invoking `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-api1'`.
+- **Boundary**: public `Client.startWithOptions`, `Server.start`/`ServerHandle.acceptConnection`, `ConnectionHandle.requestTurn`/`requestTurnAt` (delegating to `ClientControl.requestTurn`/`requestTurnAt`), worker-1 and synthetic unbound lane probes, `ConnectionHandle.step`, `ConnectionHandle.observation`/`turnObservation`, and teardown over a settled loopback pair with `HarnessClock` and runtime credentials.
+- **Observable outcome**: on a settled loopback pair, an owner-lane client `ConnectionHandle.step` still resolves an idle turn; from worker 1 and from an unbound context, both `ConnectionHandle.requestTurn` and `ConnectionHandle.requestTurnAt` resolve exactly `.error .wrongLane`, and `observation` and `turnObservation` remain equal before and after those attempts. On the owner lane, `ConnectionHandle.requestTurn client` and `ConnectionHandle.requestTurnAt client deadline` both resolve exactly `.ok ()` immediately with no clock advance and no harness timer arm or retire. On the server-accepted `ConnectionHandle`, both calls resolve exactly `.error (.invalidConfiguration ...)` with the server-handle refusal message. Client shutdown, server connection shutdown, and server close resolve `.ok ()`, and no harness timers remain. No assertion is made that `requestTurn` woke a parked actor or ran a live hook.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-live-api1'
+  ```

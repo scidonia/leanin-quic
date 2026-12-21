@@ -224,6 +224,7 @@ private def processActionsDry (endpoint : LeaninQuic.Endpoint)
 /-! ## File-private wake and owner-lane arm helpers -/
 
 private structure WakeAttachment where
+  target : LeanIn.Runtime.LaneHandoff.WakeTarget
   registration? : Option LeanIn.Runtime.WakeRegistration := none
 
 private def tryIO {α : Type} (action : IO α) :
@@ -263,7 +264,7 @@ private def attachOwnerWake (q : LeanIn.Runtime.LaneHandoff.Mpsc)
         | some push => pure (none, strictTarget push)
         | none => throw .ownerWakeUnavailable
   match ← tryIO (LeanIn.Runtime.LaneHandoff.Mpsc.attachOwner q target) with
-  | .ok () => pure { registration? := registration? }
+  | .ok () => pure { target := target, registration? := registration? }
   | .error _ =>
       match registration? with
       | some registration =>
@@ -276,6 +277,13 @@ private def retireWake (attachment : WakeAttachment) : IO Unit :=
   match attachment.registration? with
   | some registration => LeanIn.Runtime.WakeRegistration.close registration
   | none => pure ()
+
+/-- Deliver one payload-free wake item through the strict owner route, with no mailbox post
+and no wait for a reply. -/
+private def wakeOwnerRoute (attachment : WakeAttachment) : IO Unit := do
+  let item := LeanIn.Task.Item.ofAction (pure ())
+  let _ ← attachment.target.deliver item
+  pure ()
 
 /-- One owner-lane select arm outcome for the client session actor. -/
 private inductive ClientArm where
@@ -368,6 +376,8 @@ private structure CoreState where
   pendingTurnEvents : List TurnEvent := []
   turnEventsAccum : List TurnEvent := []
   stepPendingEvents : Nat := 0
+  appWakePending : Bool := false
+  appDeadline : Option Quic.Time := none
 
 namespace ClientControl
 
@@ -1621,13 +1631,22 @@ private def runDeterministicTurn (control : ClientControl) (now : Quic.Time)
 private partial def runActorTurn (control : ClientControl) : LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
   liftIO (prepareTurnEvents control)
+  let now ← liftIO impl.clock.now
+  let appDueRef ← liftIO ((impl.core.atomically do
+    let st ← get
+    let appDue := match st.appDeadline with
+      | some deadline => decide (deadline ≤ now)
+      | none => false
+    set { st with
+          appWakePending := false
+          appDeadline := if appDue then none else st.appDeadline }
+    pure appDue) : IO Bool)
   let turnRes ← liftIO
     (LeanIn.Runtime.LaneHandoff.MpscControl.turn (γ := ControlMsg) (α := DataMsg)
       impl.queue 64 64 false)
   let (overflowC, overflowD) ← liftIO (takeOverflow control 64 64)
   let controls := turnRes.control ++ overflowC
   let datas := turnRes.data ++ overflowD
-  let now ← liftIO impl.clock.now
   let mut stopping := false
   let mut timerHandled := false
   for msg in controls do
@@ -1670,6 +1689,8 @@ private partial def runActorTurn (control : ClientControl) : LeanIn.Task.EAsync 
     retryClientOpens control now
     retryClientWaiters control now
     let driverState ← liftIO (impl.core.atomically do pure (← get).driver)
+    if appDueRef && !timerHandled then
+      liftIO (recordTurnEvent control (.timerExpired now))
     if !timerHandled then
       match driverState.deadline with
       | some deadline =>
@@ -1699,9 +1720,16 @@ private partial def actorLoopRun (control : ClientControl) :
       let dcount ← liftIO (LeanIn.Runtime.LaneHandoff.Mpsc.dataCount impl.queue)
       let corePending ← liftIO (impl.core.atomically do
         let st ← get
-        pure (st.stepPendingEvents > 0 || !st.pendingTurnEvents.isEmpty))
+        pure (st.stepPendingEvents > 0 || !st.pendingTurnEvents.isEmpty ||
+          st.appWakePending))
       let now ← liftIO impl.clock.now
-      let deadline? ← liftIO (impl.core.atomically do pure (← get).driver.deadline)
+      let deadline? ← liftIO (impl.core.atomically do
+        let st ← get
+        pure (match st.appDeadline, st.driver.deadline with
+          | some app, some engine => some (min app engine)
+          | some app, none => some app
+          | none, some engine => some engine
+          | none, none => none))
       let timerDue := match deadline? with
         | some d => decide (d ≤ now)
         | none => false
@@ -1815,6 +1843,10 @@ private partial def actorWithCatch (control : ClientControl)
 
 def start (config : ClientConfig) (options : SessionOptions) :
     LeanIn.Task.EAsync DriverError (ClientControl × Std.Net.SocketAddress) := do
+  match options.hook, options.liveHook with
+  | some _, some _ =>
+      throw (.invalidConfiguration "hook and liveHook are mutually exclusive")
+  | _, _ => pure ()
   if config.engineConfig.role != .client then
     throw (.invalidConfiguration "client engine config role must be .client")
   let lane? ← OwnerLane.ofCurrent?
@@ -1942,6 +1974,33 @@ private def withTurnGuard {α : Type} (control : ClientControl)
   catch error =>
     liftIO (impl.guard.atomically do set false)
     throw error
+
+/-- Request an immediate application-turn wake on the owner lane. Requires the owner lane and
+resolves immediately with no mailbox post or reply wait; the turn itself runs on the session
+owner lane. -/
+def requestTurn (control : ClientControl) :
+    LeanIn.Task.EAsync DriverError Unit := do
+  requireOwnerLane control
+  let impl := toImpl control
+  liftIO (impl.core.atomically do
+    modify fun st => { st with appWakePending := true })
+  liftIO (wakeOwnerRoute impl.wake)
+
+/-- Request an application-turn wake no later than `deadline`, storing the earliest pending
+application deadline. Requires the owner lane and resolves immediately with no mailbox post or
+reply wait. -/
+def requestTurnAt (control : ClientControl) (deadline : Quic.Time) :
+    LeanIn.Task.EAsync DriverError Unit := do
+  requireOwnerLane control
+  let impl := toImpl control
+  liftIO (impl.core.atomically do
+    modify fun st => { st with
+      appWakePending := true
+      appDeadline := some
+        (match st.appDeadline with
+          | some existing => min existing deadline
+          | none => deadline) })
+  liftIO (wakeOwnerRoute impl.wake)
 
 def step (control : ClientControl) (now : Quic.Time) (events : List TurnEvent) :
     LeanIn.Task.EAsync DriverError StepOutput := do

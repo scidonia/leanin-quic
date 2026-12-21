@@ -2061,6 +2061,28 @@ def step (handle : ConnectionHandle) (now : Quic.Time) (events : List TurnEvent)
       throw (.invalidConfiguration
         "ConnectionHandle.step is only supported for client connection handles")
 
+/-- Request an immediate application-turn wake on this client connection's owner lane. Requires
+the owner lane and resolves immediately with no mailbox post or reply wait; server connection
+handles refuse with `.invalidConfiguration`. -/
+def requestTurn (handle : ConnectionHandle) :
+    LeanIn.Task.EAsync DriverError Unit := do
+  match (toImpl handle).backend with
+  | .client control => ClientControl.requestTurn control
+  | .server _ _ =>
+      throw (.invalidConfiguration
+        "ConnectionHandle.requestTurn is only supported for client connection handles")
+
+/-- Request an application-turn wake no later than `deadline` on this client connection's owner
+lane. Requires the owner lane and resolves immediately with no mailbox post or reply wait;
+server connection handles refuse with `.invalidConfiguration`. -/
+def requestTurnAt (handle : ConnectionHandle) (deadline : Quic.Time) :
+    LeanIn.Task.EAsync DriverError Unit := do
+  match (toImpl handle).backend with
+  | .client control => ClientControl.requestTurnAt control deadline
+  | .server _ _ =>
+      throw (.invalidConfiguration
+        "ConnectionHandle.requestTurnAt is only supported for client connection handles")
+
 /-- Wait until the connection's handshake completes and its engine status becomes established.
 Fails with the loop's typed error if the driver stops or a TLS refusal occurs before
 establishment. -/
