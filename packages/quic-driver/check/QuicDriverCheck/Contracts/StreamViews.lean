@@ -9,8 +9,9 @@ A consumer establishes real loopback connection pairs over TLS 1.3 and drives Le
 `BufReader`/`BufferedWriter` over the public `QuicDriver.readView`/`writeView` dictionaries:
 exact payload bytes across buffered short reads and writes, write-half FIN, wrong-direction
 refusals and local read-view release, cancelable `read?` stop and deadline mapping without byte
-consumption, typed peer reset/stop-sending/connection-close/idle-timeout failures through the
-reader and writer, and the structural `recv?`/`recvUntil?` field mapping.
+consumption, typed peer reset/connection-close/idle-timeout failures through the reader and
+writer with peer STOP_SENDING remaining a directional send-side failure, and the structural
+`recv?`/`recvUntil?` field mapping.
 -/
 
 namespace QuicDriverCheck
@@ -182,6 +183,19 @@ private def expectOptOptBytesResult (label : String)
   else
     throw (IO.userError
       s!"{label}: expected {exceptOptOptBytesText expected}, observed {exceptOptOptBytesText observed}")
+
+private def optViewResultText (result : Except DriverError (Option ByteArray)) : String :=
+  match result with
+  | .ok inner => s!".ok ({optBytesText inner})"
+  | .error error => s!".error ({reprStr error})"
+
+private def expectNoViewResult (label : String)
+    (observed : Option (Except DriverError (Option ByteArray))) : IO Unit := do
+  match observed with
+  | none => pure ()
+  | some result =>
+      throw (IO.userError
+        s!"{label}: expected no result yet, observed {optViewResultText result}")
 
 private def ensureByteArrayEq (label : String) (expected observed : ByteArray) : IO Unit := do
   if expected == observed then
@@ -729,14 +743,56 @@ private def peerFailureProgram : IOAsync Unit := do
   expectWriterStreamError "ST11 following writer flush reports the stored terminal failure"
     (.streamReset resetCode) (LeanIn.Net.BufferedWriter.flush clientWriterA)
 
-  -- Stream B: peer stop-sending surfaces through the reader view.
+  -- Stream B: server response data+FIN is written before peer STOP_SENDING; the read view
+  -- still delivers the response while client writes refuse directionally.
+  let responseBText : String := "views-stop-response"
+  let responseBBytes : ByteArray := responseBText.toUTF8
+  let responseBQuic : Quic.Bytes := bytesOf responseBText
+  let _ ← mustDriver "ST11 server StreamHandle.write response B"
+    (StreamHandle.write serverB responseBQuic)
+  let _ ← mustDriver "ST11 server StreamHandle.flush response B"
+    (StreamHandle.flush serverB)
+  let _ ← mustDriver "ST11 server StreamHandle.finish response B"
+    (StreamHandle.finish serverB)
+  let beforeStopB ← observationOf pair.client
   let stopRes ← captureDriver (StreamHandle.stopSending serverB stopCode)
   liftIO (ensureEq "ST11 server StreamHandle.stopSending resolves .ok ()"
     (.ok () : Except DriverError Unit) stopRes)
+  let mut previousB := beforeStopB
+  let mut advancedB := false
+  let mut stableB := 0
+  let mut roundsB := 0
+  while !(advancedB && stableB >= 3) && roundsB < 64 do
+    let _ ← captureDriver (ConnectionHandle.waitEstablished pair.client)
+    let currentB ← observationOf pair.client
+    if currentB.datagramsReceived > beforeStopB.datagramsReceived then
+      advancedB := true
+    if advancedB then
+      if currentB == previousB then
+        stableB := stableB + 1
+      else
+        stableB := 0
+    previousB := currentB
+    roundsB := roundsB + 1
+  liftIO (do
+    ensure "ST11 client received response B and peer STOP_SENDING datagrams" advancedB
+    ensure "ST11 client observation settled after response B and peer STOP_SENDING"
+      (stableB >= 3))
   let clientReaderB ← liftIO (LeanIn.Net.BufReader.create readView clientB)
-  let stopRead ← captureDriver (LeanIn.Net.BufReader.read clientReaderB 8)
-  liftIO (expectOptBytesResult "ST11 client BufReader.read resolves exactly .error (.streamStopped stopCode)"
-    (.error (.streamStopped stopCode) : Except DriverError (Option ByteArray)) stopRead)
+  let stopRead ← captureDriver
+    (LeanIn.Net.BufReader.read clientReaderB responseBText.length.toUInt64)
+  liftIO (expectOptBytesResult
+    "ST11 client BufReader.read returns the exact response bytes after peer STOP_SENDING"
+    (.ok (some responseBBytes) : Except DriverError (Option ByteArray)) stopRead)
+  let stopEofRead ← captureDriver (LeanIn.Net.BufReader.read clientReaderB 1)
+  liftIO (expectOptBytesResult
+    "ST11 client BufReader.read after response B FIN returns exactly none"
+    (.ok (none : Option ByteArray) : Except DriverError (Option ByteArray)) stopEofRead)
+  let clientWriterB ← liftIO (LeanIn.Net.BufferedWriter.new writeView clientB 0)
+  let writerBBytes := "after-stop".toUTF8
+  expectWriterStreamError
+    "ST11 client writer write reports directional .stream (.streamStopped stopCode)"
+    (.streamStopped stopCode) (LeanIn.Net.BufferedWriter.write clientWriterB writerBBytes)
 
   let hooksAPending ← liftIO (LeanIn.Runtime.pending hooksA)
   let closedClientA ← liftIO (StreamHandle.closed clientA)
@@ -825,7 +881,7 @@ def group : CheckGroup :=
           (runScenario "ST9 views" viewsProgram),
         checkIO "ST10 BufReader.read? over readView maps stop and deadline without consuming bytes and returns exact later data"
           (runScenario "ST10 cancelable view read" readCancelableProgram),
-        checkIO "ST11 peer reset and stop-sending surface as typed DriverError through reader and writer views"
+        checkIO "ST11 peer reset surfaces as typed DriverError while peer STOP_SENDING stops writes only and response data remains readable through the read view"
           (runScenario "ST11 peer failures through views" peerFailureProgram),
         checkIO "ST12 peer connection close surfaces as typed .engine .connectionClosed through BufReader"
           (runScenario "ST12 connection close through view" connectionCloseReadProgram),

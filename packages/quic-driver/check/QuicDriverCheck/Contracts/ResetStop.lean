@@ -6,9 +6,11 @@ import QuicDriverCheck.Contracts.Support
 
 A consumer establishes real loopback connections over TLS 1.3 and exercises stream reset and
 stop-sending in both directions: local buffer discard on an accepted reset, retained buffers on
-refused codes and engine transitions, parked reads resolved to terminal `ReadResult.reset` and
-`ReadResult.stopped` results, peer terminal refusal precedence, handles registered after a
-notification, and local handle-close and connection-close precedence over peer terminal state.
+refused codes and engine transitions, parked reads resolved to terminal `ReadResult.reset`
+results while peer STOP_SENDING remains send-side-only and never a read terminal, directional
+send-side refusals with local `stopSending` independence, peer terminal refusal precedence,
+handles registered after a notification, and local handle-close and connection-close precedence
+over peer terminal state.
 -/
 
 namespace QuicDriverCheck
@@ -108,6 +110,27 @@ private def assertPeerResetOps (label : String) (handle : StreamHandle) (code : 
   expectUnit s!"{label}: stopSending refuses streamReset" (.streamReset code)
     (StreamHandle.stopSending handle code)
 
+private def expectUnitOk (label : String)
+    (action : LeanIn.Task.EAsync DriverError Unit) : IOAsync Unit := do
+  let result ← captureDriver action
+  liftIO (ensureEq label (.ok () : Except DriverError Unit) result)
+
+private def expectNoReadResult (label : String)
+    (observed : Option (Except DriverError ReadResult)) : IOAsync Unit := do
+  liftIO (ensureEq label (none : Option (Except DriverError ReadResult)) observed)
+
+private partial def awaitReadDone (label : String) (handle : ConnectionHandle)
+    (done : IO.Ref (Option (Except DriverError ReadResult))) (fuel : Nat) :
+    IOAsync (Except DriverError ReadResult) := do
+  match ← liftIO done.get with
+  | some result => pure result
+  | none =>
+      if fuel == 0 then
+        throw (.userError s!"{label}: parked read did not resolve within bounded barriers")
+      else
+        let _ ← captureDriver (ConnectionHandle.waitEstablished handle)
+        awaitReadDone label handle done (fuel - 1)
+
 private def assertPeerStoppedOps (label : String) (handle : StreamHandle) (code : Nat) :
     IOAsync Unit := do
   expectUnit s!"{label}: write refuses streamStopped" (.streamStopped code)
@@ -118,7 +141,7 @@ private def assertPeerStoppedOps (label : String) (handle : StreamHandle) (code 
     (StreamHandle.finish handle)
   expectUnit s!"{label}: reset refuses streamStopped" (.streamStopped code)
     (StreamHandle.reset handle code)
-  expectUnit s!"{label}: stopSending refuses streamStopped" (.streamStopped code)
+  expectUnitOk s!"{label}: local stopSending succeeds independently of peer STOP_SENDING"
     (StreamHandle.stopSending handle code)
 
 private def assertHandleClosedOps (label : String) (handle : StreamHandle) (code : Nat) :
@@ -355,7 +378,6 @@ private def stopSendingLifecycleProgram : IOAsync Unit := do
     ensureEq "opened streamId has client-bidi class bits"
       (Quic.StreamId.classBits .client .bidi) (streamId.value % 4))
   let payload := bytesOf "hello"
-  let tail := bytesOf "tail"
   let _ ← mustDriver "client buffer payload" (StreamHandle.write stream payload)
   let _ ← mustDriver "client flush payload" (StreamHandle.flush stream)
   let serverStream ← mustDriver "server accept client stream"
@@ -367,19 +389,24 @@ private def stopSendingLifecycleProgram : IOAsync Unit := do
       (StreamHandle.kind serverStream))
   let received ← readExactNoFin "server read payload" serverStream payload.length 8
   liftIO (ensureEq "server reads the exact flushed payload" payload received)
-  let pendingReadTask ← spawnAsync (captureDriver (StreamHandle.read serverStream 8))
+  let pendingReadDone ← liftIO (IO.mkRef (none : Option (Except DriverError ReadResult)))
+  let pendingReadTask ← spawnAsync (do
+    let result ← captureDriver (StreamHandle.read serverStream 8)
+    liftIO (pendingReadDone.set (some result)))
   let _ ← mustDriver "server parked-read turn 1"
     (ConnectionHandle.waitEstablished pair.serverConn)
   let _ ← mustDriver "server parked-read turn 2"
     (ConnectionHandle.waitEstablished pair.serverConn)
-  let _ ← mustDriver "client buffer unflushed tail" (StreamHandle.write stream tail)
   let stopRes ← captureDriver (StreamHandle.stopSending stream stopCode)
   liftIO (ensureEq "client stopSending resolves .ok ()"
     (.ok () : Except DriverError Unit) stopRes)
-  let pendingRead ← awaitAsync pendingReadTask
-  liftIO (ensureEq "server parked read resolves .stopped with the configured code, not the unflushed tail"
-    (.ok (.stopped stopCode) : Except DriverError ReadResult) pendingRead)
-  assertTerminalRead "server stopped stream" serverStream (.stopped stopCode)
+  for _ in List.range 2 do
+    let _ ← mustDriver "server parked-read stays parked turn"
+      (ConnectionHandle.waitEstablished pair.serverConn)
+  let parkedAfterStop ← liftIO pendingReadDone.get
+  expectNoReadResult
+    "server parked read stays parked after peer STOP_SENDING (no .stopped terminal)"
+    parkedAfterStop
   assertPeerStoppedOps "server stopped stream" serverStream stopCode
   let serverClosed ← liftIO (StreamHandle.closed serverStream)
   let serverObs ← observationOf pair.serverConn
@@ -428,7 +455,10 @@ private def serverStopSendingProgram : IOAsync Unit := do
       (StreamHandle.kind clientStream))
   let received ← readExactNoFin "client read payload" clientStream payload.length 8
   liftIO (ensureEq "client reads the exact flushed payload" payload received)
-  let pendingReadTask ← spawnAsync (captureDriver (StreamHandle.read clientStream 8))
+  let pendingReadDone ← liftIO (IO.mkRef (none : Option (Except DriverError ReadResult)))
+  let pendingReadTask ← spawnAsync (do
+    let result ← captureDriver (StreamHandle.read clientStream 8)
+    liftIO (pendingReadDone.set (some result)))
   let _ ← mustDriver "client parked-read turn 1"
     (ConnectionHandle.waitEstablished pair.client)
   let _ ← mustDriver "client parked-read turn 2"
@@ -436,10 +466,13 @@ private def serverStopSendingProgram : IOAsync Unit := do
   let stopRes ← captureDriver (StreamHandle.stopSending serverStream serverStopCode)
   liftIO (ensureEq "server stopSending resolves .ok ()"
     (.ok () : Except DriverError Unit) stopRes)
-  let pendingRead ← awaitAsync pendingReadTask
-  liftIO (ensureEq "client parked read resolves .stopped with the configured code"
-    (.ok (.stopped serverStopCode) : Except DriverError ReadResult) pendingRead)
-  assertTerminalRead "client stopped stream" clientStream (.stopped serverStopCode)
+  for _ in List.range 2 do
+    let _ ← mustDriver "client parked-read stays parked turn"
+      (ConnectionHandle.waitEstablished pair.client)
+  let parkedAfterStop ← liftIO pendingReadDone.get
+  expectNoReadResult
+    "client parked read stays parked after peer STOP_SENDING (no .stopped terminal)"
+    parkedAfterStop
   assertPeerStoppedOps "client stopped stream" clientStream serverStopCode
   let clientClosed ← liftIO (StreamHandle.closed clientStream)
   liftIO (ensure "client stream handle reports closed == false" (!clientClosed))
@@ -635,9 +668,17 @@ private def connectionClosePrecedenceProgram : IOAsync Unit := do
   let stopRes ← captureDriver (StreamHandle.stopSending stream stopCode)
   liftIO (ensureEq "client stopSending resolves .ok ()"
     (.ok () : Except DriverError Unit) stopRes)
-  let serverRead ← mustDriver "server read stopped stream" (StreamHandle.read serverStream 8)
-  liftIO (ensureEq "server handle observes the peer stopSending with the configured code"
-    (.stopped stopCode : ReadResult) serverRead)
+  let pendingReadDone ← liftIO (IO.mkRef (none : Option (Except DriverError ReadResult)))
+  let pendingReadTask ← spawnAsync (do
+    let result ← captureDriver (StreamHandle.read serverStream 8)
+    liftIO (pendingReadDone.set (some result)))
+  for _ in List.range 2 do
+    let _ ← mustDriver "server parked-read stays parked turn"
+      (ConnectionHandle.waitEstablished pair.serverConn)
+  let parkedAfterStop ← liftIO pendingReadDone.get
+  expectNoReadResult
+    "server parked read stays parked after peer STOP_SENDING (no .stopped terminal)"
+    parkedAfterStop
   let preCloseRefusal ← captureDriver (StreamHandle.write serverStream (bytesOf "x"))
   liftIO (ensureEq "server handle reports streamStopped before connection close"
     (.error (.streamStopped stopCode) : Except DriverError Unit) preCloseRefusal)
@@ -656,6 +697,12 @@ private def connectionClosePrecedenceProgram : IOAsync Unit := do
       Quic.Connection.Engine.Status.closed serverObs.status
     ensureEq "server records the exact peer application close info"
       (some serverInfo) serverObs.closeInfo)
+  let parkedRead ← awaitReadDone "server parked read on connection close" pair.serverConn
+    pendingReadDone 16
+  let _ ← awaitAsync pendingReadTask
+  liftIO (ensureEq
+    "server parked read resolves connectionClosed rather than a STOP_SENDING terminal"
+    (.error (.engine .connectionClosed) : Except DriverError ReadResult) parkedRead)
   let serverClosed ← liftIO (StreamHandle.closed serverStream)
   liftIO (ensure "server stream handle reports closed == true after connection close"
     serverClosed)
@@ -692,9 +739,9 @@ def group : CheckGroup :=
           (runScenario "DRV6 reset lifecycle" resetLifecycleProgram),
         checkIO "DRV6 symmetric server reset delivers reset reads and streamReset refusals to the client"
           (runScenario "DRV6 server reset" serverResetProgram),
-        checkIO "DRV6 accepted stopSending resolves parked reads to stopped at both endpoints"
+        checkIO "DRV6 local stopSending keeps parked peer reads parked (no .stopped terminal) and refuses peer send-side operations"
           (runScenario "DRV6 stopSending lifecycle" stopSendingLifecycleProgram),
-        checkIO "DRV6 symmetric server stopSending resolves client reads to stopped and server reads to reset"
+        checkIO "DRV6 symmetric server stopSending keeps client reads parked (no .stopped terminal) and refuses client send-side operations"
           (runScenario "DRV6 server stopSending" serverStopSendingProgram),
         checkIO "DRV6 refused stopSending on a unidirectional stream retains the send buffer and delivers it with FIN"
           (runScenario "DRV6 uni stopSending buffer" stopSendingUniBufferProgram),
@@ -704,7 +751,7 @@ def group : CheckGroup :=
           (runScenario "DRV6 late handle" lateHandleProgram),
         checkIO "DRV6 local handle close takes precedence over peer reset"
           (runScenario "DRV6 handle close precedence" handleClosePrecedenceProgram),
-        checkIO "DRV6 connection close takes precedence over peer stopSending on stream operations and reads"
+        checkIO "DRV6 connection close resolves a peer-stopped stream's parked read with connectionClosed after send-side refusals"
           (runScenario "DRV6 connection close precedence" connectionClosePrecedenceProgram) ] }
 
 end ResetStop
