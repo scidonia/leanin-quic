@@ -71,7 +71,7 @@ which of the two ran.
   is `leanin-v0.29.0.bundle`): build and check it
   with
   `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && lake exe quic-driver-check'`
-  (26 behavior contract groups, 256 cases, through `tests/driver-check.sh`, which generates
+  (27 behavior contract groups, 260 cases, through `tests/driver-check.sh`, which generates
   temporary CA, server, and client credentials with OpenSSL at run time; the executable links
   OpenSSL and libuv with `-lssl -lcrypto -luv`). The `QuicDriver` library exposes
   `DriverError` (including typed `wrongLane`, `turnReentrant`, `ownerWakeUnavailable`,
@@ -132,9 +132,12 @@ which of the two ran.
   round-robin, and due ACKs and timers are processed before hook work. `TurnContext` exposes
   `connection : ConnectionSnapshot`, `streamIds`, `streamSnapshot?`, `streamHandle?`,
   `requestTurn`/`requestTurnAt`, `open`/`acceptStream`, typed exactly-once owned-copy
-  `takeData` (`.data bytes fin`/`.fin`/`.reset`/`.stopped`/`.closed`/`.empty`, terminal
-  precedence closed > reset > stopped > data/FIN, STOP_SENDING a one-shot terminal),
-  partial-accepting `write` with `finApplied` only on full acceptance, all-or-nothing owned
+  `takeData` (`.data bytes fin`/`.fin`/`.reset`/`.stopped`/`.closed`/`.empty`; terminal
+  precedence local close `.closed .handleClosed` > unread complete-response data+FIN >
+  connection close/idle `.closed` > peer reset `.reset`; partial unread data without FIN is
+  discarded on reset or close; `.stopped` is retained for compatibility only and never
+  produced for peer STOP_SENDING; `maxBytes=0` returns `.empty` without consuming complete
+  data), partial-accepting `write` with `finApplied` only on full acceptance, all-or-nothing owned
   `writeOwned` over `Array ByteArray` (no ingress copy, caller retains chunks on
   deferral/refusal, empty chunks skipped), and `flush`/`finish`/`reset`/`stopSending`/
   `closeApplication`/`closeTransport`; returning `.error` stops further hook work, applies no
@@ -168,7 +171,20 @@ which of the two ran.
   operations distinguish `finish` (FIN), `reset(code)`, `stopSending(code)`, local release
   `close` (idempotent, no wire frame), deterministic repeated-read-after-FIN EOF, and typed
   causes: an idle-timeout connection close yields `.idleTimeout` on stream operations and
-  parked waiters while other closes yield `.engine .connectionClosed`. Each stream's local
+  parked waiters while other closes yield `.engine .connectionClosed`. Peer STOP_SENDING is
+  send-side only: `write`/`flush`/`finish`/`reset` refuse typed `.streamStopped`, a parked
+  `read`/`read?` stays parked until data, FIN, reset, or close (no `.stopped` read result, and
+  `ReadResult.stopped` is retained for compatibility only), snapshots record the peer code in
+  `stopSendingReceived` with `peerClosed` excluding STOP_SENDING and no readable wake from
+  STOP_SENDING alone, and local `stopSending` is an independent receive-side request allowed
+  on receive-capable streams including after peer STOP_SENDING (refused `.engine (.stream
+  .invalidTransition)` only on a send-only local unidirectional stream) recording its code in
+  `stopSendingSent`. Unread complete received responses are mirrored per stream and delivered
+  before connection close, idle timeout, or peer reset terminals across `takeData`,
+  `StreamHandle.read`/`read?`, parked reads, directional read views, and server-accepted
+  handles; `takeData` terminals are delivered exactly once while `StreamHandle.read` errors
+  are sticky, and local handle `close`/shutdown takes precedence over every terminal and
+  discards the mirrored buffer. Each stream's local
   send buffer is bounded by `maxSendBufferBytes` (default 16384): writes park on backpressure
   until a flush acceptance, reset, release, or close wakes them, and a single write larger
   than the bound is refused `.sendBufferLimitExceeded` without mutating the buffer.
@@ -358,7 +374,7 @@ which of the two ran.
   close, TLS free, pending-waiter failure, and wake retirement (no live-lease count), and
   sequential, repeated, or concurrent `shutdown` callers share one teardown, wait for it to
   complete before settling, and receive its outcome, including a preserved typed loop or
-  teardown failure. `quic-driver-check` runs 26 real loopback behavior contract groups (256
+  teardown failure. `quic-driver-check` runs 27 real loopback behavior contract groups (260
   cases) with runtime-generated temporary credentials: the fourteen existing groups (51
   cases) are the ten `DRV1`–`DRV10` groups (23 cases, including a client Retry handshake over
   a Retry-issuing peer), `contract/drv-turn1` (15 cases, `TURN1`–`TURN7`),
@@ -371,8 +387,12 @@ which of the two ran.
   error-surface breadth, and a compiled pinned-body machine check, and the four live groups
   (41 cases) are `contract/drv-live-api1` (23 cases, `LAPI1`–`LAPI3`),
   `contract/drv-live-turn1` (7 cases, `LIVET1`–`LIVET7`), `contract/drv-live-ops1` (6 cases,
-  `LIVOP1`–`LIVOP6`), and `contract/drv-lane1` (5 cases, `LDIR1`–`LDIR5`). The package carries PKG1
-  and FFI1 boundary checks. The delivered independent OpenSSL QUIC peer interop package
+  `LIVOP1`–`LIVOP6`), `contract/drv-lane1` (5 cases, `LDIR1`–`LDIR5`), and
+  `contract/drv-term1` (4 cases, `TERM1`–`TERM4`) pinning directional peer STOP_SENDING and
+  local `stopSending`, separate snapshot codes and `peerClosed`, no `.stopped` terminal,
+  complete-response data+FIN precedence over close/idle/reset, discarded partial data, local
+  close precedence, directional read-view delivery, and `takeData` `maxBytes=0` non-consumption. The
+  package carries PKG1 and FFI1 boundary checks. The delivered independent OpenSSL QUIC peer interop package
   (`packages/quic-interop`) composes the delivered `QuicDriver.Server.start` with real
   `QuicCrypto.primitives`, real `QuicTls.adapter`, and the live LeanIn clock on loopback with
   ALPN `h3`, and its `interop.sh` check drives that server against OpenSSL 3.5.8's independent

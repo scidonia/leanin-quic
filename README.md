@@ -132,11 +132,15 @@ turn in one coalesced pass bounded by `maxPacketsPerTurn`, readable streams rota
 round-robin, and due ACKs and timers are processed before hook work. `TurnContext` exposes
 `connection : ConnectionSnapshot` (status, draining/close info, idle deadline, credit,
 `MAX_STREAMS` slots and pending opens), `streamIds`, `streamSnapshot?` (lifecycle, terminal
-codes, send-buffer occupancy/capacity, receive availability), `streamHandle?`,
+codes, send-buffer occupancy/capacity, receive availability, separate `stopSendingSent` and
+`stopSendingReceived` codes with `peerClosed` excluding STOP_SENDING), `streamHandle?`,
 `requestTurn`/`requestTurnAt`, `open`/`acceptStream`, typed exactly-once owned-copy
-`takeData` (`.data bytes fin`/`.fin`/`.reset`/`.stopped`/`.closed`/`.empty` with terminal
-precedence closed > reset > stopped > data/FIN and STOP_SENDING as a one-shot send-side
-terminal), partial-accepting `write` (longest prefix fitting credit, buffer and turn budget,
+`takeData` (`.data bytes fin`/`.fin`/`.reset`/`.stopped`/`.closed`/`.empty`; terminal
+precedence local close `.closed .handleClosed` > unread complete-response data+FIN >
+connection close/idle `.closed` > peer reset `.reset`; partial unread data without FIN is
+discarded on reset or close; `.stopped` is retained as a public constructor for compatibility
+only and is never produced for peer STOP_SENDING; `maxBytes=0` returns `.empty` without
+consuming complete data), partial-accepting `write` (longest prefix fitting credit, buffer and turn budget,
 with `finApplied` true only when the whole input and requested FIN are accepted), all-or-nothing
 owned-chunk `writeOwned` over `Array ByteArray` (no ingress copy, caller retains its chunks on
 deferral or refusal, empty chunks skipped), and `flush`/`finish`/`reset`/`stopSending`/
@@ -181,7 +185,19 @@ frame. The stream lifecycle distinguishes `finish` (FIN), `reset(code)`, `stopSe
 local release, deterministic repeated-read-after-FIN EOF, and typed causes: an idle-timeout
 connection close yields `.idleTimeout` on stream operations and parked waiters while other
 closes yield `.engine .connectionClosed`, and `DriverError.cancelled`/`.deadline` report
-withdrawn or expired waits. `openStream` parks after the peer's transport parameters are
+withdrawn or expired waits. Peer STOP_SENDING is send-side only: `write`/`flush`/`finish`/
+`reset` refuse typed `.streamStopped`, a parked `read`/`read?` stays parked until data, FIN,
+reset, or close (no `.stopped` read result; `ReadResult.stopped` is retained for compatibility
+only), and snapshots record the peer code in `stopSendingReceived` while `peerClosed` ignores
+STOP_SENDING and no readable wake arises from STOP_SENDING alone. Local `stopSending` is an
+independent receive-side request allowed on receive-capable streams including after peer
+STOP_SENDING (refused `.engine (.stream .invalidTransition)` only on a send-only local
+unidirectional stream) and records its code in `stopSendingSent`. Unread complete received
+responses are mirrored per stream and delivered before connection close, idle timeout, or
+peer reset terminals across `takeData`, `StreamHandle.read`/`read?`, parked reads, directional
+read views, and server-accepted handles; `takeData` terminals are delivered exactly once while
+`StreamHandle.read` errors are sticky, and local handle `close`/shutdown takes precedence over
+every terminal and discards the mirrored buffer. `openStream` parks after the peer's transport parameters are
 known when peer `MAX_STREAMS` credit is exhausted, in a single bounded mixed-kind FIFO
 (`maxPendingOpens`, default 16) that refuses `.admissionFull` when full; before peer
 transport parameters are known it keeps the immediate `.engine (.stream
@@ -204,8 +220,8 @@ while `BufferedWriter.close` performs full local release. The read view offers n
 reports `.unsupported`. Peer `MAX_STREAMS` credit-growth release after parking and the
 withdrawn parked-open kind's index observation are not scenario-covered by the current
 contracts. The server handle provides destination-CID demultiplexed `acceptConnection`.
-`quic-driver-check` links OpenSSL and libuv (`-lssl -lcrypto -luv`) and runs 26 real loopback
-behavior contract groups (256 cases, register `tests/driver-contract.md`) through
+`quic-driver-check` links OpenSSL and libuv (`-lssl -lcrypto -luv`) and runs 27 real loopback
+behavior contract groups (260 cases, register `tests/driver-contract.md`) through
 `tests/driver-check.sh` with credentials generated at run time under a temporary directory
 (no committed private keys, no public network): the fourteen existing groups (51 cases) are
 the ten `DRV1`–`DRV10` groups (23 cases) covering a real loopback client/server handshake, a
@@ -238,7 +254,11 @@ as LeanIn machine operations. The four live groups (41 cases) add `contract/drv-
 batches/snapshots/wakes/fairness/coalesced emission and fatal hook error, owned-copy
 `takeData`, partial `write`, owned `writeOwned`, lifecycle operations and the single stream
 registry, and same-owner-lane direct-path ordering/equivalence, parked waits, cancellation,
-and preserved server queue path. The package's
+and preserved server queue path. The terminal group `contract/drv-term1` (4 cases,
+`TERM1`–`TERM4`) pins directional peer STOP_SENDING and local `stopSending`, separate snapshot
+codes and `peerClosed`, no `.stopped` read/takeData terminal, complete-response data+FIN
+precedence over connection close/idle timeout/reset, discarded partial data on reset/close,
+local close precedence, directional read-view delivery, and `takeData` `maxBytes=0` non-consumption. The package's
 `packages/quic-driver/tests/contract-package.sh`
 (PKG1) verifies its pinned manifest, tracked offline dependency fixture bundles, and a fresh
 offline loopback build and check (`lake build`, never `lake update`, which would regenerate the
@@ -336,7 +356,7 @@ the three adapter packages by path (`../quic-crypto`, `../leanin-quic`, `../quic
 three tracked offline dependency fixture bundles under `tests/fixtures/` (the LeanIn bundle is
 `leanin-v0.29.0.bundle`). Its `lake build`
 compiles the `QuicDriver` library, and `quic-driver-check` links OpenSSL and libuv
-(`-lssl -lcrypto -luv`) and runs 26 real loopback behavior contract groups (256 cases)
+(`-lssl -lcrypto -luv`) and runs 27 real loopback behavior contract groups (260 cases)
 through `tests/driver-check.sh` with credentials generated at run time under a temporary
 directory (no committed private keys, no public network): the ten `DRV` groups cover real
 handshake, a client Retry handshake over a Retry-issuing peer, idle timeout, connection
@@ -355,8 +375,9 @@ observation, bounded send-buffer backpressure, directional `ConnectedStream` vie
 `BufReader`/`BufferedWriter`, error-surface breadth, and a compiled pinned-body machine
 check; and the four live groups (41 cases) are `contract/drv-live-api1` (23 cases,
 `LAPI1`–`LAPI3`), `contract/drv-live-turn1` (7 cases, `LIVET1`–`LIVET7`),
-`contract/drv-live-ops1` (6 cases, `LIVOP1`–`LIVOP6`), and `contract/drv-lane1` (5 cases,
-`LDIR1`–`LDIR5`). The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies
+`contract/drv-live-ops1` (6 cases, `LIVOP1`–`LIVOP6`), `contract/drv-lane1` (5 cases,
+`LDIR1`–`LDIR5`), and `contract/drv-term1` (4 cases, `TERM1`–`TERM4`, pinning directional
+STOP_SENDING and complete-response terminal precedence). The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies
 its pinned manifest, fixture bundles, and a fresh offline package build and check (running
 `lake build`, never `lake update`, which would regenerate the cross-package `leanin-core` path),
 and
