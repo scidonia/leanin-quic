@@ -1391,7 +1391,9 @@ private partial def processServerCommands (rt : ServerLoopRuntime)
                   | .ok none =>
                       liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
                       processServerCommands rt connections nextId rest
-                  | .ok (some data) =>
+                  | .ok (some slices) =>
+                      let data := materializeSlices slices
+                      let accepted := slicesLength slices
                       let now ← liftIO rt.clock.now
                       match ← liftIO (Bridge.step conn.bridge rt.crypto now conn.driver.state
                           (.writeStream sid data false)) with
@@ -1424,7 +1426,7 @@ private partial def processServerCommands (rt : ServerLoopRuntime)
                               liftIO (resolveServerCommandsError push rest error)
                               throw error
                           | .ok (counters', _) =>
-                              liftIO (streamLocal.clearFlush data)
+                              liftIO (streamLocal.clearAcceptedPrefix accepted)
                               liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
                               let connections' :=
                                 replaceServerConn
@@ -1452,7 +1454,7 @@ private partial def processServerCommands (rt : ServerLoopRuntime)
                       let now ← liftIO rt.clock.now
                       let event : Quic.Connection.Engine.Event :=
                         match snapshot with
-                        | some data => .writeStream sid data true
+                        | some slices => .writeStream sid (materializeSlices slices) true
                         | none => .finishStream sid
                       match ← liftIO (Bridge.step conn.bridge rt.crypto now conn.driver.state
                           event) with
@@ -1486,7 +1488,8 @@ private partial def processServerCommands (rt : ServerLoopRuntime)
                               throw error
                           | .ok (counters', _) =>
                               match snapshot with
-                              | some data => liftIO (streamLocal.clearFlush data)
+                              | some slices =>
+                                  liftIO (streamLocal.clearAcceptedPrefix (slicesLength slices))
                               | none => pure ()
                               liftIO (LeanIn.Task.Join.resolveFirst reply push (.ok ()))
                               let connections' :=

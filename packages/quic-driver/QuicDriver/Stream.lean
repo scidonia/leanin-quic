@@ -25,6 +25,75 @@ private def streamLiftIO {ε α : Type} (action : IO α) : LeanIn.Task.EAsync ε
 
 namespace StreamCore
 
+/-- A bounded slice of an owned `ByteArray` used by the local send queue. The invariant is
+`offset + length ≤ bytes.size`, and empty slices are never stored. -/
+structure ChunkSlice where
+  bytes : ByteArray
+  offset : Nat := 0
+  length : Nat := 0
+  deriving Inhabited, DecidableEq, BEq
+
+instance : Repr ChunkSlice where
+  reprPrec slice _ :=
+    s!"ChunkSlice({reprStr slice.bytes.toList}, {slice.offset}, {slice.length})"
+
+namespace ChunkSlice
+
+/-- Whole non-empty `ByteArray` as a slice, or `none` for an empty chunk. -/
+def whole? (bytes : ByteArray) : Option ChunkSlice :=
+  if bytes.size == 0 then none
+  else some { bytes := bytes, offset := 0, length := bytes.size }
+
+end ChunkSlice
+
+/-- Exact total byte length of an ordered slice queue. -/
+def slicesLength (slices : Array ChunkSlice) : Nat :=
+  slices.foldl (fun acc slice => acc + slice.length) 0
+
+/-- Copy the bytes of one slice into a fresh array. -/
+def sliceData (slice : ChunkSlice) : Array UInt8 :=
+  slice.bytes.data.extract slice.offset (slice.offset + slice.length)
+
+/-- Materialize the ordered slices into one byte list at the engine boundary. -/
+def materializeSlices (slices : Array ChunkSlice) : Quic.Bytes :=
+  (slices.foldl (fun acc slice => acc ++ sliceData slice) (#[] : Array UInt8)).toList
+
+private partial def materializePrefixAux (slices : Array ChunkSlice) (i remaining : Nat)
+    (acc : Array UInt8) : Array UInt8 :=
+  if i >= slices.size || remaining == 0 then acc
+  else
+    let slice := slices[i]!
+    let count := min slice.length remaining
+    let next :=
+      if count == 0 then acc
+      else acc ++ slice.bytes.data.extract slice.offset (slice.offset + count)
+    materializePrefixAux slices (i + 1) (remaining - count) next
+
+/-- Materialize at most the first `n` bytes of the ordered slices at the engine boundary. -/
+def materializePrefix (slices : Array ChunkSlice) (n : Nat) : Quic.Bytes :=
+  (materializePrefixAux slices 0 n #[]).toList
+
+private partial def dropPrefixAux (slices : Array ChunkSlice) (i remaining : Nat)
+    (acc : Array ChunkSlice) (consumed : Nat) : Array ChunkSlice × Nat :=
+  if i >= slices.size then
+    (acc, consumed)
+  else if remaining == 0 then
+    (acc ++ slices.extract i slices.size, consumed)
+  else
+    let slice := slices[i]!
+    if slice.length <= remaining then
+      dropPrefixAux slices (i + 1) (remaining - slice.length) acc (consumed + slice.length)
+    else
+      let kept := { slice with
+        offset := slice.offset + remaining
+        length := slice.length - remaining }
+      (acc.push kept ++ slices.extract (i + 1) slices.size, consumed + remaining)
+
+/-- Drop up to `n` bytes from the front of the ordered slice queue and report the consumed
+byte count, adjusting a partially consumed slice's offset and length. -/
+def dropPrefix (slices : Array ChunkSlice) (n : Nat) : Array ChunkSlice × Nat :=
+  dropPrefixAux slices 0 n #[] 0
+
 /-- A non-locking single-writer cell over `OwnerLaneCell`: all access happens on the session's
 owner lane, with no mutex on the read/modify/write path. -/
 structure OwnerCell (α : Type) where
@@ -65,7 +134,7 @@ end StreamCore
 
 private structure StreamLocalState where
   /-- Ordered locally written chunks not yet accepted by a flush submission. -/
-  chunks : Array ByteArray := #[]
+  chunks : Array StreamCore.ChunkSlice := #[]
   /-- Exact total byte length of `chunks`. -/
   sendBuffered : Nat := 0
   /-- Whether this handle can no longer be used (local close, shutdown, or connection close). -/
@@ -220,33 +289,15 @@ private def wakeWriters (impl : Impl) : IO Unit := do
 private def wakeWritersOf (streamLocal : StreamLocal) : IO Unit :=
   wakeWriters (toImpl streamLocal)
 
-/-- Materialize the ordered chunk queue into one byte list for an engine boundary. -/
-private def materializeChunks (chunks : Array ByteArray) : Quic.Bytes :=
-  (chunks.foldl (fun acc (chunk : ByteArray) => acc ++ chunk.data) (#[] : Array UInt8)).toList
-
-/-- Consume a byte prefix from an ordered chunk list, returning the remaining chunks and the
-number of bytes consumed, or `none` when the chunks do not start with the given prefix. -/
-private partial def consumeChunks (chunks : List ByteArray) (data : List UInt8)
-    (consumed : Nat) : Option (List ByteArray × Nat) :=
-  match data with
-  | [] => some (chunks, consumed)
-  | _ =>
-      match chunks with
-      | [] => none
-      | chunk :: rest =>
-          let chunkBytes := chunk.toList
-          if data.length < chunkBytes.length then
-            if chunkBytes.take data.length == data then
-              let suffix := chunkBytes.drop data.length
-              some (ByteArray.mk suffix.toArray :: rest, consumed + data.length)
-            else
-              none
-          else
-            if chunkBytes == data.take chunkBytes.length then
-              consumeChunks rest (data.drop chunkBytes.length)
-                (consumed + chunkBytes.length)
-            else
-              none
+/-- Normalize owned chunks to non-empty whole slices without copying their bytes. -/
+private def normalizeOwnedChunks (chunks : Array ByteArray) :
+    Array StreamCore.ChunkSlice × Nat :=
+  chunks.foldl
+    (fun (acc : Array StreamCore.ChunkSlice × Nat) (chunk : ByteArray) =>
+      match StreamCore.ChunkSlice.whole? chunk with
+      | none => acc
+      | some slice => (acc.1.push slice, acc.2 + slice.length))
+    (#[], 0)
 
 private def checkOpen (st : StreamLocalState) : Except DriverError Unit :=
   if st.localClosed then
@@ -311,25 +362,28 @@ private def awaitUnitJoin (join : LeanIn.Task.Join Unit) :
     LeanIn.Task.EAsync DriverError Unit :=
   ⟨fun k ctx => LeanIn.Task.Join.onReady join ctx (fun _ ctx' => k (.ok ()) ctx')⟩
 
-private partial def writeLoop (streamLocal : StreamLocal) (bytes : Quic.Bytes) :
-    LeanIn.Task.EAsync DriverError Unit := do
+private partial def writeSlicesLoop (streamLocal : StreamLocal)
+    (slices : Array StreamCore.ChunkSlice) (total : Nat) :
+    LeanIn.Task.EAsync DriverError Nat := do
   let impl := toImpl streamLocal
   let attempt : WriteStep ← streamLiftIO (impl.storage.atomically do
     let st ← get
     match checkOpen st with
     | .error error => pure (.failed error)
     | .ok () =>
-        if bytes.length > st.maxBuffer then
+        if total > st.maxBuffer then
           pure (.failed .sendBufferLimitExceeded)
-        else if st.sendBuffered + bytes.length ≤ st.maxBuffer then
+        else if total == 0 then
+          pure .accepted
+        else if st.sendBuffered + total ≤ st.maxBuffer then
           set { st with
-                chunks := st.chunks.push (ByteArray.mk bytes.toArray)
-                sendBuffered := st.sendBuffered + bytes.length }
+                chunks := st.chunks ++ slices
+                sendBuffered := st.sendBuffered + total }
           pure .accepted
         else
           pure .parked)
   match attempt with
-  | .accepted => pure ()
+  | .accepted => pure total
   | .failed error => throw error
   | .parked =>
       let waiter ← streamLiftIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
@@ -338,54 +392,87 @@ private partial def writeLoop (streamLocal : StreamLocal) (bytes : Quic.Bytes) :
         match checkOpen st with
         | .error error => pure (.failed error)
         | .ok () =>
-            if bytes.length > st.maxBuffer then
+            if total > st.maxBuffer then
               pure (.failed .sendBufferLimitExceeded)
-            else if st.sendBuffered + bytes.length ≤ st.maxBuffer then
+            else if total == 0 then
+              pure .accepted
+            else if st.sendBuffered + total ≤ st.maxBuffer then
               set { st with
-                    chunks := st.chunks.push (ByteArray.mk bytes.toArray)
-                    sendBuffered := st.sendBuffered + bytes.length }
+                    chunks := st.chunks ++ slices
+                    sendBuffered := st.sendBuffered + total }
               pure .accepted
             else
               set { st with writers := waiter :: st.writers }
               pure .parked)
       match step with
-      | .accepted => pure ()
+      | .accepted => pure total
       | .failed error => throw error
       | .parked =>
           awaitUnitJoin waiter
-          writeLoop streamLocal bytes
+          writeSlicesLoop streamLocal slices total
 
-/-- Buffer bytes for later submission on this stream. Accepts the whole buffer when it fits
-within the configured bound, parks while buffered bytes plus the write exceed the bound until a
-flush acceptance, reset, local release or connection close wakes the writer, and refuses a
-single write larger than the bound with `sendBufferLimitExceeded` without mutating the buffer. -/
-def write (streamLocal : StreamLocal) (bytes : Quic.Bytes) :
-    LeanIn.Task.EAsync DriverError Unit :=
-  writeLoop streamLocal bytes
+/-- Buffer a borrowed `ByteArray` for later submission on this stream. The input is copied once
+into an owned chunk at acceptance (no list conversion); the bounded backpressure, writer parking,
+and typed refusal semantics match the legacy list write. -/
+def writeBytes (streamLocal : StreamLocal) (bytes : ByteArray) :
+    LeanIn.Task.EAsync DriverError Unit := do
+  let impl := toImpl streamLocal
+  let pre : Except DriverError Unit ← streamLiftIO (impl.storage.atomically do
+    let st ← get
+    match checkOpen st with
+    | .error error => pure (.error error)
+    | .ok () =>
+        if bytes.size > st.maxBuffer then
+          pure (.error .sendBufferLimitExceeded)
+        else
+          pure (.ok ()))
+  match pre with
+  | .error error => throw error
+  | .ok () =>
+      if bytes.size == 0 then
+        let _ ← writeSlicesLoop streamLocal #[] 0
+        pure ()
+      else
+        let owned := bytes.extract 0 bytes.size
+        let slice : StreamCore.ChunkSlice :=
+          { bytes := owned, offset := 0, length := owned.size }
+        let _ ← writeSlicesLoop streamLocal #[slice] owned.size
+        pure ()
+
+/-- Append owned chunks all-or-nothing into the bounded send buffer with no ingress copy,
+skipping empty chunks. Returns the number of accepted bytes; refuses with
+`sendBufferLimitExceeded` without mutating when the non-empty total exceeds the bound, and parks
+under backpressure until room is released. The chunks remain buffered until a later flush or
+finish submits them. -/
+def writeOwned (streamLocal : StreamLocal) (chunks : Array ByteArray) :
+    LeanIn.Task.EAsync DriverError Nat := do
+  let (slices, total) := normalizeOwnedChunks chunks
+  writeSlicesLoop streamLocal slices total
 
 def flushSnapshot (streamLocal : StreamLocal) :
-    IO (Except DriverError (Option Quic.Bytes)) :=
+    IO (Except DriverError (Option (Array StreamCore.ChunkSlice))) :=
   (toImpl streamLocal).storage.atomically do
     let st ← get
     match checkOpen st with
     | .error error => pure (.error error)
     | .ok () =>
         if st.sendBuffered == 0 then pure (.ok none)
-        else pure (.ok (some (materializeChunks st.chunks)))
+        else pure (.ok (some st.chunks))
 
-def clearFlush (streamLocal : StreamLocal) (data : Quic.Bytes) : IO Unit := do
+/-- Clear the accepted prefix of `n` bytes from the send buffer by byte count, adjusting a
+partially consumed slice's offset and length without materializing or comparing lists. -/
+def clearAcceptedPrefix (streamLocal : StreamLocal) (n : Nat) : IO Unit := do
   let impl := toImpl streamLocal
   impl.storage.atomically do
     let st ← get
-    if st.sendBuffered >= data.length then
-      match consumeChunks st.chunks.toList data 0 with
-      | some (rest, consumed) =>
-          set { st with
-                chunks := rest.toArray
-                sendBuffered := st.sendBuffered - consumed }
-      | none => pure ()
-    else
+    if n == 0 then
       pure ()
+    else
+      let (remaining, consumed) := StreamCore.dropPrefix st.chunks n
+      set { st with
+            chunks := remaining
+            sendBuffered :=
+              if st.sendBuffered >= consumed then st.sendBuffered - consumed else 0 }
   wakeWriters impl
 
 def clearBuffer (streamLocal : StreamLocal) : IO Unit := do
@@ -394,14 +481,27 @@ def clearBuffer (streamLocal : StreamLocal) : IO Unit := do
     modify fun st => { st with chunks := #[], sendBuffered := 0 }
   wakeWriters impl
 
-/-- Append owned non-empty chunks to the ordered send queue with no ingress copy. -/
-def appendChunks (streamLocal : StreamLocal) (chunks : Array ByteArray) : IO Unit :=
+/-- Append owned non-empty chunks all-or-nothing into the bounded send queue with no ingress
+copy, returning the accepted byte count or a typed refusal without mutating on failure. -/
+def appendOwnedChunks (streamLocal : StreamLocal) (chunks : Array ByteArray) :
+    IO (Except DriverError Nat) := do
+  let (slices, total) := normalizeOwnedChunks chunks
   (toImpl streamLocal).storage.atomically do
-    let nonEmpty := chunks.filter (fun chunk => chunk.size > 0)
-    let total := nonEmpty.foldl (fun acc chunk => acc + chunk.size) 0
-    modify fun st => { st with
-      chunks := st.chunks ++ nonEmpty
-      sendBuffered := st.sendBuffered + total }
+    let st ← get
+    match checkOpen st with
+    | .error error => pure (.error error)
+    | .ok () =>
+        if total > st.maxBuffer then
+          pure (.error .sendBufferLimitExceeded)
+        else if total == 0 then
+          pure (.ok 0)
+        else if st.sendBuffered + total ≤ st.maxBuffer then
+          set { st with
+                chunks := st.chunks ++ slices
+                sendBuffered := st.sendBuffered + total }
+          pure (.ok total)
+        else
+          pure (.error .sendBufferLimitExceeded)
 
 /-- Record that a local STOP_SENDING error code was sent. -/
 def markStopSendingSent (streamLocal : StreamLocal) (code : Nat) : IO Unit :=
@@ -964,7 +1064,10 @@ immediately with an already-settled `EAsync` when the operation can be applied i
 parked wait awaits a `Join` registered inline on owner-lane state. Absent for the server queue
 path. -/
 structure DirectStreamOps where
-  write : Quic.StreamId → StreamLocal → Quic.Bytes → LeanIn.Task.EAsync DriverError Unit
+  writeBytes : Quic.StreamId → StreamLocal → ByteArray →
+      LeanIn.Task.EAsync DriverError Unit
+  writeOwned : Quic.StreamId → StreamLocal → Array ByteArray →
+      LeanIn.Task.EAsync DriverError Nat
   flush : Quic.StreamId → StreamLocal → LeanIn.Task.EAsync DriverError Unit
   finish : Quic.StreamId → StreamLocal → LeanIn.Task.EAsync DriverError Unit
   reset : Quic.StreamId → StreamLocal → Nat → LeanIn.Task.EAsync DriverError Unit
@@ -1181,18 +1284,40 @@ def kind (handle : StreamHandle) : Quic.StreamType :=
 def closed (handle : StreamHandle) : IO Bool :=
   StreamLocal.isClosed (toImpl handle).streamLocal
 
-/-- Buffer bytes for later submission on this stream, within the configured bound and with
-backpressure while the bound is reached. Refuses a locally closed handle, an owning connection
-that closed or timed out, a peer reset, a peer STOP_SENDING send-side signal, or a single write
-larger than the configured bound with the matching typed error. -/
-def write (handle : StreamHandle) (bytes : Quic.Bytes) :
+/-- Buffer a borrowed `ByteArray` for later submission on this stream, copying it once into an
+owned chunk without list conversion. Accepts the whole buffer when it fits within the configured
+bound, parks while buffered bytes plus the write exceed the bound until a flush acceptance, reset,
+local release or connection close wakes the writer, and refuses a single write larger than the
+bound with `sendBufferLimitExceeded` without mutating the buffer. -/
+def writeBytes (handle : StreamHandle) (bytes : ByteArray) :
     LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl handle
   let ops := StreamCore.StreamBackend.opsOf impl.backend
   ops.guard
   match ops.direct with
-  | some direct => direct.write impl.id impl.streamLocal bytes
-  | none => StreamLocal.write impl.streamLocal bytes
+  | some direct => direct.writeBytes impl.id impl.streamLocal bytes
+  | none => StreamLocal.writeBytes impl.streamLocal bytes
+
+/-- Append owned chunks all-or-nothing into this stream's bounded send buffer with no ingress
+copy, skipping empty chunks and returning the accepted byte count. Refuses with
+`sendBufferLimitExceeded` without mutating when the non-empty total exceeds the configured bound,
+parks under backpressure until room is released, and leaves submission to `flush` and `finish`.
+Refuses a locally closed handle, a closed or idle-timed-out connection, or a peer reset or
+STOP_SENDING with the matching typed error. -/
+def writeOwned (handle : StreamHandle) (chunks : Array ByteArray) :
+    LeanIn.Task.EAsync DriverError Nat := do
+  let impl := toImpl handle
+  let ops := StreamCore.StreamBackend.opsOf impl.backend
+  ops.guard
+  match ops.direct with
+  | some direct => direct.writeOwned impl.id impl.streamLocal chunks
+  | none => StreamLocal.writeOwned impl.streamLocal chunks
+
+/-- Compatibility adapter for the list-based write: converts the list once into a `ByteArray`
+and delegates to `writeBytes` with identical bounded backpressure and typed refusal behavior. -/
+def write (handle : StreamHandle) (bytes : Quic.Bytes) :
+    LeanIn.Task.EAsync DriverError Unit :=
+  writeBytes handle (ByteArray.mk bytes.toArray)
 
 /-- Submit the buffered bytes with an engine `writeStream` (`fin = false`) event and clear the
 submitted prefix only when the engine accepts it. The owner-lane loop takes the buffer snapshot

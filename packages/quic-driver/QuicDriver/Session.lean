@@ -1358,7 +1358,9 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
           match ← liftIO (streamLocal.flushSnapshot) with
           | .error error => liftIO (appendUnitResolution control reply (.error error))
           | .ok none => liftIO (appendUnitResolution control reply (.ok ()))
-          | .ok (some data) =>
+          | .ok (some slices) =>
+              let data := materializeSlices slices
+              let accepted := slicesLength slices
               let (driver, counters) ← liftIO (impl.core.atomically do
                 let st ← get
                 pure (st.driver, st.counters))
@@ -1374,7 +1376,7 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
                   let driver' := driverOf state' driver.peerAddr actions
                   let (_, signals) ← applyClientEffects control driver' counters actions policy
                   liftIO (recordSignalsCurrent control signals)
-                  liftIO (streamLocal.clearFlush data)
+                  liftIO (streamLocal.clearAcceptedPrefix accepted)
                   liftIO (appendUnitResolution control reply (.ok ()))
   | .finishStream sid reply =>
       match ← liftIO (impl.core.atomically do pure (StreamSideState.findLocal? (← get).streams sid)) with
@@ -1389,7 +1391,7 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
                 pure (st.driver, st.counters))
               let event : Quic.Connection.Engine.Event :=
                 match snapshot with
-                | some data => .writeStream sid data true
+                | some slices => .writeStream sid (materializeSlices slices) true
                 | none => .finishStream sid
               match ← liftIO (Bridge.step impl.bridge impl.crypto now driver.state event) with
               | .error error =>
@@ -1403,7 +1405,8 @@ private def handleDataMsg (control : ClientControl) (now : Quic.Time)
                   let (_, signals) ← applyClientEffects control driver' counters actions policy
                   liftIO (recordSignalsCurrent control signals)
                   match snapshot with
-                  | some data => liftIO (streamLocal.clearFlush data)
+                  | some slices =>
+                      liftIO (streamLocal.clearAcceptedPrefix (slicesLength slices))
                   | none => pure ()
                   liftIO (appendUnitResolution control reply (.ok ()))
   | .resetStream sid code reply =>
@@ -1715,7 +1718,7 @@ private def liveApplyAction (control : ClientControl) (now : Quic.Time)
             pure (StreamSideState.findLocal? (← get).streams sid)) with
         | some streamLocal =>
             try
-              streamLocal.write data
+              streamLocal.writeBytes (ByteArray.mk data.toArray)
               pure (.applied [])
             catch error =>
               match turnDeferCause error with
@@ -1738,8 +1741,9 @@ private def liveApplyAction (control : ClientControl) (now : Quic.Time)
                 | .streamStopped _ => pure (.deferred .closed)
                 | _ => pure (.deferred .capacity)
             | .ok none => pure (.applied [])
-            | .ok (some data) =>
-                applyEvent (.writeStream sid data false) (liftIO (streamLocal.clearFlush data))
+            | .ok (some slices) =>
+                applyEvent (.writeStream sid (materializeSlices slices) false)
+                  (liftIO (streamLocal.clearAcceptedPrefix (slicesLength slices)))
   | .resetStream sid code =>
       if status == .closing || status == .closed then pure (.deferred .closed)
       else
@@ -2362,11 +2366,17 @@ private def directEngineStepIO (control : ClientControl) (now : Quic.Time)
       recordSignalsPending control signals
       pure (.ok signals)
 
-private def directWrite (control : ClientControl) (_sid : Quic.StreamId)
-    (streamLocal : StreamLocal) (bytes : Quic.Bytes) :
+private def directWriteBytes (control : ClientControl) (_sid : Quic.StreamId)
+    (streamLocal : StreamLocal) (bytes : ByteArray) :
     LeanIn.Task.EAsync DriverError Unit := do
   directIdleOK control
-  StreamLocal.write streamLocal bytes
+  StreamLocal.writeBytes streamLocal bytes
+
+private def directWriteOwned (control : ClientControl) (_sid : Quic.StreamId)
+    (streamLocal : StreamLocal) (chunks : Array ByteArray) :
+    LeanIn.Task.EAsync DriverError Nat := do
+  directIdleOK control
+  StreamLocal.writeOwned streamLocal chunks
 
 private def directFlush (control : ClientControl) (sid : Quic.StreamId)
     (streamLocal : StreamLocal) : LeanIn.Task.EAsync DriverError Unit := do
@@ -2377,12 +2387,14 @@ private def directFlush (control : ClientControl) (sid : Quic.StreamId)
       match ← liftIO streamLocal.flushSnapshot with
       | .error error => throw error
       | .ok none => pure ()
-      | .ok (some data) =>
+      | .ok (some slices) =>
+          let data := materializeSlices slices
+          let accepted := slicesLength slices
           let now ← liftIO (toImpl control).clock.now
           match ← liftIO (directEngineStepIO control now (.writeStream sid data false)) with
           | .error error => throw error
           | .ok _ =>
-              liftIO (streamLocal.clearFlush data)
+              liftIO (streamLocal.clearAcceptedPrefix accepted)
               settleDirectTurn control
 
 private def directFinish (control : ClientControl) (sid : Quic.StreamId)
@@ -2401,13 +2413,14 @@ private def directFinish (control : ClientControl) (sid : Quic.StreamId)
               let now ← liftIO (toImpl control).clock.now
               let event : Quic.Connection.Engine.Event :=
                 match snapshot with
-                | some data => .writeStream sid data true
+                | some slices => .writeStream sid (materializeSlices slices) true
                 | none => .finishStream sid
               match ← liftIO (directEngineStepIO control now event) with
               | .error error => throw error
               | .ok _ =>
                   match snapshot with
-                  | some data => liftIO (streamLocal.clearFlush data)
+                  | some slices =>
+                      liftIO (streamLocal.clearAcceptedPrefix (slicesLength slices))
                   | none => pure ()
                   liftIO streamLocal.markFinished
                   settleDirectTurn control
@@ -2688,8 +2701,10 @@ private def directClientClose (control : ClientControl) (sid : Quic.StreamId)
   | none => crossLaneClose control sid streamLocal
 
 private def directStreamOps (control : ClientControl) : StreamCore.DirectStreamOps :=
-  { write := fun sid streamLocal bytes =>
-      directWrite control sid streamLocal bytes
+  { writeBytes := fun sid streamLocal bytes =>
+      directWriteBytes control sid streamLocal bytes
+    writeOwned := fun sid streamLocal chunks =>
+      directWriteOwned control sid streamLocal chunks
     flush := fun sid streamLocal =>
       directFlush control sid streamLocal
     finish := fun sid streamLocal =>
@@ -2869,7 +2884,7 @@ private def drainHookBuffer (control : ClientControl) (now : Quic.Time)
     match ← streamLocal.flushSnapshot with
     | .error error => outcome := .error error; go := false
     | .ok none => go := false
-    | .ok (some data) =>
+    | .ok (some slices) =>
         let (driver, _) ← impl.core.atomically do
           let st ← get
           pure (st.driver, st.counters)
@@ -2880,15 +2895,15 @@ private def drainHookBuffer (control : ClientControl) (now : Quic.Time)
             if available == 0 then
               go := false
             else
-              let count := min data.length available
+              let count := min (slicesLength slices) available
               if count == 0 then
                 go := false
               else
-                let chunkPrefix := data.take count
+                let chunkPrefix := materializePrefix slices count
                 match ← hookEngineStep control now (.writeStream sid chunkPrefix false) with
                 | .error error => outcome := .error error; go := false
                 | .ok (_, _) =>
-                    streamLocal.clearFlush chunkPrefix
+                    streamLocal.clearAcceptedPrefix count
   pure outcome
 
 private def hookOlderBufferCause (control : ClientControl)
@@ -2980,8 +2995,7 @@ private def contextWriteOwnedIO (control : ClientControl) (now : Quic.Time)
     (sid : Quic.StreamId) (chunks : Array ByteArray) (fin : Bool) :
     IO (StreamOp WriteAccepted) := do
   let impl := toImpl control
-  let nonEmpty := chunks.filter (fun chunk => chunk.size > 0)
-  let total := nonEmpty.foldl (fun acc chunk => acc + chunk.size) 0
+  let total := chunks.foldl (fun acc chunk => acc + chunk.size) 0
   match ← contextStreamPrecheck control sid with
   | .error error => pure (.refused error)
   | .ok streamLocal =>
@@ -3037,26 +3051,29 @@ private def contextWriteOwnedIO (control : ClientControl) (now : Quic.Time)
                             else .bufferCapacity
                           pure (.deferred cause)
                         else
-                          streamLocal.appendChunks nonEmpty
-                          match ← streamLocal.flushSnapshot with
-                          | .error error =>
-                              streamLocal.clearBuffer
-                              pure (.refused error)
-                          | .ok none =>
-                              streamLocal.clearBuffer
-                              pure (.refused (.engine .invalidState))
-                          | .ok (some data) =>
-                              match ← hookEngineStep control now
-                                  (.writeStream sid data fin) with
+                          match ← streamLocal.appendOwnedChunks chunks with
+                          | .error error => pure (.refused error)
+                          | .ok _ =>
+                              match ← streamLocal.flushSnapshot with
                               | .error error =>
                                   streamLocal.clearBuffer
                                   pure (.refused error)
-                              | .ok (_, _) =>
-                                  streamLocal.clearFlush data
-                                  chargeHookWriteBytes control total
-                                  chargeHookOp control
-                                  if fin then streamLocal.markFinished
-                                  pure (.ok { accepted := total, finApplied := fin })
+                              | .ok none =>
+                                  streamLocal.clearBuffer
+                                  pure (.refused (.engine .invalidState))
+                              | .ok (some slices) =>
+                                  let data := materializeSlices slices
+                                  match ← hookEngineStep control now
+                                      (.writeStream sid data fin) with
+                                  | .error error =>
+                                      streamLocal.clearBuffer
+                                      pure (.refused error)
+                                  | .ok (_, _) =>
+                                      streamLocal.clearAcceptedPrefix (slicesLength slices)
+                                      chargeHookWriteBytes control total
+                                      chargeHookOp control
+                                      if fin then streamLocal.markFinished
+                                      pure (.ok { accepted := total, finApplied := fin })
 
 private def contextTakeDataIO (control : ClientControl) (now : Quic.Time)
     (sid : Quic.StreamId) (maxBytes : Nat) : IO TakeDataResult := do
@@ -3198,13 +3215,14 @@ private def contextFinishIO (control : ClientControl) (now : Quic.Time)
             | .ok snapshot =>
                 let event : Quic.Connection.Engine.Event :=
                   match snapshot with
-                  | some data => .writeStream sid data true
+                  | some slices => .writeStream sid (materializeSlices slices) true
                   | none => .finishStream sid
                 match ← hookEngineStep control now event with
                 | .error error => pure (.error error)
                 | .ok (_, _) =>
                     match snapshot with
-                    | some data => streamLocal.clearFlush data
+                    | some slices =>
+                        streamLocal.clearAcceptedPrefix (slicesLength slices)
                     | none => pure ()
                     streamLocal.markFinished
                     pure (.ok ())
