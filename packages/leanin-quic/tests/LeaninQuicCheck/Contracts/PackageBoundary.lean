@@ -132,6 +132,14 @@ private def leaninRequireTag? (lakefile : String) : Option String :=
       | _ => none
   | none => none
 
+private def hasLeaninCoreRequirement (lakefile : String) : Bool :=
+  (trimmedLinesOf lakefile).any fun line =>
+    line.startsWith "require «leanin-core»" || line.startsWith "require leanin-core"
+
+private def isCrossPackageCachePath (dir : String) : Bool :=
+  dir.startsWith "../" || dir.contains "/../" ||
+    (dir.contains ".lake/packages/" && !dir.startsWith ".lake/packages/leanin/leanin-core")
+
 private def jsonString? (json : Lean.Json) (key : String) : Option String :=
   match Lean.Json.getObjVal? json key with
   | .error _ => none
@@ -139,6 +147,22 @@ private def jsonString? (json : Lean.Json) (key : String) : Option String :=
       match Lean.Json.getStr? value with
       | .error _ => none
       | .ok text => some text
+
+private def jsonBool? (json : Lean.Json) (key : String) : Option Bool :=
+  match Lean.Json.getObjVal? json key with
+  | .error _ => none
+  | .ok value =>
+      match Lean.Json.getBool? value with
+      | .error _ => none
+      | .ok flag => some flag
+
+private def jsonNullField? (json : Lean.Json) (key : String) : Bool :=
+  match Lean.Json.getObjVal? json key with
+  | .error _ => false
+  | .ok value =>
+      match value with
+      | .null => true
+      | _ => false
 
 private def parseManifestPackages (text : String) : Option (Array Lean.Json) :=
   match Lean.Json.parse text with
@@ -253,10 +277,31 @@ def packageBoundaryContractGroups : IO (List CheckGroup) := do
         match quicEntries with
         | entry :: _ => some entry
         | [] => none
+      let coreEntries : List Lean.Json :=
+        match manifestPackages? with
+        | some packages =>
+            packages.toList.filter fun entry =>
+              jsonString? entry "name" == some "«leanin-core»"
+        | none => []
+      let coreEntry? : Option Lean.Json :=
+        match coreEntries with
+        | [entry] => some entry
+        | _ => none
 
       let leaninTag? := leaninRequireTag? pkgLakefile
       let leaninRev? := leaninEntry?.bind fun entry => jsonString? entry "rev"
       let leaninInputRev? := leaninEntry?.bind fun entry => jsonString? entry "inputRev"
+      let leaninUrl? := leaninEntry?.bind fun entry => jsonString? entry "url"
+      let leaninSubDirNull :=
+        match leaninEntry? with
+        | some entry => jsonNullField? entry "subDir"
+        | none => false
+      let coreType? := coreEntry?.bind fun entry => jsonString? entry "type"
+      let coreInherited? := coreEntry?.bind fun entry => jsonBool? entry "inherited"
+      let coreDir? := coreEntry?.bind fun entry => jsonString? entry "dir"
+      let coreCopy? := coreEntry?.bind fun entry => jsonBool? entry "copy"
+      let coreConfigFile? := coreEntry?.bind fun entry => jsonString? entry "configFile"
+      let coreDirText := coreDir?.getD ""
       let quicLakefilePath? := quicRequirePath? pkgLakefile
       let quicManifestDir? := quicEntry?.bind fun entry => jsonString? entry "dir"
 
@@ -285,8 +330,11 @@ def packageBoundaryContractGroups : IO (List CheckGroup) := do
           line == s!"lean_lib {name}" || line.startsWith s!"lean_lib {name} "
       let rootHasNoLeaninRequirement := !hasLeaninRequirement rootLakefile
       let leaninRequirementControl :=
-        "lean_lib Quic\nrequire leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.28.1\"\n"
+        "lean_lib Quic\nrequire leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.29.0\"\n"
       let leaninRequirementDetectorPositive := hasLeaninRequirement leaninRequirementControl
+      let coreRequirementControl :=
+        "require «leanin-core» from git \"https://github.com/scidonia/leanin.git\" / \"leanin-core\"\n"
+      let coreRequirementDetectorPositive := hasLeaninCoreRequirement coreRequirementControl
       let toolchainOk :=
         pkgTool? == some "leanprover/lean4:v4.35.0" && pkgTool? == rootTool?
 
@@ -305,9 +353,11 @@ def packageBoundaryContractGroups : IO (List CheckGroup) := do
             (hasExactLine pkgLakefile "fixedToolchain := true"),
           checkBool "package lakefile requires quic from ../.."
             (hasExactLine pkgLakefile "require quic from \"../..\""),
-          checkBool "package lakefile requires leanin from git at v0.28.1"
+          checkBool "package lakefile requires leanin from git at v0.29.0"
             (hasExactLine pkgLakefile
-              "require leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.28.1\""),
+              "require leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.29.0\""),
+          checkBool "package lakefile does not explicitly require «leanin-core», and the core-require detector flags a require control while the current lakefile is negative"
+            (!hasLeaninCoreRequirement pkgLakefile && coreRequirementDetectorPositive),
           checkBool "package lakefile declares lean_exe «leanin-quic-check»"
             ((trimmedLinesOf pkgLakefile).any fun line =>
               line.startsWith "lean_exe «leanin-quic-check»"),
@@ -316,9 +366,20 @@ def packageBoundaryContractGroups : IO (List CheckGroup) := do
           checkEq "lake-manifest.json top-level name is «leanin-quic»"
             (some "«leanin-quic»") manifestTopName?,
           checkEq "leanin manifest rev equals pinned revision"
-            (some "4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3") leaninRev?,
+            (some "494592a7937e45527a676d200f78b5e298e671c5") leaninRev?,
           checkEq "leanin manifest inputRev equals lakefile required tag"
             leaninTag? leaninInputRev?,
+          checkEq "leanin manifest URL equals pinned repository"
+            (some "https://github.com/scidonia/leanin.git") leaninUrl?,
+          checkBool "leanin manifest subDir is null"
+            leaninSubDirNull,
+          checkBool "lake-manifest.json contains exactly one «leanin-core» path entry"
+            (manifestPackages?.isSome && coreEntries.length == 1 && coreType? == some "path"),
+          checkBool "carrier «leanin-core» entry is inherited path .lake/packages/leanin/leanin-core with copy false, configFile lakefile.lean, and no cross-package cache path"
+            (coreInherited? == some true && coreCopy? == some false &&
+              coreConfigFile? == some "lakefile.lean" &&
+              coreDir? == some ".lake/packages/leanin/leanin-core" &&
+              !isCrossPackageCachePath coreDirText),
           checkEq "quic manifest dir equals lakefile require path"
             quicLakefilePath? quicManifestDir?,
           checkBool "package lean-toolchain matches v4.35.0 and root lean-toolchain"

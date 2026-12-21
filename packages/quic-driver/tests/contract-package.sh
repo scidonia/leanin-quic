@@ -8,6 +8,9 @@ cd "$root"
 pkg="packages/quic-driver"
 manifest="$pkg/lake-manifest.json"
 fixtures="$pkg/tests/fixtures"
+fixture_bundle="$fixtures/leanin-v0.29.0.bundle"
+superseded_bundle="$fixtures/leanin-v0.28.1.bundle"
+old_bundle="$fixtures/leanin-v0.27.0.bundle"
 
 fail() {
   printf 'FAIL PKG1: %s\n' "$*" >&2
@@ -46,14 +49,15 @@ for path in \
   "$pkg/tests/contract-root-ffi-free.sh" \
   "$fixtures/sc-crypto-lean-v0.2.0.bundle" \
   "$fixtures/sc-tls-lean-v0.8.0.bundle" \
-  "$fixtures/leanin-v0.28.1.bundle"; do
+  "$fixture_bundle"; do
   [[ -f "$path" ]] || fail "$path is missing"
 done
-old_bundle="$fixtures/leanin-v0.27.0.bundle"
-[[ -e "$fixtures/leanin-v0.28.1.bundle" ]] ||
-  fail "control failed: bundle existence detector did not report $fixtures/leanin-v0.28.1.bundle"
+[[ -e "$fixture_bundle" ]] ||
+  fail "control failed: bundle existence detector did not report $fixture_bundle"
+[[ ! -e "$superseded_bundle" ]] ||
+  fail "superseded fixture bundle $superseded_bundle is still present"
 [[ ! -e "$old_bundle" ]] ||
-  fail "superseded fixture bundle $old_bundle is still present"
+  fail "older superseded fixture bundle $old_bundle is still present"
 
 [[ -n "$(find "$pkg/check/QuicDriverCheck/Contracts" -maxdepth 1 -name '*.lean' -print -quit)" ]] ||
   fail "$pkg/check/QuicDriverCheck/Contracts has no Lean modules"
@@ -121,10 +125,16 @@ if not isinstance(packages, list):
     raise SystemExit("manifest has no top-level packages array")
 
 path_expected = {
-    "quic": "../..",
-    "«quic-crypto»": "../quic-crypto",
-    "«leanin-quic»": "../leanin-quic",
-    "«quic-tls»": "../quic-tls",
+    "quic": {"dir": "../..", "inherited": False, "copy": False},
+    "«quic-crypto»": {"dir": "../quic-crypto", "inherited": False, "copy": False},
+    "«leanin-quic»": {"dir": "../leanin-quic", "inherited": False, "copy": False},
+    "«quic-tls»": {"dir": "../quic-tls", "inherited": False, "copy": False},
+    "«leanin-core»": {
+        "dir": ".lake/packages/leanin/leanin-core",
+        "inherited": True,
+        "copy": False,
+        "configFile": "lakefile.lean",
+    },
 }
 git_expected = {
     "«sc-crypto-ffi»": {
@@ -142,8 +152,8 @@ git_expected = {
     "leanin": {
         "url": "https://github.com/scidonia/leanin.git",
         "subDir": None,
-        "inputRev": "v0.28.1",
-        "rev": "4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3",
+        "inputRev": "v0.29.0",
+        "rev": "494592a7937e45527a676d200f78b5e298e671c5",
     },
 }
 
@@ -163,16 +173,17 @@ for entry in path_entries:
         raise SystemExit(f"duplicate package entry for {name!r}")
     by_name[name] = entry
 
-for name, expected_dir in path_expected.items():
+for name, expected in path_expected.items():
     entry = by_name.get(name)
     if entry is None:
         raise SystemExit(f"missing path package entry {name!r}")
-    if entry.get("dir") != expected_dir:
-        raise SystemExit(f"{name} dir expected {expected_dir!r}, observed {entry.get('dir')!r}")
-    if entry.get("inherited") is not False:
-        raise SystemExit(f"{name} inherited expected false, observed {entry.get('inherited')!r}")
-    if entry.get("copy") is not False:
-        raise SystemExit(f"{name} copy expected false, observed {entry.get('copy')!r}")
+    for key, value in expected.items():
+        if entry.get(key) != value:
+            raise SystemExit(f"{name} {key} expected {value!r}, observed {entry.get(key)!r}")
+    if name == "«leanin-core»" and ".." in entry.get("dir", ""):
+        raise SystemExit(
+            f"«leanin-core» dir must not use a cross-package cache path, observed {entry.get('dir')!r}"
+        )
 
 git_by_name = {}
 for entry in git_entries:
@@ -197,7 +208,7 @@ PY
 for bundle in \
   "$fixtures/sc-crypto-lean-v0.2.0.bundle" \
   "$fixtures/sc-tls-lean-v0.8.0.bundle" \
-  "$fixtures/leanin-v0.28.1.bundle"; do
+  "$fixture_bundle"; do
   [[ -s "$bundle" ]] || fail "fixture bundle $bundle is missing or empty"
 done
 
@@ -243,8 +254,13 @@ prepare_bare "$bare_crypto" "$root/$fixtures/sc-crypto-lean-v0.2.0.bundle" "v0.2
   "8541e02454cc9202f4bc681607d2ef726efc6662"
 prepare_bare "$bare_tls" "$root/$fixtures/sc-tls-lean-v0.8.0.bundle" "v0.8.0" \
   "766d720d0cc55416b634772b192f807265c2e6c2"
-prepare_bare "$bare_leanin" "$root/$fixtures/leanin-v0.28.1.bundle" "v0.28.1" \
-  "4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3"
+prepare_bare "$bare_leanin" "$root/$fixture_bundle" "v0.29.0" \
+  "494592a7937e45527a676d200f78b5e298e671c5"
+git -C "$bare_leanin" ls-tree -d --name-only "refs/tags/v0.29.0^{tree}" |
+  grep -Fxq 'leanin-core' ||
+  fail "bundle $fixture_bundle tree does not contain the leanin-core package directory"
+git -C "$bare_leanin" cat-file -e "refs/tags/v0.29.0:leanin-core/lakefile.lean" 2>/dev/null ||
+  fail "bundle $fixture_bundle tree does not contain leanin-core/lakefile.lean"
 
 mkdir -p "$tree" || fail "could not create temporary worktree copy"
 ( cd "$root" && tar --exclude='.git' --exclude='.lake' -cf - . ) | tar -xf - -C "$tree" ||
@@ -257,11 +273,13 @@ cmp -s "$root/$fixtures/sc-crypto-lean-v0.2.0.bundle" \
 cmp -s "$root/$fixtures/sc-tls-lean-v0.8.0.bundle" \
   "$tree/$fixtures/sc-tls-lean-v0.8.0.bundle" ||
   fail "temporary worktree copy does not contain an identical sc-tls bundle"
-cmp -s "$root/$fixtures/leanin-v0.28.1.bundle" \
-  "$tree/$fixtures/leanin-v0.28.1.bundle" ||
+cmp -s "$root/$fixture_bundle" \
+  "$tree/$fixture_bundle" ||
   fail "temporary worktree copy does not contain an identical leanin bundle"
+[[ ! -e "$tree/$superseded_bundle" ]] ||
+  fail "temporary worktree copy still contains superseded bundle $superseded_bundle"
 [[ ! -e "$tree/$old_bundle" ]] ||
-  fail "temporary worktree copy still contains superseded bundle $old_bundle"
+  fail "temporary worktree copy still contains older superseded bundle $old_bundle"
 cmp -s "$root/$pkg/tests/contract-package.sh" "$tree/$pkg/tests/contract-package.sh" ||
   fail "temporary worktree copy does not contain an identical contract-package.sh"
 probe_git="$workdir/find-probe-git"
@@ -297,7 +315,7 @@ control_urls=(
 control_revs=(
   "8541e02454cc9202f4bc681607d2ef726efc6662"
   "766d720d0cc55416b634772b192f807265c2e6c2"
-  "4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3"
+  "494592a7937e45527a676d200f78b5e298e671c5"
 )
 for index in 0 1 2; do
   url="${control_urls[$index]}"
@@ -324,8 +342,13 @@ if [[ "$negative_status" -eq 0 ]]; then
   fail "GIT_ALLOW_PROTOCOL=file did not refuse an https git ls-remote without the rewrite"
 fi
 
+build_cmd='cd packages/quic-driver && lake build && lake exe quic-driver-check'
+if printf '%s\n' "$build_cmd" |
+  grep -Eq '(^|[^[:alnum:]_])lake[[:space:]]+update([^[:alnum:]_]|$)'; then
+  fail "offline driver build command must not invoke lake update"
+fi
 set +e
-build_output="$(cd "$tree" && "${rewrite_git_env[@]}" nix develop --offline "path:$tree" -c bash -c 'cd packages/quic-driver && lake build && lake exe quic-driver-check' 2>&1)"
+build_output="$(cd "$tree" && "${rewrite_git_env[@]}" nix develop --offline "path:$tree" -c bash -c "$build_cmd" 2>&1)"
 build_status=$?
 set -e
 if [[ "$build_status" -ne 0 ]]; then
@@ -340,7 +363,7 @@ printf '%s\n' "$build_output" | grep -E '^all checks passed \(' >/dev/null ||
 
 for dep_spec in \
   "sc-crypto-ffi:8541e02454cc9202f4bc681607d2ef726efc6662" \
-  "leanin:4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3" \
+  "leanin:494592a7937e45527a676d200f78b5e298e671c5" \
   "tls:766d720d0cc55416b634772b192f807265c2e6c2"; do
   dep_name="${dep_spec%%:*}"
   dep_pin="${dep_spec#*:}"
@@ -352,5 +375,17 @@ for dep_spec in \
   [[ "$dep_rev" == "$dep_pin" ]] ||
     fail "fresh temporary copy materialized $dep_name at $dep_rev, expected $dep_pin"
 done
+
+materialized_core="$tree/packages/quic-driver/.lake/packages/leanin/leanin-core"
+[[ -f "$materialized_core/lakefile.lean" && -f "$materialized_core/LeanInCore.lean" ]] ||
+  fail "fresh temporary copy did not materialize leanin-core at packages/quic-driver/.lake/packages/leanin/leanin-core"
+cmp -s "$root/$manifest" "$tree/$manifest" ||
+  fail "fresh offline build modified packages/quic-driver/lake-manifest.json"
+cmp -s "$root/packages/leanin-quic/lake-manifest.json" \
+  "$tree/packages/leanin-quic/lake-manifest.json" ||
+  fail "fresh offline build modified packages/leanin-quic/lake-manifest.json"
+cmp -s "$root/packages/quic-interop/lake-manifest.json" \
+  "$tree/packages/quic-interop/lake-manifest.json" ||
+  fail "fresh offline build modified packages/quic-interop/lake-manifest.json"
 
 echo "ok   PKG1: package files, toolchain, lakefile requires, manifest pins, OpenSSL link, offline bundle provisioning, and build/check boundary verified"

@@ -1484,16 +1484,21 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   the executable block, and does not name `openssl` in `moreLinkObjs`;
   `lake-manifest.json` parses with four direct path entries (`quic` `../..`,
   `«quic-crypto»` `../quic-crypto`, `«leanin-quic»` `../leanin-quic`, `«quic-tls»`
-  `../quic-tls`, each `inherited: false` and `copy: false`) and exactly three transitive git
-  entries `inherited: true` with exact URLs, subdirectories, input revs, and revisions:
-  `«sc-crypto-ffi»` (`https://github.com/scidonia/sc-crypto-lean.git`,
-  `packages/sc-crypto-ffi`, `v0.2.0`, `8541e02454cc9202f4bc681607d2ef726efc6662`), `tls`
+  `../quic-tls`, each `inherited: false` and `copy: false`), one inherited path entry
+  `«leanin-core»` (`dir: ".lake/packages/leanin/leanin-core"`, `inherited: true`,
+  `copy: false`, `configFile: "lakefile.lean"`, with no cross-package cache path), and
+  exactly three transitive git entries `inherited: true` with exact URLs, subdirectories,
+  input revs, and revisions: `«sc-crypto-ffi»`
+  (`https://github.com/scidonia/sc-crypto-lean.git`, `packages/sc-crypto-ffi`, `v0.2.0`,
+  `8541e02454cc9202f4bc681607d2ef726efc6662`), `tls`
   (`https://github.com/scidonia/sc-tls-lean.git`, `v0.8.0`,
   `766d720d0cc55416b634772b192f807265c2e6c2`), and `leanin`
-  (`https://github.com/scidonia/leanin.git`, `v0.28.1`,
-  `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`); each fixture bundle exists and is non-empty,
-  the superseded `leanin-v0.27.0.bundle` is absent, `git bundle verify` passes, and the
-  bundle tags peel to those exact pinned commits; a
+  (`https://github.com/scidonia/leanin.git`, `v0.29.0`,
+  `494592a7937e45527a676d200f78b5e298e671c5`); the fixture bundles `sc-crypto-lean-v0.2.0.bundle`,
+  `sc-tls-lean-v0.8.0.bundle`, and `leanin-v0.29.0.bundle` exist and are non-empty, the
+  superseded `leanin-v0.28.1.bundle` and older `leanin-v0.27.0.bundle` are absent,
+  `git bundle verify` passes, the bundle tags peel to those exact pinned commits, and the
+  LeanIn bundle tree contains `leanin-core/lakefile.lean`; a
   fresh temporary copy of the worktree excludes `.git` and `.lake` at every depth and is
   byte-identical to the worktree files (excluding `.git`/`.lake`); three bare repositories
   are created from the bundles; under `GIT_CONFIG_COUNT=3` with each git URL rewritten via
@@ -1501,13 +1506,15 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_ALLOW_PROTOCOL=file`, and
   `GIT_TERMINAL_PROMPT=0`, positive controls resolve `git ls-remote <url> refs/heads/main`
   to each pinned revision and the negative control `git ls-remote
-  https://example.invalid/...` fails; `nix develop --offline "path:$TREE" -c bash -c 'cd
-  packages/quic-driver && lake build && lake exe quic-driver-check'` exits 0 with output
-  containing a line starting `ok   ` and a line starting `all checks passed (`; the fresh
-  copy's materialized dependency checkouts at
+  https://example.invalid/...` fails; fresh offline provisioning runs `lake build && lake
+  exe quic-driver-check` (never `lake update`, which would regenerate the cross-package
+  cache path) and exits 0 with output containing a line starting `ok   ` and a line
+  starting `all checks passed (`; the fresh copy's materialized dependency checkouts at
   `packages/quic-driver/.lake/packages/{sc-crypto-ffi,leanin,tls}` have HEADs equal to the
-  pinned revisions; temporary directories and files are removed on exit. The fixture
-  bundles are offline source fixtures for the exact pinned dependencies.
+  pinned revisions and the bundled `leanin-core` package is materialized at
+  `packages/quic-driver/.lake/packages/leanin/leanin-core`, while the three manifests retain
+  their exact bytes after the build; temporary directories and files are removed on exit.
+  The fixture bundles are offline source fixtures for the exact pinned dependencies.
 - **Focused command**:
   ```bash
   bash packages/quic-driver/tests/contract-package.sh

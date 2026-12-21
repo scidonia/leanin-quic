@@ -51,8 +51,8 @@ supplies a concrete `Quic.CryptoPrimitives` plus raw HKDF, AEAD (AES-128-GCM, AE
 ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and OS random bytes; the pure
 `Quic` library stays FFI-free, and its `CryptoPrimitives` interface maps only AES-128-GCM and
 ChaCha20-Poly1305, with AES-256-GCM on the package raw surface. The LeanIn carrier (Q6,
-`packages/leanin-quic`) is delivered over LeanIn v0.28.1 (tag commit
-`4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`): a client and server carrier on owner-pinned UDP
+`packages/leanin-quic`) is delivered over LeanIn v0.29.0 (tag commit
+`494592a7937e45527a676d200f78b5e298e671c5`): a client and server carrier on owner-pinned UDP
 endpoints with destination-CID demux, opaque connection and stream handles
 (`read`/`write`/`flush`/`close` plus `finish`/`reset`/`stopSending`), explicit clock timers,
 close, and typed errors, with injectable deterministic fake handshake and crypto seams and a
@@ -73,7 +73,7 @@ binding errors and close codes; its pure `QuicTls.Config`, mapping, and
 value, and the pure `Quic` library stays FFI-free. The delivered loopback connection driver
 (`packages/quic-driver`) requires the root `quic` package and the three adapter packages by
 path (`../quic-crypto`, `../leanin-quic`, `../quic-tls`) and pins `sc-crypto-ffi` v0.2.0,
-LeanIn v0.28.1, and `sc-tls-lean` v0.8.0 through its manifest. Its public `QuicDriver` module
+LeanIn v0.29.0, and `sc-tls-lean` v0.8.0 through its manifest. Its public `QuicDriver` module
 exposes typed `DriverError` (engine, transport, TLS, handle/stream closed, stream reset/stop
 codes, invalid configuration, endpoint failures, the owner-lane and turn refusals `wrongLane`,
 `turnReentrant`, `ownerWakeUnavailable`, `ownerWakeRefused`, and the stream lifecycle causes
@@ -192,13 +192,14 @@ credit observation, bounded send backpressure, directional views over `BufReader
 cover the new nullary causes' stable `Repr`/`BEq` and the ST17 machine check awaits the views
 as LeanIn machine operations. The package's `packages/quic-driver/tests/contract-package.sh`
 (PKG1) verifies its pinned manifest, tracked offline dependency fixture bundles, and a fresh
-offline loopback build and check, and
+offline loopback build and check (`lake build`, never `lake update`, which would regenerate the
+cross-package `leanin-core` path and break transitive builds), and
 `packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the FFI-free root
 `Quic` boundary with required root paths and approved-path drift checks and root `lake build`
 and `quic-check` green. The delivered independent OpenSSL QUIC peer interop package
 (`packages/quic-interop`) requires the root `quic` package and `packages/quic-driver` by path
 and inherits the driver's pinned
-`sc-crypto-ffi` v0.2.0, LeanIn v0.28.1, and `sc-tls-lean` v0.8.0 manifest pins; its
+`sc-crypto-ffi` v0.2.0, LeanIn v0.29.0, and `sc-tls-lean` v0.8.0 manifest pins; its
 `quic-interop-server` executable drives the delivered `QuicDriver.Server.start` with
 `QuicCrypto.primitives`, real `QuicTls.adapter`, and the live `LeanIn.Runtime.Clock.live` on
 loopback `127.0.0.1:0` with ALPN `h3`, and its executable `interop.sh` check drives that
@@ -259,10 +260,12 @@ behavior contracts (457 cases in 26 groups). The pure `Quic` library and root `l
 remain FFI-free. The package's `packages/quic-crypto/tests/contract-package.sh` and
 `packages/quic-crypto/tests/contract-root-ffi-free.sh` verify its pinned manifest and offline
 bundle provisioning, and the FFI-free root boundary, respectively. The LeanIn carrier is the
-separate `packages/leanin-quic` package (LeanIn v0.28.1 pinned); the package command builds
-`LeaninQuic` and runs `leanin-quic-check` (1593 cases, including `c1-package-pin` 18,
+separate `packages/leanin-quic` package (LeanIn v0.29.0 pinned); the package command builds
+`LeaninQuic` and runs `leanin-quic-check` (1598 cases, including `c1-package-pin` 23,
 `c1-pure-core-boundary` 5, and `slice1-client-arms` 18), which covers deterministic fake
-handshake and crypto seams plus a loopback UDP exchange.
+handshake and crypto seams plus a loopback UDP exchange. The carrier, driver, and interop
+manifests pin `leanin` at v0.29.0 and carry the inherited `«leanin-core»` path entry at
+`.lake/packages/leanin/leanin-core`; no package adds an explicit `leanin-core` require.
 
 `packages/quic-tls` is a separate Lake package that requires the root `quic` package and pins
 `sc-tls-lean` v0.8.0 from `scidonia/sc-tls-lean` (manifest rev
@@ -280,9 +283,9 @@ cases), respectively.
 
 `packages/quic-driver` is a separate Lake package that requires the root `quic` package and
 the three adapter packages by path (`../quic-crypto`, `../leanin-quic`, `../quic-tls`), pins
-`sc-crypto-ffi` v0.2.0, LeanIn v0.28.1, and `sc-tls-lean` v0.8.0 in its manifest, and ships
+`sc-crypto-ffi` v0.2.0, LeanIn v0.29.0, and `sc-tls-lean` v0.8.0 in its manifest, and ships
 three tracked offline dependency fixture bundles under `tests/fixtures/` (the LeanIn bundle is
-`leanin-v0.28.1.bundle`). Its `lake build`
+`leanin-v0.29.0.bundle`). Its `lake build`
 compiles the `QuicDriver` library, and `quic-driver-check` links OpenSSL and libuv
 (`-lssl -lcrypto -luv`) and runs 22 real loopback behavior contract groups (215 cases)
 through `tests/driver-check.sh` with credentials generated at run time under a temporary
@@ -302,13 +305,15 @@ causes, cancelable/deadline reads and opens, parked `MAX_STREAMS` admission and 
 observation, bounded send-buffer backpressure, directional `ConnectedStream` views with
 `BufReader`/`BufferedWriter`, error-surface breadth, and a compiled pinned-body machine
 check. The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies
-its pinned manifest, fixture bundles, and a fresh offline package build and check, and
+its pinned manifest, fixture bundles, and a fresh offline package build and check (running
+`lake build`, never `lake update`, which would regenerate the cross-package `leanin-core` path),
+and
 `packages/quic-driver/tests/contract-root-ffi-free.sh` (FFI1) verifies the unchanged,
 FFI-free root `Quic` boundary with root `lake build` and `quic-check` green.
 
 `packages/quic-interop` is a separate Lake package that requires the root `quic` package and
 `packages/quic-driver` by path (`../..`, `../quic-driver`), inherits the same pinned
-`sc-crypto-ffi` v0.2.0, LeanIn v0.28.1, and `sc-tls-lean` v0.8.0 manifest graph, and carries
+`sc-crypto-ffi` v0.2.0, LeanIn v0.29.0, and `sc-tls-lean` v0.8.0 manifest graph, and carries
 no separate `PKG1`/`FFI1` scripts or offline dependency fixture bundles. Its
 `lake build quic-interop-server` compiles the `quic-interop-server` executable
 (`-lssl -lcrypto -luv`), which configures `QuicDriver.Server.start` from the environment

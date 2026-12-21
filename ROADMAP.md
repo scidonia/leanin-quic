@@ -44,8 +44,8 @@ pinned `sc-crypto-ffi` v0.2.0) supplies a concrete `Quic.CryptoPrimitives` plus 
 (AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and
 OS random bytes; AES-256-GCM is on the package raw surface only, while the core's
 `CryptoPrimitives` interface maps AES-128-GCM and ChaCha20-Poly1305. The LeanIn carrier (Q6,
-`packages/leanin-quic`) is delivered over LeanIn v0.28.1 (tag commit
-`4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`): client and server carrier on owner-pinned UDP
+`packages/leanin-quic`) is delivered over LeanIn v0.29.0 (tag commit
+`494592a7937e45527a676d200f78b5e298e671c5`): client and server carrier on owner-pinned UDP
 endpoints, destination-CID demux, opaque connection and stream handles, explicit clock timers,
 close, typed errors, deterministic fake handshake and crypto seams, and a loopback UDP check.
 The client carrier loop uses the LeanIn #283 owner-lane arms (`Runtime.selectOwner` over a
@@ -127,10 +127,11 @@ ordinary data and transition functions. The risk is concentrated elsewhere:
 1. **Upstream status.** LeanIn ships the UDP datagram client (`Udp.Client` and owner-pinned
    `Udp.PinnedClient`), and v0.24.0 adds the controlled no-loss receive (`RecvFromControls`,
    `recvFromWith?` on both handles, private retained reader + owner-lane composition contract;
-   `scidonia/leanin#238` closed). LeanIn v0.28.1 (tag commit
-   `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`) ships the #283 owner-lane wait-any-of arms
+   `scidonia/leanin#238` closed). LeanIn v0.28.1 introduced the #283 owner-lane wait-any-of arms
    (`Runtime.selectOwner` over `Submitted.start` receive/mailbox and `SelectArm.deadline` arms)
-   and the #284 optional `ConnectedStream.finish?`. Remaining LeanIn wants are packet metadata
+   and the #284 optional `ConnectedStream.finish?`; LeanIn v0.29.0 (tag commit
+   `494592a7937e45527a676d200f78b5e298e671c5`) includes them. The carrier is pinned to LeanIn
+   v0.29.0. Remaining LeanIn wants are packet metadata
    for ECN/path validation (`#239`) and batching/throughput (`#178`, `#240`, awaiting measured
    use).
    `sc-crypto-lean` v0.2.0 ships the HKDF/AEAD/header-protection/random primitives in
@@ -402,9 +403,10 @@ LeanIn status and remaining wants:
    65536 cap, publishes into a capacity-one slot, and a controlled call slices by its own
    `maxSize`; a stop or deadline ends only the wait without consuming a datagram. The pinned
    owner-lane composition contract is documented (parked receive + `sendTo` + timer/command
-   wakeups on the owner lane, no new helper). LeanIn v0.28.1 ships the #283 owner-lane arms
-   surface used by the carrier client loop and driver client session. The carrier is pinned to
-   LeanIn v0.28.1; `scidonia/leanin#209` covered the `PinnedConn` analogue.
+   wakeups on the owner lane, no new helper). LeanIn v0.28.1 introduced the #283 owner-lane arms
+   surface used by the carrier client loop and driver client session, and LeanIn v0.29.0
+   includes it. The carrier is pinned to LeanIn v0.29.0; `scidonia/leanin#209` covered the
+   `PinnedConn` analogue.
 1. **Packet metadata (ECN and path validation).** `RecvFrom` and `sendTo` carry no ECN
    codepoint and no local destination address, so ACK_ECN/congestion feedback and connection
    migration/path validation cannot be implemented against the current signatures. LeanIn's
@@ -722,7 +724,7 @@ Milestone 3 delivered the pure connection engine. Milestone 4 adds the runtime p
 boundaries while keeping the `Quic` library FFI-free: the concrete crypto primitive adapter
 (`packages/quic-crypto`), the LeanIn UDP carrier (`packages/leanin-quic`), and the concrete TLS
 adapter (`packages/quic-tls`). Each is a separate Lake package under `packages/` pinning a
-published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.28.1; `sc-tls-lean` v0.8.0). All
+published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.29.0; `sc-tls-lean` v0.8.0). All
 three adapter packages are delivered; the loopback connection driver (`packages/quic-driver`) is
 delivered in Milestone 5 over them, and HTTP/3 stays in `sc-http-lean`.
 
@@ -749,8 +751,10 @@ delivered in Milestone 5 over them, and HTTP/3 stays in `sc-http-lean`.
   (`Quic.Connection.Engine.Retry`) over that AES-128-GCM Retry Integrity Tag primitive.
 
 - **CA — LeanIn UDP carrier (delivered).** `packages/leanin-quic` requires the root `quic`
-  package and pins LeanIn v0.28.1 (git `https://github.com/scidonia/leanin.git`, tag commit
-  `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`). Its `LeaninQuic` package runs the pure connection
+  package and pins LeanIn v0.29.0 (git `https://github.com/scidonia/leanin.git`, tag commit
+  `494592a7937e45527a676d200f78b5e298e671c5`). The carrier, driver, and interop manifests
+  carry the inherited `«leanin-core»` path entry at `.lake/packages/leanin/leanin-core` with no
+  explicit `leanin-core` require. Its `LeaninQuic` package runs the pure connection
   engine over `Udp.PinnedClient` on one owner lane with explicit `Runtime.Clock` timers,
   datagram receive/send, destination-CID demux, and opaque connection and stream handles
   exposing `read`/`write`/`flush`/`close` plus `finish`/`reset`/`stopSending`, close, and typed
@@ -761,7 +765,7 @@ delivered in Milestone 5 over them, and HTTP/3 stays in `sc-http-lean`.
   wakes preserve the retained receive and its datagram with no per-command stop-token
   cancellation or `.busy`, while the server carrier loop keeps its stop-token receive.
   `leanin-quic-check` covers deterministic fake handshake and crypto seams over a loopback UDP
-  exchange and pinned behavior contracts (1,593 cases including `c1-package-pin` 18,
+  exchange and pinned behavior contracts (1,598 cases including `c1-package-pin` 23,
   `c1-pure-core-boundary` 5, and `slice1-client-arms` 18); the root `Quic` library and root
   `lakefile.lean` remain free of LeanIn and FFI imports.
 
@@ -805,8 +809,8 @@ against an independent QUIC peer.
 - **E2E — Loopback connection driver (delivered, package `packages/quic-driver`).** The
   package requires the root `quic` core and the three delivered adapter packages by path
   (`../quic-crypto`, `../leanin-quic`, `../quic-tls`) and pins `sc-crypto-ffi` v0.2.0, LeanIn
-  v0.28.1, and `sc-tls-lean` v0.8.0 in its manifest, with three tracked offline dependency
-  fixture bundles (the LeanIn bundle is `leanin-v0.28.1.bundle`). Its `QuicDriver` library
+  v0.29.0, and `sc-tls-lean` v0.8.0 in its manifest, with three tracked offline dependency
+  fixture bundles (the LeanIn bundle is `leanin-v0.29.0.bundle`). Its `QuicDriver` library
   exposes typed `DriverError` (including
   `wrongLane`, `turnReentrant`, `ownerWakeUnavailable`, and `ownerWakeRefused`),
   `TlsCredentials`, `ClientConfig`, `ServerConfig` (with deterministic
@@ -850,14 +854,16 @@ against an independent QUIC peer.
   `SESS1`–`SESS5`), `contract/drv-owner1` (3 cases, `OWN1`–`OWN3`), and
   `contract/drv-ownbase1` (5 cases, `LANE1`/`IDEM1`/`WAIT1`/`CONC2`/`CONC1`).
   `contract-package.sh` (`PKG1`) verifies the pinned
-  manifest, offline fixture bundles, and a fresh offline package build and check;
+  manifest, offline fixture bundles, and a fresh offline package build and check (running
+  `lake build`, never `lake update`, which would regenerate the cross-package `leanin-core`
+  path and break transitive builds);
   `contract-root-ffi-free.sh` (`FFI1`) verifies the FFI-free root `Quic` boundary with
   required root paths and approved-path drift checks and root `lake build` and `quic-check`
   green. The pure `Quic` library and root package
   remain FFI-free and green.
 - **IX — Independent OpenSSL QUIC peer interop (delivered, package `packages/quic-interop`).**
   The package requires the root `quic` package and `packages/quic-driver` by path (`../..`,
-  `../quic-driver`), inherits the driver's pinned `sc-crypto-ffi` v0.2.0, LeanIn v0.28.1, and
+  `../quic-driver`), inherits the driver's pinned `sc-crypto-ffi` v0.2.0, LeanIn v0.29.0, and
   `sc-tls-lean` v0.8.0 manifest pins, and carries no separate `PKG1`/`FFI1` scripts or offline
   dependency fixture bundles. Its `quic-interop-server` executable (`-lssl -lcrypto -luv`)
   drives the delivered `QuicDriver.Server.start` with `QuicCrypto.primitives`, real
@@ -1011,12 +1017,18 @@ generic QUIC session and stream operations plus a synchronous owner-lane turn ho
   vectors and contracts.
 
 Upstream adoption (not part of this roadmap JSON): LeanIn v0.28.1 (tag commit
-`4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`) contains #283 (owner-lane wait-any-of arms) and #284
-(`ConnectedStream.finish`), and the pin-bump item has adopted them. The SD wake module is
+`4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`) introduced #283 (owner-lane wait-any-of arms) and
+#284 (`ConnectedStream.finish`), and LeanIn v0.29.0 (tag commit
+`494592a7937e45527a676d200f78b5e298e671c5`) includes them; the pin-bump item adopted them and
+later moved the pin to v0.29.0. The SD wake module is
 replaced by `Runtime.selectOwner` owner-lane arms in the driver client session and the carrier
 client loop, and the ST write-view `close` mapping is replaced by `finish?`/`writeViewFinish`
 while `close` is local release with no wire frame. The carrier server loop and driver server
-loop remain on their stop-token receive, and the LeanIn pin is `v0.28.1`.
+loop remain on their stop-token receive. All three manifests pin LeanIn `v0.29.0` at rev
+`494592a7937e45527a676d200f78b5e298e671c5` and carry the inherited `«leanin-core»` path entry
+at `.lake/packages/leanin/leanin-core` with no explicit `leanin-core` require; fresh offline
+provisioning runs `lake build` and never `lake update`, which would regenerate the
+cross-package path. The LeanIn pin is `v0.29.0`.
 
 ```json
 {
