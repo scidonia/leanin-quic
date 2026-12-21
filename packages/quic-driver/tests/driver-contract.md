@@ -1858,3 +1858,557 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-term1'
   ```
+
+### BYTE1
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-byte1` under
+  `tests/driver-check.sh` with the runtime-generated credential file paths exported in
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.localAddr`, `ServerHandle.acceptConnection`, `ServerHandle.close`,
+  `ConnectionHandle.localAddr`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.observation`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.shutdown`,
+  `StreamHandle.streamId`, `StreamHandle.writeOwned`, `StreamHandle.flush`,
+  `StreamHandle.finish`, `StreamHandle.read`, `ReadResult`, and `DriverError`, over real
+  loopback LeanIn UDP endpoints and real TLS 1.3 through `QuicTls.adapter` and
+  `QuicCrypto.primitives` with an explicit `HarnessClock`.
+- **Observable outcome**: on a default-bound settled loopback pair, a client bidi stream's
+  `writeOwned` with chunks `["hello", empty, "world", empty]` resolves `.ok 10`, the exact
+  non-empty total while empty chunks are skipped. Mutating every caller-held chunk after
+  success (`c1`/`c2` first byte to `0x58` and replacing entries 0 and 2 of the caller
+  `chunks` array) changes the caller copies at index 0 (`0x58` observed) while the originals
+  retain `h`/`w`; `flush` and `finish` resolve `.ok ()`, the server accepts the matching
+  `streamId` and bounded reads reconstruct exactly `helloworld` with FIN on exactly one chunk
+  and on the last chunk, followed by `.data [] false`. On a sibling stream, `writeOwned #[]`
+  and `writeOwned #[empty, empty]` each resolve `.ok 0`, `flush` resolves `.ok ()`, and the
+  client observation's `datagramsSent`, `bytesSent`, and `.established` status are unchanged
+  across a command-turn barrier. Teardown resolves `.ok ()` with no harness timers remaining.
+- **Reachability / Base observation**: `new surface` at
+  `0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94`. Base observation (commands run from the repository root): absence evidence
+  `git show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/QuicDriver/Stream.lean | grep -nE 'writeOwned|writeBytes|readBytes|ReadBytesResult'`
+  exits 1 with 0 matches (no public `StreamHandle.writeOwned` at base; only legacy list
+  `write` at line 1188). The detector-validity control
+  `git show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/QuicDriver/Stream.lean | grep -nE '^def (write|flush|read) \(handle'`
+  finds `1188:def write`, `1203:def flush`, `1296:def read` (exit 0), and
+  `git show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/tests/driver-contract.md | grep -nE '^### (DRV4|ST8|LIVOP3)$'`
+  finds lines 87/1191/1708 (exit 0); E2 confirms
+  `ReadBytesResult|sendBufferReuses` absent in base `Types.lean` (exit 1, 0 matches). No
+  pre-fix assertion run is constructed and no cut is staged.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-byte1'
+  ```
+
+### BYTE2
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-byte1` under
+  `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.Server.start` and `QuicDriver.Client.start` configured
+  with `maxSendBufferBytes := 8` on both client and server, `ServerHandle.acceptConnection`,
+  `ServerHandle.close`, `ConnectionHandle.openStream`, `ConnectionHandle.acceptStream`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.shutdown`, `StreamHandle.streamId`,
+  `StreamHandle.writeBytes`, `StreamHandle.writeOwned`, `StreamHandle.flush`,
+  `StreamHandle.finish`, `StreamHandle.close`, `StreamHandle.read`, `ReadResult`,
+  `DriverError.sendBufferLimitExceeded`, and `DriverError.handleClosed`.
+- **Observable outcome**: after pre-buffering 3 bytes with `writeBytes "abc"` (`.ok ()`), an
+  over-bound `writeOwned` of chunks `["12345", "6789"]` (chunk total 9, each chunk ≤ 8, total
+  above bound 8) resolves exactly `.error .sendBufferLimitExceeded` on
+  `Except DriverError Nat` without mutating the buffer. An immediate `writeOwned ["de"]`
+  resolves `.ok 2` within a bounded turn budget without parking, proving no partial refused
+  bytes were appended or charged. `flush` and `finish` resolve `.ok ()`; the server accepts
+  the matching `streamId` and bounded reads reconstruct exactly `abcde` with one FIN on the
+  last chunk and `.data [] false` afterwards, with none of the refused `123456789` bytes
+  present. `close` resolves `.ok ()` and a following `writeOwned ["x"]` resolves exactly
+  `.error .handleClosed`. Teardown resolves `.ok ()` with no harness timers remaining.
+- **Reachability / Base observation**: `new surface` at
+  `0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94`. Base observation: the same E1 absence command
+  on base `Stream.lean` exits 1 with 0 matches for `writeOwned|writeBytes|readBytes|ReadBytesResult`,
+  so `StreamHandle.writeOwned` is absent under any name; detector control C1 finds existing
+  `StreamHandle.write`/`flush`/`read` at base lines 1188/1203/1296 (exit 0), and C2 finds
+  `DRV4`/`ST8`/`LIVOP3` register rows at lines 87/1191/1708 (exit 0); E2 has 0 matches for
+  `ReadBytesResult|sendBufferReuses` in base `Types.lean` (exit 1). No pre-fix assertion run
+  and no cut.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-byte1'
+  ```
+
+### BYTE3
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-byte1` under
+  `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ServerHandle.close`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.observation`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.shutdown`,
+  `StreamHandle.streamId`, `StreamHandle.writeBytes` (ByteArray input),
+  legacy `StreamHandle.write : Quic.Bytes` (list input), `StreamHandle.flush`,
+  `StreamHandle.finish`, `StreamHandle.read`, and `ReadResult` over real loopback UDP/TLS.
+- **Observable outcome**: on a default-bound settled pair, two client bidi streams receive
+  the same ordered payload chunks `"alpha"`, empty, `"beta"`, `"gamma"` (expected
+  `alphabetagamma`): one through four `writeBytes` calls with `ByteArray` inputs including an
+  empty `ByteArray`, the other through four legacy list `write` calls with `bytesOf` inputs
+  including `[]`, all resolving `.ok ()`. After the first accepted `writeBytes "alpha"` and
+  after the subsequent beta/gamma writes, mutating the caller-held source `ByteArray`s
+  changes those caller copies at index 0 (`0x58` observed) while originals retain their first
+  bytes. `flush` and `finish` resolve `.ok ()` on both streams; the server accepts both exact
+  `streamId`s and bounded reads on each stream reconstruct exactly `alphabetagamma`, with FIN
+  on exactly one chunk and on the last chunk of each, the two peer byte sequences equal each
+  other, and a read after FIN on each is `.data [] false`. Both connections stay
+  `.established` until teardown, which resolves `.ok ()` with no harness timers remaining.
+- **Reachability / Base observation**: `new surface` at
+  `0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94`. Base observation: E1 absence command on base
+  `Stream.lean` exits 1 with 0 matches for `writeOwned|writeBytes|readBytes|ReadBytesResult`,
+  so `StreamHandle.writeBytes` is absent under any name while legacy list `StreamHandle.write`
+  exists at base line 1188 (detector control C1 finds lines 1188/1203/1296 with exit 0; C2
+  finds register lines 87/1191/1708 with exit 0); E2 has 0 matches for
+  `ReadBytesResult|sendBufferReuses` in base `Types.lean` (exit 1). Legacy list write behavior
+  is guarded by existing `DRV4`/`ST8`/`ST16` re-runs, not relabelled new surface. No pre-fix
+  assertion run and no cut.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-byte1'
+  ```
+
+### BYTE4
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-byte1` under
+  `tests/driver-check.sh` with the runtime-generated credential paths exported.
+- **Boundary**: public live-hook client via `QuicDriver.Client.startWithOptions` with
+  `SessionOptions.liveHook`, `LiveTurnHook`, `TurnConfig`, `TurnContext.flush`,
+  `TurnContext.streamSnapshot?`, `TurnContext.finish`, `StreamSnapshot.sendBuffered`/
+  `finished`, `ConnectionHandle.requestTurn`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.observation`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.shutdown`,
+  `StreamHandle.writeOwned`, `StreamHandle.read`, `StreamHandle.streamId`,
+  `ServerHandle.close`, and `HarnessClock` over a loopback pair with server transport send
+  limits `initialMaxStreamDataBidiRemote := 4` and `initialMaxData := 64`.
+- **Observable outcome**: after a settled live-hook pair accepts a client bidi stream,
+  `writeOwned` of `["abc", "defg"]` resolves `.ok 7`. A live-hook turn invoking
+  `TurnContext.flush` resolves `.ok ()` and its captured snapshot has `sendBuffered == 3`
+  (a 4-byte credit slice cutting inside `"defg"` leaves suffix `"efg"`) and
+  `finished == false`. The server accepts the matching `streamId` and its first bounded
+  `read 16` returns exactly `.data "abcd" false`; after the read, a bounded barrier observes
+  the client's `datagramsReceived` advance on the peer MAX_STREAM_DATA/MAX_DATA credit update.
+  A subsequent hook turn invoking `TurnContext.finish` resolves `.ok ()` with snapshot
+  `sendBuffered == 0` and `finished == true`; the server's second read returns exactly
+  `.data "efg" true`, the concatenation of the first and second reads equals `abcdefg` with
+  FIN appearing once and on the final chunk, and the next read is `.data [] false`. Teardown
+  resolves `.ok ()` with `HarnessClock.pending == 0`.
+- **Reachability / Base observation**: `new surface` at
+  `0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94`. Base observation: E1 absence command on base
+  `Stream.lean` exits 1 with 0 matches for `writeOwned|writeBytes|readBytes|ReadBytesResult`,
+  so the additive `StreamHandle.writeOwned` API driven before the hook boundary is absent
+  under any name; the existing `TurnContext.writeOwned`/`flush`/`finish` boundary preserved
+  by the refactor is guarded by `LIVOP3`/`LIVOP5` re-runs, not relabelled new surface.
+  Detector control C1 finds existing `StreamHandle` operations at base lines 1188/1203/1296
+  (exit 0) and C2 finds register lines 87/1191/1708 (exit 0); E2 has 0 matches for
+  `ReadBytesResult|sendBufferReuses` in base `Types.lean` (exit 1). No pre-fix assertion run
+  and no cut.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-byte1'
+  ```
+
+### BYTE5
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-byte2` under
+  `tests/driver-check.sh` with the runtime-generated credential file paths exported in
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ServerHandle.close`,
+  `ConnectionHandle.openStream`, `ConnectionHandle.acceptStream`,
+  `ConnectionHandle.observation`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.shutdown`, `StreamHandle.streamId`, `StreamHandle.writeBytes`,
+  `StreamHandle.flush`, `StreamHandle.finish`, `StreamHandle.reset`,
+  `StreamHandle.stopSending`, the additive `StreamHandle.readBytes` and public
+  `ReadBytesResult` (`data`/`reset`/`stopped`), `StreamHandle.closed`, and `DriverError`
+  (`streamStopped`) over real loopback LeanIn UDP endpoints and real TLS 1.3 through
+  `QuicTls.adapter` and `QuicCrypto.primitives` with an explicit `HarnessClock`.
+- **Observable outcome**: on a default-bound settled loopback pair, a client bidi stream
+  seeds `abcdefgh` with `writeBytes`/`flush` and the server accepts the matching `streamId`.
+  `readBytes 0` resolves exactly `.data ByteArray.empty false` without consuming bytes;
+  `readBytes 4` resolves exactly `.data "abcd" false`. Mutating that returned `ByteArray` at
+  index 0 to `0x58` makes the returned copy differ from exact expected `abcd` at index 0
+  (`0x58` observed, expected `0x61`) while the caller still holds the mutated copy. Client
+  `finish` resolves `.ok ()`; the server's next `readBytes 4` resolves exactly
+  `.data "efgh" true`, concatenating with the first chunk to exact `abcdefgh` with FIN once on
+  the last chunk and later bytes unaffected by the earlier mutation; `readBytes 1` resolves
+  `.data ByteArray.empty false`. On a reset stream, the server `reset resetCode` resolves
+  `.ok ()` and the client's `readBytes 8` and following `readBytes 1` both resolve exactly
+  `.reset resetCode` (sticky reset terminal). On a peer-STOP_SENDING stream, the server
+  writes `resp`, flushes, finishes, and `stopSending stopCode` all resolve `.ok ()`; after a
+  bounded observation settles the client `readBytes 8` resolves exactly `.data "resp" true`
+  (never `.stopped`), the next `readBytes 1` is `.data ByteArray.empty false`, and client
+  `writeBytes "x"` resolves exactly `.error (.streamStopped stopCode)`. Teardown resolves
+  `.ok ()` with `HarnessClock.pending == 0`.
+- **Reachability / Base observation**: `new surface` at
+  `0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94`. Base observation: absence evidence E3
+  `git show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/QuicDriver/Stream.lean | grep -nE 'readBytes|readBytes\?|ReadBytesResult'`
+  exits 1 with no output (0 matches); E4
+  `git show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/QuicDriver/Types.lean | grep -nE 'ReadBytesResult|sendBufferReuses'`
+  exits 1 with no output (0 matches); base `Stream.lean` has no public ByteArray-returning
+  read under any name. Detector-validity controls C3/C4 on the same search detector: C3
+  `git show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/QuicDriver/Stream.lean | grep -nE '^def (read|read\?) \(handle'`
+  exits 0 finding `1296:def read (handle : StreamHandle) (maxBytes : Nat) :` and
+  `1319:def read? (handle : StreamHandle) (maxBytes : Nat)`; C4 finds
+  `ConnectedStream.lean` lines 57/71/144/157 and register rows `87 DRV4`, `1226 ST9`,
+  `1277 ST10`, `1300 ST11`, `1323 ST12`, `1342 ST13`, `1719 LIVOP4` (exit 0). No pre-fix
+  assertion run is constructed and no cut is staged; existing legacy read behavior stays
+  guarded by `DRV4`/`DRV5`/`DRV6`/`ST8`/`ST16` re-runs.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-byte2'
+  ```
+
+### BYTE6
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-byte2` under
+  `tests/driver-check.sh` with the runtime-generated credential file paths exported in
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ServerHandle.close`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.shutdown`, `StreamHandle.streamId`, `StreamHandle.writeBytes`,
+  `StreamHandle.writeOwned`, `StreamHandle.flush`, `StreamHandle.finish`, the additive
+  `StreamHandle.readBytes`, `ReadBytesResult.data`, and `DriverError` over real loopback
+  LeanIn UDP endpoints and real TLS 1.3 with an explicit `HarnessClock`.
+- **Observable outcome**: on a default-bound settled loopback pair the client seeds `seed`
+  through `writeBytes`/`flush` and the server accepts the matching `streamId` and clears it
+  with `readBytes 4` returning exactly `.data "seed" false`. The server's
+  `writeOwned #[bytesOfBA "abc", bytesOfBA "defghi", bytesOfBA "jkl"]` resolves exactly
+  `.ok 12`; `flush` and `finish` resolve `.ok ()`. Client `readBytes 0` resolves exactly
+  `.data ByteArray.empty false` without consuming the pending data+FIN. Client bounded reads
+  resolve exactly `readBytes 2` = `.data "ab" false`, `readBytes 5` = `.data "cdefg" false`,
+  `readBytes 7` = `.data "hijkl" true`, and `readBytes 1` = `.data ByteArray.empty false`;
+  each chunk length is at most its `maxBytes`, the ordered data-chunk list equals the exact
+  expected list `[(ab, false), (cdefg, false), (hijkl, true)]`, the concatenation equals
+  exact `abcdefghijkl`, FIN appears exactly once and only on the last data chunk, and the
+  read after FIN is `.data empty false`. Teardown resolves `.ok ()` with no harness timers
+  remaining.
+- **Reachability / Base observation**: `new surface` at
+  `0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94`. Base observation: E3 absence command on base
+  `Stream.lean` exits 1 with no output (0 matches for `readBytes|readBytes\?|ReadBytesResult`),
+  and E4 on base `Types.lean` exits 1 with no output (0 matches for
+  `ReadBytesResult|sendBufferReuses`), so the additive `StreamHandle.readBytes` boundary is
+  absent under any name; no pre-fix run is constructed and no cut is staged. Detector-validity
+  control C3 finds existing `StreamHandle.read`/`read?` at base lines 1296/1319 (exit 0) and
+  C4 finds existing `ConnectedStream` view lines 57/71/144/157 and register rows
+  87/1226/1277/1300/1323/1342/1719 (exit 0). Existing bounded-read behavior stays guarded by
+  the existing `ST*`/`DRV*` re-runs, not relabelled new surface.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-byte2'
+  ```
+
+### BYTE7
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-byte2` under
+  `tests/driver-check.sh` with the runtime-generated credential file paths exported in
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ServerHandle.close`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.shutdown`, `StreamHandle.writeBytes`, `StreamHandle.flush`,
+  `StreamHandle.finish`, `StreamHandle.closed`, the additive `StreamHandle.readBytes` and
+  `StreamHandle.readBytes?`, `ReadBytesResult`, `DriverError.cancelled`/`deadline`,
+  `LeanIn.Runtime.Hooks`, `LeanIn.Runtime.HarnessClock`, and `LeanIn.Task.Task`/`Cancel` over
+  real loopback LeanIn UDP endpoints and real TLS 1.3.
+- **Observable outcome**: on two seeded accepted bidi streams of a default-bound settled
+  loopback pair, a spawned `readBytes? 8` on stream A is cancelled by a fired stop after two
+  bounded server command turns and resolves exactly `.error .cancelled` on
+  `Except DriverError ReadBytesResult`; the handle stays open (`closed == false`) and
+  `LeanIn.Runtime.pending hooks == 0`. Client `writeBytes`/`flush`/`finish` of exact `usable`
+  resolve `.ok ()`; server `readBytes 8` resolves exactly `.data "usable" true` and the next
+  `readBytes 1` `.data ByteArray.empty false`, proving the withdrawn wait consumed no bytes.
+  On stream B a spawned `readBytes? 8` with a 100 ms deadline arms a harness timer within
+  bounded command turns, the bounded `advanceTo` reaches `now + 100 * 1000000`, and the task
+  resolves exactly `.error .deadline`; the handle stays open and `Runtime.pending hooks == 0`.
+  Client writes/flushes/finishes exact `after-deadline`; server `readBytes? 16` with a fresh
+  unfired stop resolves exactly `.data "after-deadline" true`, the following `readBytes? 1`
+  resolves `.data ByteArray.empty false`, and `Runtime.pending hooks == 0`. Teardown resolves
+  `.ok ()` with no harness timers remaining.
+- **Reachability / Base observation**: `new surface` at
+  `0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94`. Base observation: E3 absence command on base
+  `Stream.lean` exits 1 with no output (0 matches for `readBytes|readBytes\?|ReadBytesResult`)
+  and E4 on base `Types.lean` exits 1 with no output (0 matches), so the additive
+  `StreamHandle.readBytes?` boundary is absent under any name; no pre-fix run is constructed
+  and no cut is staged. Detector-validity control C3 finds existing legacy
+  `StreamHandle.read`/`read?` at base lines 1296/1319 (exit 0) and C4 finds existing view
+  lines 57/71/144/157 and register rows `87 DRV4`, `1226 ST9`, `1277 ST10`, `1300 ST11`,
+  `1323 ST12`, `1342 ST13`, `1719 LIVOP4` (exit 0). Existing legacy `read?` cancel/deadline
+  behavior stays guarded by `DRV6`/`ST2`/`ST3`/`ST7` re-runs, not relabelled new surface.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-byte2'
+  ```
+
+### BYTE8
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-byte2` under
+  `tests/driver-check.sh` with the runtime-generated credential file paths exported in
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ServerHandle.close`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.shutdown`, `StreamHandle.streamId`, `StreamHandle.writeBytes`,
+  `StreamHandle.flush`, `StreamHandle.finish`, `StreamHandle.reset`, `StreamHandle.closed`,
+  the additive `StreamHandle.readBytes`/`readBytes?` and `ReadBytesResult`, the existing
+  directional `QuicDriver.readView`/`QuicDriver.writeView`
+  (`LeanIn.Net.ConnectedStream DriverError StreamHandle` with `read`/`write`/`flush`/
+  `finish?`/`recv?`), `DriverError` (`cancelled`/`deadline`/`streamReset`),
+  `LeanIn.Runtime.Hooks`/`HarnessClock`/`Task.Cancel`, over real loopback LeanIn UDP
+  endpoints and real TLS 1.3.
+- **Observable outcome**: (1) on a default-bound settled pair with two seeded accepted
+  streams, server `writeView.write` of exact `view-data` on each resolves `.ok 9`, `flush`
+  resolves `.ok ()`, and `writeView.finish` resolves `.ok ()`; client `readView.read` on
+  `cV1` resolves exactly `.ok (some (bytesOfBA "view-data"))` and its next `read 1` resolves
+  `.ok none` (FIN mapped to EOF), while direct `readBytes` on `cV2` resolves exactly
+  `.data (bytesOfBA "view-data") true` and its next `readBytes 1` `.data ByteArray.empty
+  false`; the two response ByteArray values equal each other and the exact expected bytes.
+  (2) On two fresh seeded accepted streams with separate fresh hooks, a spawned
+  `readView.recv?` and a spawned `readBytes?`, both stopped after two bounded turns, resolve
+  exactly `.ok none` (outer cancellation) and `.error .cancelled` respectively; both handles
+  stay open and both hook counts are `0`; after client writes/flushes/finishes exact
+  `recv-usable`, `recv?` returns `.ok (some (some "recv-usable"))` then `.ok (some none)` at
+  FIN and direct `readBytes?` returns `.data "recv-usable" true`, with hook counts still
+  `0`. (3) On two more seeded accepted streams with fresh hooks and a 100 ms deadline, both
+  spawned reads are armed (`pending >= baseline + 2`), advanced to the target, and resolve
+  exactly `.error .deadline`; both handles stay open and hook counts are `0`; client
+  writes/flushes/finishes exact `after-deadline` and both streams deliver exact data
+  (`some (some ...)` then `some none`; `.data "after-deadline" true` then `.data ByteArray.empty
+  false`) with hook counts `0`. (4) On a fresh reset pair, server `reset` resolves `.ok ()`;
+  client `readView.read` resolves exactly `.error (.streamReset resetCode)`, direct
+  `readBytes` on the parallel stream resolves exactly `.reset resetCode`, and `recv?` on the
+  reset stream resolves exactly `.error (.streamReset resetCode)`; both paths report the same
+  reset code and no `.stopped` terminal appears. Teardown resolves `.ok ()` with no harness
+  timers remaining.
+- **Reachability / Base observation**: `new surface` at
+  `0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94`. Base observation: the scenario drives the
+  additive `StreamHandle.readBytes`/`readBytes?`/`ReadBytesResult` boundary alongside the
+  existing views; E3 absence command on base `Stream.lean` exits 1 with no output (0 matches)
+  and E4 on base `Types.lean` exits 1 with no output (0 matches), so those additive names are
+  absent under any name and the scenario cannot compile against base production; no pre-fix
+  run is constructed and no cut is staged. Detector-validity control C4 finds the existing
+  `ConnectedStream.lean` view boundary at base lines 57 (`StreamHandle.read`), 71
+  (`StreamHandle.read?`), 144 (`readView`), and 157 (`writeView`), plus register rows
+  `87 DRV4`, `1226 ST9`, `1277 ST10`, `1300 ST11`, `1323 ST12`, `1342 ST13`, `1719 LIVOP4`
+  (exit 0), and C3 finds base list `StreamHandle.read`/`read?` at lines 1296/1319 (exit 0).
+  Existing view behavior stays guarded by `contract/drv-st-views1` `ST9`–`ST13` re-runs, not
+  relabelled new surface.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-byte2'
+  ```
+
+### BYTE9
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-byte2` under
+  `tests/driver-check.sh` with the runtime-generated credential file paths exported in
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ServerHandle.close`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.waitEstablished`,
+  `ConnectionHandle.shutdown`, `StreamHandle.streamId`, `StreamHandle.writeBytes`,
+  `StreamHandle.writeOwned`, `StreamHandle.flush`, `StreamHandle.finish`,
+  `StreamHandle.reset`, the additive `StreamHandle.readBytes`/`readBytes?` and
+  `ReadBytesResult`, the legacy list `StreamHandle.read`/`read?` and `ReadResult`,
+  `LeanIn.Runtime.Hooks`/`HarnessClock`, over real loopback LeanIn UDP endpoints and real
+  TLS 1.3.
+- **Observable outcome**: (1) on a default-bound settled pair with two seeded accepted bidi
+  streams whose `s` seeds are cleared with exact `.data "s" false`, server `writeOwned
+  #[bytesOfBA "abcdef", bytesOfBA "ghij"]` resolves `.ok 10` on each, `flush`/`finish` resolve
+  `.ok ()`; client bounded `readBytes 4` on `sBytes` and bounded legacy `read 4` on `sList`
+  each stop at FIN within 64 reads; the two chunk lists have the same length and agree
+  byte-for-byte and FIN-for-FIN chunk by chunk, concatenate to exact `abcdefghij`, carry FIN
+  exactly once and only on the last chunk, and the following `readBytes 1`/`read 1` return
+  exactly `.data ByteArray.empty false` and `.data [] false`. (2) On reset parity streams,
+  server `reset resetCode` resolves `.ok ()` on both; client `readBytes 8` and legacy
+  `read 8` both return exactly `.reset resetCode` with equal constructors and codes. (3) On
+  `read?` parity streams, server writes `qdata` through `writeOwned`/`flush`/`finish`; client
+  `readBytes? 8` with a fresh hooks/unfired stop/no deadline returns exactly
+  `.data (bytesOfBA "qdata") true` and legacy `read? 8` returns exactly
+  `.data (bytesOf "qdata") true`, with byte lists and FIN flags equal and
+  `LeanIn.Runtime.pending hooks == 0` for both. Teardown resolves `.ok ()` with no harness
+  timers remaining.
+- **Reachability / Base observation**: `new surface` at
+  `0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94`. Base observation: E3 absence command on base
+  `Stream.lean` exits 1 with no output (0 matches for `readBytes|readBytes\?|ReadBytesResult`)
+  and E4 on base `Types.lean` exits 1 with no output (0 matches); the `readBytes`/`readBytes?`
+  side of the parity scenario is additive and absent under any name, so the scenario cannot
+  compile against base production; no pre-fix run is constructed and no cut is staged.
+  Detector-validity control C3 finds the existing legacy `StreamHandle.read`/`read?` at base
+  lines 1296/1319 (exit 0), and C4 finds existing view lines 57/71/144/157 and register rows
+  `87 DRV4`, `1226 ST9`, `1277 ST10`, `1300 ST11`, `1323 ST12`, `1342 ST13`, `1719 LIVOP4`
+  (exit 0). Existing legacy `read`/`read?` behavior stays guarded by
+  `DRV4`/`DRV5`/`DRV6`/`ST8`/`ST16` re-runs, not relabelled new surface.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-byte2'
+  ```
+
+### BYTE10
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-byte3` under
+  `tests/driver-check.sh` with the runtime-generated credential file paths exported in
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ServerHandle.close`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.observation`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.shutdown`, `StreamHandle.streamId`,
+  `StreamHandle.writeBytes`, `StreamHandle.flush`, `StreamHandle.finish`,
+  `StreamHandle.read`, the legacy `ReadResult`, and the additive public observation field
+  `ConnectionObservation.sendBufferReuses` alongside `datagramsSent`, `bytesSent`,
+  `datagramsReceived`, `bytesReceived`, over real loopback LeanIn UDP endpoints and real
+  TLS 1.3 through `QuicTls.adapter` and `QuicCrypto.primitives` with an explicit
+  `LeanIn.Runtime.HarnessClock`.
+- **Observable outcome**: on a default-bound settled loopback pair, a client bidi stream
+  performs eight consecutive same-length sends by writing the exact 4-byte `abcd` payload
+  through `StreamHandle.writeBytes` and awaiting `StreamHandle.flush` each iteration
+  (resolving `.ok ()`), then `finish` resolves `.ok ()`; the server accepts the matching
+  stream id and bounded reads (`maxBytes` 8, fuel 64) reconstruct exactly 32 bytes (eight
+  `abcd` copies), carry FIN exactly once and only on the last chunk, and the next
+  `StreamHandle.read 16` returns exactly `.data [] false`. After bounded settle turns,
+  `afterClient.sendBufferReuses > beforeClient.sendBufferReuses` and
+  `afterClient.sendBufferReuses > 0`; `afterClient.datagramsSent >= beforeClient.datagramsSent
+  + 8` and `afterClient.bytesSent >= beforeClient.bytesSent + 32`;
+  `afterServer.datagramsReceived >= beforeServer.datagramsReceived + 8` and
+  `afterServer.bytesReceived >= beforeServer.bytesReceived + 32`; both observations stay
+  `.established`. Teardown resolves `.ok ()` with no harness timers remaining.
+- **Reachability / Base observation**: `new surface` at
+  `0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94`. Base observation: E6 command
+  `git show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/QuicDriver/Types.lean
+  | grep -nE 'sendBufferReuses|sendBufferReuse|reuse|Reuse|pool|Pool'` exits 1 with no output
+  (0 matches; base `ConnectionObservation` has no reuse field or equivalent name and its
+  derived `Repr` display has none); E7 command
+  `for f in Session.lean Loop.lean Stream.lean; do git show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/QuicDriver/$f | grep -nE 'sendBufferReuses|OutputBufferPool|sendDatagramPooled'; echo $f EXIT=$?; done`
+  outputs `Session.lean EXIT=1`, `Loop.lean EXIT=1`, `Stream.lean EXIT=1` (no pool/counter
+  under any name); E8 commands on base: contract-module `Byte` ls-tree grep exits 1,
+  `ByteOutput.lean` `git show` exits 128 (`does not exist in '0a152fd...'`), `Contracts.lean`
+  grep exits 1, register grep for `sendBufferReuses|drv-byte3|BYTE10|BYTE11|BYTE12` exits 1.
+  The additive `sendBufferReuses` boundary is absent under any name, so the scenario cannot
+  compile against base production; no pre-fix run is constructed and no cut is staged.
+  Detector-validity control C5: the same base `Types.lean` command
+  `git show 0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94:packages/quic-driver/QuicDriver/Types.lean
+  | grep -nE 'structure ConnectionObservation|datagramsSent|datagramsReceived|bytesSent|bytesReceived|deriving Repr'`
+  exits 0 with lines `129`, `174`, `179`, `180`, `181`, `182`, `191`, `199` (finding the
+  existing observation fields and derived display). C6: base register headings `7 DRV1`,
+  `87 DRV4`, `693 SESS3`, `1191 ST8`, `1708 LIVOP3`, `1851 TERM5` (exit 0), base
+  `Handshake.lean` lines 40/42/44/46, base `Session.lean` lines 350/353, and base
+  `TerminalSemantics.lean` lines 1852/1854 pin the existing loopback counter and dry-step
+  boundary. Existing client loopback send/counter behavior stays guarded by `DRV1`/`DRV4`/`ST8`
+  re-runs, not relabelled new surface.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-byte3'
+  ```
+
+### BYTE11
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-byte3` under
+  `tests/driver-check.sh` with the runtime-generated credential file paths exported in
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`.
+- **Boundary**: public `QuicDriver.Client.start`, `QuicDriver.Server.start`,
+  `ServerHandle.acceptConnection`, `ServerHandle.close`, `ConnectionHandle.openStream`,
+  `ConnectionHandle.acceptStream`, `ConnectionHandle.observation`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.shutdown`, `StreamHandle.streamId`,
+  `StreamHandle.writeBytes`, `StreamHandle.flush`, `StreamHandle.finish`,
+  `StreamHandle.read`, the legacy `ReadResult`, and the additive public observation field
+  `ConnectionObservation.sendBufferReuses` observed on the server connection alongside
+  `datagramsSent`, `bytesSent`, `datagramsReceived`, `bytesReceived`, over real loopback
+  LeanIn UDP endpoints and real TLS 1.3 through `QuicTls.adapter` and
+  `QuicCrypto.primitives` with an explicit `LeanIn.Runtime.HarnessClock`.
+- **Observable outcome**: on a default-bound settled loopback pair, a client bidi stream
+  writes/flushes a one-byte `s` seed; the server accepts the matching stream id and reads
+  exactly `.data "s" false`, and both endpoints settle. The server-accepted stream then
+  performs eight consecutive same-length sends by writing the exact 4-byte `wxyz` payload
+  through `StreamHandle.writeBytes` and awaiting `StreamHandle.flush` each iteration
+  (resolving `.ok ()`), then `finish` resolves `.ok ()`. Client bounded reads (`maxBytes` 8,
+  fuel 64) reconstruct exactly 32 bytes (eight `wxyz` copies), carry FIN exactly once and
+  only on the last chunk, and the next `StreamHandle.read 16` returns exactly
+  `.data [] false`. After bounded settle turns,
+  `afterServer.sendBufferReuses > beforeServer.sendBufferReuses` and
+  `afterServer.sendBufferReuses > 0` (observed on the server connection, not the client);
+  `afterServer.datagramsSent >= beforeServer.datagramsSent + 8` and
+  `afterServer.bytesSent >= beforeServer.bytesSent + 32`;
+  `afterClient.datagramsReceived >= beforeClient.datagramsReceived + 8` and
+  `afterClient.bytesReceived >= beforeClient.bytesReceived + 32`; both observations stay
+  `.established`. Teardown resolves `.ok ()` with no harness timers remaining.
+- **Reachability / Base observation**: `new surface` at
+  `0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94`. Base observation: E6 `Types.lean` reuse grep
+  exits 1 with no output (0 matches) and E7 server/client implementation grep exits 1 on
+  `Session.lean`, `Loop.lean`, and `Stream.lean` (0 matches), so the additive
+  `sendBufferReuses` boundary and any equivalent reuse counter/pool are absent under any name;
+  E8 finds no `Byte` contract module, no `ByteOutput.lean` (exit 128), no `ByteOutput` entry
+  in `Contracts.lean` (exit 1), and no `drv-byte3`/`BYTE10`–`BYTE12` register entries
+  (exit 1). The scenario cannot compile against base production; no pre-fix run is
+  constructed and no cut is staged. Detector-validity control C5 exits 0 with base
+  `Types.lean` lines `129`, `174`, `179`, `180`, `181`, `182`, `191`, `199`, and C6 exits 0
+  with register rows `7 DRV1`, `87 DRV4`, `693 SESS3`, `1191 ST8`, `1708 LIVOP3`,
+  `1851 TERM5` plus base `Handshake.lean` 40/42/44/46, `Session.lean` 350/353, and
+  `TerminalSemantics.lean` 1852/1854. Existing server loopback send/queue and counter
+  behavior stays guarded by `DRV1`/`DRV4`/`ST8` re-runs, not relabelled new surface.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-byte3'
+  ```
+
+### BYTE12
+
+- **Actor**: package consumer invoking `quic-driver-check --group contract/drv-byte3` under
+  `tests/driver-check.sh` with the runtime-generated credential file paths exported in
+  `QUIC_DRIVER_CA`, `QUIC_DRIVER_SERVER_CERT`, `QUIC_DRIVER_SERVER_KEY`,
+  `QUIC_DRIVER_CLIENT_CERT`, and `QUIC_DRIVER_CLIENT_KEY`.
+- **Boundary**: public `QuicDriver.Client.startWithOptions`,
+  `QuicDriver.Server.start`, `ServerHandle.acceptConnection`, `ServerHandle.close`,
+  `ConnectionHandle.openStream`, `ConnectionHandle.acceptStream`,
+  `ConnectionHandle.waitEstablished`, `ConnectionHandle.step` with explicit events and
+  explicit `now`, `ConnectionHandle.observation`, `ConnectionHandle.shutdown`,
+  `StreamHandle.streamId`, `StreamHandle.writeBytes`, `StreamHandle.flush`,
+  `StreamHandle.read`, the legacy `ReadResult`, the pure turn seam
+  `SessionOptions.hook`, `TurnHook`, `TurnBatch`, `TurnResponse`, `TurnAction.write`,
+  `StepOutput` (`hookInvoked`, `response`, `applied`, `engineActions`),
+  `Quic.Connection.Engine.Action.sendDatagram`, `TurnEvent.streamData`, the additive
+  `ConnectionObservation.sendBufferReuses`, and `LeanIn.Runtime.HarnessClock`, over real
+  loopback LeanIn UDP endpoints and real TLS 1.3.
+- **Observable outcome**: a pure hook matches a marker `.streamData sid markerBytes false`
+  event and returns `{ actions := [TurnAction.write sid (bytesOf "dry-write") false true] }`.
+  On a real settled loopback pair whose client runs with that hook, a seeded accepted bidi
+  stream's server read returns exactly `.data "s" false`, and both endpoints settle. Two
+  `ConnectionHandle.step` calls with explicit `now` values and the same marker event each
+  resolve a `StepOutput` with `hookInvoked == true`, `response == some { actions :=
+  [TurnAction.write sid (bytesOf "dry-write") false true] }`, `applied` equal to that exact
+  one-element action list, and `engineActions` containing at least one `.sendDatagram _`.
+  Afterwards `datagramsSent`, `bytesSent`, `datagramsReceived`, `bytesReceived`, and
+  `sendBufferReuses` are all exactly equal to the before-step observation, status stays
+  `.established`, `HarnessClock.now hc` equals its pre-step value, and
+  `HarnessClock.pending hc` equals its pre-step value. Teardown resolves `.ok ()` with no
+  harness timers remaining.
+- **Reachability / Base observation**: `new surface` at
+  `0a152fd8327fd0f7dda97d6c5c3cde4d768e4a94`. Base observation: E6 `Types.lean` reuse grep
+  exits 1 with no output (0 matches) and E7 implementation grep exits 1 on `Session.lean`,
+  `Loop.lean`, and `Stream.lean` (0 matches), so the scenario's observed additive
+  `ConnectionObservation.sendBufferReuses` field is absent under any name and the scenario
+  cannot compile against base production; E8 commands confirm no S3 contract module/group/IDs
+  at base (`Byte` ls-tree grep exit 1, `ByteOutput.lean` `git show` exit 128,
+  `Contracts.lean` grep exit 1, register grep exit 1). No pre-fix run is constructed and no
+  cut is staged. Detector-validity control C5 exits 0 with base `Types.lean` lines `129`,
+  `174`, `179`, `180`, `181`, `182`, `191`, `199`; C6 exits 0 with register rows `7 DRV1`,
+  `87 DRV4`, `693 SESS3`, `1191 ST8`, `1708 LIVOP3`, `1851 TERM5`, base `Session.lean`
+  lines 350/353 (`SESS3 step leaves datagramsSent`/`bytesSent` unchanged), and base
+  `TerminalSemantics.lean` lines 1852/1854 (`TERM5 dry ghost step 1 sends no datagram`/
+  `leaves bytesSent unchanged`). Existing dry-step no-send behavior stays guarded by `SESS3`
+  and `TERM5` re-runs, not relabelled new surface.
+- **Focused command**:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-byte3'
+  ```

@@ -80,9 +80,21 @@ retains the cross-lane mailbox path and the server queue path, with directional 
 STOP_SENDING (send-side only) and unread complete-response delivery before a following
 connection-close/idle-timeout/reset terminal, including a complete `STREAM(data, FIN)`
 response coalesced with `RESET_STREAM` in one transition preserved via receive pre-scan/mirror
-and delivered before the reset terminal; its client connection is checked by 27 behavior
-contract groups (261 cases, including a client Retry handshake over a Retry-issuing peer and
-a compiled pinned-body machine check).
+and delivered before the reset terminal. The driver hot path carries owned `ByteArray` chunks
+as ordered `ChunkSlice` entries in send buffers and receive mirrors, adds
+`StreamHandle.writeBytes`/`writeOwned`/`readBytes`/`readBytes?` and `ReadBytesResult` while
+legacy list `write`/`read`/`read?` convert at the compatibility edge, converts to
+`Quic.Bytes` only at the engine boundary with pure core list functions/proofs and the
+deterministic `step` seam unchanged, and reuses a driver-owned owner-lane output buffer pool
+keyed by exact datagram length with additive `ConnectionObservation.sendBufferReuses`; LeanIn
+v0.29's `sendTo` copies each datagram synchronously into its native shim and exposes no native
+reusable/pinned output buffer, so reuse is driver-owned scratch only with no zero-copy claim,
+and leg 5 of the unchanged benchmark harness fails `DriverError.wrongLane` on
+`cancel_prefired` on both base and final. The driver's client connection is checked by 30
+behavior contract groups (273 cases, including a client Retry handshake over a Retry-issuing
+peer, the `BYTE1`–`BYTE12` ByteArray/read/output-buffer scenarios, and a compiled pinned-body
+machine check); the unchanged benchmark's before/after command and observed
+`live_view_roundtrip` medians are summarized in `README.md`.
 The delivered independent OpenSSL QUIC peer
 interop package (`packages/quic-interop`)
 drives the delivered server driver against OpenSSL 3.5.8's independent `openssl s_client
@@ -1135,11 +1147,25 @@ operations, delivered by TC), issue #16 (per-operation cancellation tokens), and
    `STREAM(data, FIN)` before `RESET_STREAM`, and snapshot/read semantics, bringing `quic-driver-check` to
    27 groups and 261 cases through `tests/driver-check.sh`
    and the register `tests/driver-contract.md`.
-3. **BP — `ByteArray` chunks and pinned output buffers.** Stream buffers hold owned
-   `ByteArray` chunks/slices; `writeOwned` transfers ownership without copying; reads return
-   chunks without list conversion; output packets assemble into reusable owner-lane buffers and
-   use owner-lane direct send. Conversion to the pure core's list representation happens at the
-   engine boundary, and the list path remains as the reference and deterministic seam.
+3. **BP — `ByteArray` chunks and pinned output buffers (delivered).** Stream send buffers hold
+   owned `ByteArray` chunks as ordered `ChunkSlice {bytes, offset, length}` slices and receive
+   mirrors hold owned `ByteArray` slices; `StreamHandle.writeBytes` copies a borrowed input
+   once, `writeOwned (chunks : Array ByteArray)` appends owned chunks all-or-nothing with empty
+   chunks skipped and over-bound `.sendBufferLimitExceeded` refusal without mutation,
+   `readBytes`/`readBytes?` return `ReadBytesResult` without list conversion, and legacy
+   `write`/`read`/`read?` convert at the compatibility edge. Output packets assemble into a
+   driver-owned owner-lane buffer pool keyed by exact datagram length, filled in place at the
+   engine-action boundary, sent through awaited owner-lane `PinnedClient.sendTo`, and returned
+   after the await; additive `ConnectionObservation.sendBufferReuses` counts reuse. LeanIn
+   v0.29's `sendTo` takes a whole `ByteArray` and copies it synchronously into its native shim
+   with no native reusable/pinned output buffer or offset API, so this is driver scratch reuse
+   only with no zero-copy claim. Conversion to the pure core's list representation happens only
+   at the engine boundary on the hot path (legacy list adapters convert at the compatibility
+   edge), and the list path, pure core proofs/list functions, and deterministic
+   `step` seam remain the reference; behavior contracts `contract/drv-byte1` (4 cases,
+   `BYTE1`–`BYTE4`), `contract/drv-byte2` (5 cases, `BYTE5`–`BYTE9`), and
+   `contract/drv-byte3` (3 cases, `BYTE10`–`BYTE12`) bring `quic-driver-check` to 30 groups
+   and 273 cases.
 4. **CT — per-operation cancellation tokens.** Replace the spawned race task and `Join` in
    `read?`/cancelable `open` with owner-lane arm registration (stop observer plus optional
    absolute deadline) preserving the existing typed outcomes and no-loss semantics.

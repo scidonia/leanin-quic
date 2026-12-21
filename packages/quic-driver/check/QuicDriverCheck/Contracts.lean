@@ -27,6 +27,9 @@ import QuicDriverCheck.Contracts.LiveTurn
 import QuicDriverCheck.Contracts.LiveOps
 import QuicDriverCheck.Contracts.Lane
 import QuicDriverCheck.Contracts.TerminalSemantics
+import QuicDriverCheck.Contracts.BytePath
+import QuicDriverCheck.Contracts.ByteRead
+import QuicDriverCheck.Contracts.ByteOutput
 
 /-!
 # Public-API behavior groups
@@ -50,7 +53,7 @@ def groups : List CheckGroup :=
     StreamCancelable.group, StreamAdmission.group, StreamBackpressure.group,
     StreamViews.group, StreamAdmissionOrder.group, ErrorSurface.group,
     MachinePinned.group, LiveApi.group, LiveTurn.group, LiveOps.group, Lane.group,
-    TerminalSemantics.group ]
+    TerminalSemantics.group, BytePath.group, ByteRead.group, ByteOutput.group ]
 
 end Contracts
 end QuicDriverCheck

@@ -81,32 +81,6 @@ inductive TurnWake where
   | connection
   deriving Repr, DecidableEq, BEq
 
-/-- Why a live `TurnContext` stream operation could not be applied immediately. -/
-inductive OpDeferCause where
-  | streamFlowControl
-  | connectionFlowControl
-  | bufferCapacity
-  | streamLimit
-  | draining
-  | closed
-  | turnBudget
-  deriving Repr, DecidableEq, BEq
-
-/-- Outcome of a live `TurnContext` stream operation: applied with its result, deferred with a
-typed cause while the caller retains its input, or refused with a typed driver error. -/
-inductive StreamOp (α : Type) where
-  | ok (value : α)
-  | deferred (cause : OpDeferCause)
-  | refused (error : DriverError)
-  deriving Repr
-
-/-- Result of a live `TurnContext` write: bytes accepted in this call and whether a requested
-write-half FIN was applied. -/
-structure WriteAccepted where
-  accepted : Nat
-  finApplied : Bool
-  deriving Repr, DecidableEq, BEq
-
 /-- Typed exactly-once result of `TurnContext.takeData`: owned-copy data with its FIN marker,
 a bare FIN, a peer reset or stop-sending code, a terminal close cause, or no work available. -/
 inductive TakeDataResult where
