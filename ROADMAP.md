@@ -1112,7 +1112,7 @@ owned writes and pinned output buffers).
     {
       "id": "TC",
       "title": "Live TurnContext and lane-local stream operations",
-      "outcome": "The driver keeps its deterministic pure turn seam and adds an owner-lane synchronous LiveTurnHook receiving a bounded TurnBatch plus an opaque TurnContext with non-blocking takeData, stream snapshot observation, open, write(ByteArray, fin), flush, finish, reset, stopSending and close operations applying directly to live engine and stream state; same-owner-lane StreamHandle operations apply directly over owner-lane state without an Mpsc command or Task.Join round-trip while cross-lane callers keep the existing path, outbound datagrams coalesce once per turn under the configured bounds with ACK/timer fairness, and the hook stays protocol-agnostic with no HTTP/3 or QPACK vocabulary.",
+      "outcome": "The driver keeps its deterministic pure turn seam and adds an owner-lane synchronous LiveTurnHook with an explicit effect/fatal-error contract, receiving a bounded TurnBatch (wake reasons, peer streamOpened, readable/credit/MAX_STREAMS/lifecycle events and fairness summary) plus an opaque TurnContext with ConnectionSnapshot and expanded StreamSnapshot, requestTurn/requestTurnAt, typed exactly-once takeData (data/fin/reset/stopped/closed/empty), partial-accepting write and owned-chunk writeOwned, flush, finish, reset, stopSending, close and owner-lane StreamHandle bridge applying directly to live engine and stream state; same-owner-lane StreamHandle operations apply directly over owner-lane state without an Mpsc command or Task.Join round-trip in defined order with cross-lane mailbox ops, outbound datagrams coalesce once per turn under per-turn event/byte/stream fairness bounds with ACK/timer fairness, writes outside a hook schedule a turn so none strand, and the hook stays protocol-agnostic with no HTTP/3 or QPACK vocabulary.",
       "dependsOn": [],
       "ownedPaths": [
         "packages/quic-driver/QuicDriver/Turn.lean",
@@ -1134,8 +1134,8 @@ owned writes and pinned output buffers).
       "workflow": "build-first",
       "branch": "wi/tc-turn-context",
       "evidence": [
-        "behavior contracts for live TurnContext open/write/finish/takeData with an H3-shaped protocol state machine, bounded batches, one coalesced emission per turn and preserved ACK/timer fairness",
-        "contracts showing same-owner-lane StreamHandle operations match cross-lane results with no parked-read wake for data consumed in the hook, and existing pure hook and deterministic step contracts preserved",
+        "behavior contracts for live TurnContext with an H3-shaped protocol state machine: requestTurn/requestTurnAt and wake reasons, peer streamOpened, readable/credit/MAX_STREAMS fairness, ConnectionSnapshot/StreamSnapshot observation, partial write with suffix resubmission, writeOwned chunks, exactly-once takeData terminals, draining/close and fatal hook error, bounded batches with one coalesced emission per turn and preserved ACK/timer fairness",
+        "contracts showing same-owner-lane StreamHandle operations match cross-lane results in the defined linearization with no parked-read wake for data consumed in the hook and no stranded writes, and existing pure hook and deterministic step contracts preserved",
         "API shape reviewed against the sc-http-lean H3 client requirements with the review recorded on issue #14 or the pull request",
         "full root and package gate green, including driver and OpenSSL interop checks"
       ],
