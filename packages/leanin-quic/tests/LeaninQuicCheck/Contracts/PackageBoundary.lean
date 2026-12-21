@@ -285,7 +285,7 @@ def packageBoundaryContractGroups : IO (List CheckGroup) := do
           line == s!"lean_lib {name}" || line.startsWith s!"lean_lib {name} "
       let rootHasNoLeaninRequirement := !hasLeaninRequirement rootLakefile
       let leaninRequirementControl :=
-        "lean_lib Quic\nrequire leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.27.0\"\n"
+        "lean_lib Quic\nrequire leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.28.1\"\n"
       let leaninRequirementDetectorPositive := hasLeaninRequirement leaninRequirementControl
       let toolchainOk :=
         pkgTool? == some "leanprover/lean4:v4.35.0" && pkgTool? == rootTool?
@@ -305,9 +305,9 @@ def packageBoundaryContractGroups : IO (List CheckGroup) := do
             (hasExactLine pkgLakefile "fixedToolchain := true"),
           checkBool "package lakefile requires quic from ../.."
             (hasExactLine pkgLakefile "require quic from \"../..\""),
-          checkBool "package lakefile requires leanin from git at v0.27.0"
+          checkBool "package lakefile requires leanin from git at v0.28.1"
             (hasExactLine pkgLakefile
-              "require leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.27.0\""),
+              "require leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.28.1\""),
           checkBool "package lakefile declares lean_exe «leanin-quic-check»"
             ((trimmedLinesOf pkgLakefile).any fun line =>
               line.startsWith "lean_exe «leanin-quic-check»"),
@@ -316,7 +316,7 @@ def packageBoundaryContractGroups : IO (List CheckGroup) := do
           checkEq "lake-manifest.json top-level name is «leanin-quic»"
             (some "«leanin-quic»") manifestTopName?,
           checkEq "leanin manifest rev equals pinned revision"
-            (some "f6d09dae536d347972850f9231f586212bb702a4") leaninRev?,
+            (some "4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3") leaninRev?,
           checkEq "leanin manifest inputRev equals lakefile required tag"
             leaninTag? leaninInputRev?,
           checkEq "quic manifest dir equals lakefile require path"

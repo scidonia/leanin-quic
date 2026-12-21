@@ -15,11 +15,11 @@ values without exposing `StreamHandle` internals or introducing mutable public s
 Read-view `read` maps a non-empty data result, with or without FIN, to `some bytes` and an empty or
 post-FIN result to `none`; its `recv?` field maps a winning caller stop to the outer `none`, a
 winning deadline to `DriverError.deadline`, FIN or empty data to `some none`, data to `some (some
-bytes)`, and stream failures to their typed errors. Read-view `close` is local release and its
-`flush` is a no-op. Write-view `write` accepts the whole buffer through the bounded stream buffer
-and reports its length, `flush` submits it, and `close` maps to `StreamHandle.finish` (write-half
-FIN until LeanIn #284 supplies `ConnectedStream.finish`); its `flush` and `finish` refusals surface
-typed.
+bytes)`, and stream failures to their typed errors. Read-view `close` is local release, its `flush`
+is a no-op, and it offers no `finish?`. Write-view `write` accepts the whole buffer through the
+bounded stream buffer and reports its length, `flush` submits it, `finish?` maps to
+`StreamHandle.finish` for the write-half FIN after accepted writes, and `close` is local release
+without a wire frame; its `flush`, `finish` and `close` refusals surface typed.
 
 All operations are `Task.EAsync` and awaitable as machine operations; each is documented with its
 awaitability below. No operation blocks the calling thread or uses a special awaitable wrapper.
@@ -115,12 +115,18 @@ private def writeViewFlush (handle : StreamHandle) :
     LeanIn.Task.EAsync DriverError Unit :=
   StreamHandle.flush handle
 
-/-- Finish the stream's write half through the write view, sending write-half FIN until LeanIn
-#284 supplies a `ConnectedStream.finish` operation.
+/-- Finish the stream's write half through the write view, submitting the write-half FIN after
+accepted writes while leaving the read side and handle open.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+private def writeViewFinish (handle : StreamHandle) :
+    LeanIn.Task.EAsync DriverError Unit :=
+  StreamHandle.finish handle
+
+/-- Release the local stream handle through the write view, without sending wire frames.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 private def writeViewClose (handle : StreamHandle) :
     LeanIn.Task.EAsync DriverError Unit :=
-  StreamHandle.finish handle
+  StreamHandle.close handle
 
 /-- Refuse a read through the write-only view with `DriverError.wrongDirection`.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
@@ -144,13 +150,15 @@ def readView : LeanIn.Net.ConnectedStream DriverError StreamHandle where
 
 /-- **The write-directional `ConnectedStream` view over a QUIC stream handle.** `write` buffers
 through the bounded stream send buffer and reports the accepted byte count; `flush` submits the
-buffer; `close` maps to `StreamHandle.finish` (write-half FIN until LeanIn #284 replaces it);
-`read` refuses `.wrongDirection`; `recv?` and `recvUntil?` are `none`.
+buffer; `finish?` maps to `StreamHandle.finish` (write-half FIN after accepted writes, leaving the
+read side and handle open); `close` is local release through `StreamHandle.close` with no wire
+frame; `read` refuses `.wrongDirection`; `recv?` and `recvUntil?` are `none`.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def writeView : LeanIn.Net.ConnectedStream DriverError StreamHandle where
   read := writeViewRead
   write := writeViewWrite
   flush := writeViewFlush
   close := writeViewClose
+  finish? := some writeViewFinish
 
 end QuicDriver

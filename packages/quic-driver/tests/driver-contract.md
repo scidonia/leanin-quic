@@ -1226,24 +1226,47 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
 - **Actor**: package consumer invoking `quic-driver-check --group contract/drv-st-views1`
   under `tests/driver-check.sh` with the runtime-generated credential paths exported.
 - **Boundary**: public `QuicDriver.readView`/`QuicDriver.writeView` values of type
-  `LeanIn.Net.ConnectedStream DriverError StreamHandle`, `LeanIn.Net.BufReader.create`/`read`,
-  `LeanIn.Net.BufferedWriter.new`/`write`/`flush`/`close`, `ConnectionHandle.openStream`/
-  `acceptStream`/`observation`/`waitEstablished`, `StreamHandle.write`/`flush`/`finish`/
-  `closed`/`streamId`, and the `ConnectedStream.recv?`/`recvUntil?` record fields over real
-  loopback UDP/TLS with `HarnessClock`.
-- **Observable outcome**: on a settled pair, stream 1 drives a client `BufferedWriter`
-  (threshold 4) writing named chunks (`views-ex`, `act-pay`, `load`) whose every `write`
-  returns its exact length and whose `flush`/`close` succeed, and a server `BufReader` reading
-  exactly `views-exact-payload` and then `none` at write-half FIN; the server writer returns
-  the exact reply chunks (`views-`, `exact-re`, `ply`) and the client reader returns exactly
-  `views-exact-reply` and then `none`. On stream 2, `readView.write` resolves
-  `.error .wrongDirection` (typed `Except DriverError Nat`), `writeView.read` resolves
-  `.error .wrongDirection` (typed `Except DriverError (Option ByteArray)`), `readView.flush`
-  and `readView.close` resolve `.ok ()`, a following `readView.read` resolves
-  `.error .handleClosed`, `StreamHandle.closed == true`, local read-view close adds no
-  datagram or bytes and leaves the connection `.established`; `readView.recv?` is `some`,
-  `writeView.recv?` is `none`, and both `recvUntil?` fields are `none`. Teardown resolves
-  `.ok ()` and no harness timers remain.
+  `LeanIn.Net.ConnectedStream DriverError StreamHandle`, `LeanIn.Net.ConnectedStream.finish?`/
+  `finish`, `LeanIn.Net.BufReader.create`/`read`, `LeanIn.Net.BufferedWriter.new`/`write`/
+  `flush`/`finish`/`close`, `ConnectionHandle.openStream`/`acceptStream`/`observation`/
+  `waitEstablished`, `StreamHandle.write`/`flush`/`finish`/`close`/`reset`/`read`/`closed`/
+  `streamId`, and the `ConnectedStream.recv?`/`recvUntil?` record fields over real loopback
+  UDP/TLS with `HarnessClock`.
+- **Observable outcome**: on a settled pair, the capability shape is
+  `readView.finish?.isNone == true`, `writeView.finish?.isSome == true`, and
+  `ConnectedStream.finish readView` resolves `.error .unsupported` (typed `FinishError`).
+  On stream 2, `readView.write` resolves `.error .wrongDirection` (typed
+  `Except DriverError Nat`), `writeView.read` resolves `.error .wrongDirection` (typed
+  `Except DriverError (Option ByteArray)`), `readView.flush` and `readView.close` resolve
+  `.ok ()`, a following `readView.read` resolves `.error .handleClosed`,
+  `StreamHandle.closed == true`, local read-view close adds no datagram or bytes and leaves
+  the connection `.established`; `readView.recv?` is `some`, `writeView.recv?` is `none`,
+  and both `recvUntil?` fields are `none`. On stream 1, a client `BufferedWriter` whose
+  threshold holds the whole named payload below threshold writes named chunks (`views-ex`,
+  `act-pay`, `load`) whose every `write` returns its exact length, then `BufferedWriter.finish`
+  drains the buffered tail, flushes and sends write-half FIN resolving `.ok ()`; the server
+  `BufReader.read` returns exactly `views-exact-payload` and then `none` at FIN. The server
+  writer writes the reply chunks (`views-`, `exact-re`, `ply`), flushes and finishes
+  (`.ok ()`), and the client reader returns exactly `views-exact-reply` and then `none`. On
+  stream 3, direct `writeView.write`/`flush` deliver the payload read by the peer without FIN;
+  after settling, `writeView.close` resolves `.ok ()`, `StreamHandle.closed == true`, no
+  additional datagram or bytes are sent, and the connection stays `.established`; later
+  `ConnectedStream.finish writeView` refuses `.error (.stream .handleClosed)`,
+  `writeView.write` refuses `.error .handleClosed`, and `readView.read` refuses
+  `.error .handleClosed`. On stream 4, `BufferedWriter.write`/`flush` deliver the payload
+  read by the peer without FIN; after settling, `BufferedWriter.close` resolves `.ok ()`,
+  `StreamHandle.closed == true`, sends no additional datagram or bytes and leaves the
+  connection `.established`; later `ConnectedStream.finish`/`writeView.write`/`readView.read`
+  refuse the same typed errors. On a second pair, stream 5's first direct
+  `ConnectedStream.finish writeView` resolves `.ok ()` leaving the handle open, the peer
+  reads the exact payload and `none` at FIN, a repeated direct finish resolves `.ok ()` and
+  sends no additional datagram or byte across a bounded turn, and the peer's following read
+  is still EOF. Stream 6 finishes then `writeView.close`s and its repeated finish refuses
+  `.error (.stream .handleClosed)`; stream 7 finishes then observes a server reset across
+  bounded turns and its repeated finish refuses `.error (.stream (.streamReset resetCode))`
+  sending no additional datagram or byte; stream 8 finishes then `StreamHandle.close`s and
+  its repeated finish refuses `.error (.stream .handleClosed)`. Teardown of both pairs
+  resolves `.ok ()` and no harness timers remain.
 - **Focused command**:
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && bash tests/driver-check.sh --group contract/drv-st-views1'
@@ -1405,20 +1428,22 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
 - **Boundary**: a compiled LeanIn `async def` whose carried first parameter's declared type is
   exactly `LeanIn.Runtime.PinnedConn`, run through `Runtime.connectPinned` via
   `(Runtime.PinnedConn.route pc).run`, driving the server-side QUIC stream handle through
-  `BufReader.read`/`read?` and `BufferedWriter.write`/`flush`/`close` over
+  `BufReader.read`/`read?` and `BufferedWriter.write`/`flush`/`finish` over
   `QuicDriver.readView`/`writeView` through `LeanIn.Async.awaitOp push`; a scenario-spawned
   client peer task concurrently driving the client-side handle through the opposite-direction
-  views (`BufferedWriter.write`/`flush`/`close`, `BufReader.read?`, `StreamHandle.reset`) over
+  views (`BufferedWriter.write`/`flush`/`finish`, `BufReader.read?`, `StreamHandle.reset`) over
   the same real loopback QUIC pair; a real loopback `PinnedConn` obtained from a local loopback
   TCP peer served by `Runtime.serveGroupCarriers` on a separate executor
   (`Runtime.loopback 0`, one carrier, `(some 1)` accept count, announced address), and a real
   loopback QUIC pair on `HarnessClock` with fresh `Hooks` and a never-fired stop task.
 - **Observable outcome**: inside the compiled pinned body, server `BufReader.read` returns
   exactly `some "machine-request-payload"` and a following `read 1` returns `none` at the
-  peer’s write-half FIN; server `BufferedWriter.write` returns exact reply chunk lengths
-  (`machine-`, `reply-`, `payload`) and `flush`/`close` succeed; concurrently the client peer
-  task’s `BufferedWriter.write` returns exact request chunk lengths (`machine-`, `request-`,
-  `payload`) and its `flush`/`close` succeed, and its `BufReader.read?` (hooks, clock,
+  peer’s write-half FIN delivered via `BufferedWriter.finish`; server `BufferedWriter.write`
+  returns exact reply chunk lengths (`machine-`, `reply-`, `payload`), `flush` resolves
+  `.ok ()`, and `BufferedWriter.finish` resolves `.ok ()` (never `.unsupported`); concurrently
+  the client peer task’s `BufferedWriter.write` returns exact request chunk lengths
+  (`machine-`, `request-`, `payload`), its `flush` resolves `.ok ()`, and its
+  `BufferedWriter.finish` resolves `.ok ()`, and its `BufReader.read?` (hooks, clock,
   never-fired stop, `deadline := none`) returns exactly
   `.ok (some (some "machine-reply-payload"))` and a following `read?` returns exactly
   `.ok (some none)` at the machine’s write-half FIN; the peer’s
@@ -1465,9 +1490,10 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   `packages/sc-crypto-ffi`, `v0.2.0`, `8541e02454cc9202f4bc681607d2ef726efc6662`), `tls`
   (`https://github.com/scidonia/sc-tls-lean.git`, `v0.8.0`,
   `766d720d0cc55416b634772b192f807265c2e6c2`), and `leanin`
-  (`https://github.com/scidonia/leanin.git`, `v0.27.0`,
-  `f6d09dae536d347972850f9231f586212bb702a4`); each fixture bundle exists and is non-empty,
-  `git bundle verify` passes, and the bundle tags peel to those exact pinned commits; a
+  (`https://github.com/scidonia/leanin.git`, `v0.28.1`,
+  `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`); each fixture bundle exists and is non-empty,
+  the superseded `leanin-v0.27.0.bundle` is absent, `git bundle verify` passes, and the
+  bundle tags peel to those exact pinned commits; a
   fresh temporary copy of the worktree excludes `.git` and `.lake` at every depth and is
   byte-identical to the worktree files (excluding `.git`/`.lake`); three bare repositories
   are created from the bundles; under `GIT_CONFIG_COUNT=3` with each git URL rewritten via

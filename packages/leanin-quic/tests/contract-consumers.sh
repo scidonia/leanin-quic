@@ -70,8 +70,8 @@ git_expected = {
     "leanin": {
         "url": "https://github.com/scidonia/leanin.git",
         "subDir": None,
-        "inputRev": "v0.27.0",
-        "rev": "f6d09dae536d347972850f9231f586212bb702a4",
+        "inputRev": "v0.28.1",
+        "rev": "4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3",
         "inherited": True,
     },
 }
@@ -155,8 +155,8 @@ git_expected = {
     "leanin": {
         "url": "https://github.com/scidonia/leanin.git",
         "subDir": None,
-        "inputRev": "v0.27.0",
-        "rev": "f6d09dae536d347972850f9231f586212bb702a4",
+        "inputRev": "v0.28.1",
+        "rev": "4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3",
         "inherited": True,
     },
 }
@@ -228,7 +228,7 @@ PY
 for bundle in \
   "$fixtures/sc-crypto-lean-v0.2.0.bundle" \
   "$fixtures/sc-tls-lean-v0.8.0.bundle" \
-  "$fixtures/leanin-v0.27.0.bundle"; do
+  "$fixtures/leanin-v0.28.1.bundle"; do
   [[ -s "$bundle" ]] || fail "fixture bundle $bundle is missing or empty"
 done
 command -v git >/dev/null 2>&1 || fail "git is required to prepare the offline fixture repositories"
@@ -274,8 +274,8 @@ prepare_bare "$bare_crypto" "$root/$fixtures/sc-crypto-lean-v0.2.0.bundle" "v0.2
   "8541e02454cc9202f4bc681607d2ef726efc6662"
 prepare_bare "$bare_tls" "$root/$fixtures/sc-tls-lean-v0.8.0.bundle" "v0.8.0" \
   "766d720d0cc55416b634772b192f807265c2e6c2"
-prepare_bare "$bare_leanin" "$root/$fixtures/leanin-v0.27.0.bundle" "v0.27.0" \
-  "f6d09dae536d347972850f9231f586212bb702a4"
+prepare_bare "$bare_leanin" "$root/$fixtures/leanin-v0.28.1.bundle" "v0.28.1" \
+  "4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3"
 
 git_env=(
   env

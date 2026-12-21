@@ -491,6 +491,14 @@ private def networkProgram (hc : LeanIn.Runtime.HarnessClock) : IOAsync CheckGro
   let waitB ← captureCarrier (LeaninQuic.ConnectionHandle.waitEstablished clientB)
   let _ ← outstandingCarrier waitB "client B established"
 
+  -- Drain the handshake-tail datagrams (including client B's final ACK) before snapshotting baselines.
+  let quiesceServer0 ← liftIOC (Bank.snapshot bank serverAddr)
+  let quiesceClientB0 ← liftIOC (Bank.snapshot bank clientAddrB)
+  let _ ← Bank.awaitIdle bank serverAddr quiesceServer0.dataDelivered
+  let _ ← Bank.awaitIdle bank clientAddrB quiesceClientB0.dataDelivered
+  let quiesceServer1 ← liftIOC (Bank.snapshot bank serverAddr)
+  let _ ← Bank.awaitIdle bank serverAddr quiesceServer1.dataDelivered
+
   let obs0 ← liftIOC (LeaninQuic.ConnectionHandle.observation conn0)
   let obs1 ← liftIOC (LeaninQuic.ConnectionHandle.observation conn1)
   let obsA ← liftIOC (LeaninQuic.ConnectionHandle.observation clientA)

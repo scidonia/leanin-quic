@@ -8,9 +8,9 @@ import LeanIn.Net.BufWriter
 A compiled `async def` whose carried first parameter is exactly `LeanIn.Runtime.PinnedConn`
 runs inside a real loopback `Runtime.connectPinned` episode (obtained through LeanIn's public
 pinned route from a local loopback TCP peer served by `Runtime.serveGroupCarriers`) and awaits
-`BufReader.read`/`read?` and `BufferedWriter.write`/`flush`/`close` over the QUIC driver's
-directional `readView`/`writeView`, verifying exact request/reply bytes, write-half FIN, a typed
-peer-reset stream error, and clean harness/hook teardown.
+`BufReader.read`/`read?` and `BufferedWriter.write`/`flush`/`finish` over the QUIC driver's
+directional `readView`/`writeView`, verifying exact request/reply bytes, write-half FIN via
+first-class finish, a typed peer-reset stream error, and clean harness/hook teardown.
 
 The pinned body drives the server-side QUIC handle through the views while a scenario-spawned
 peer task drives the client-side handle through the opposite-direction views concurrently; the
@@ -74,7 +74,7 @@ private structure MachineResult where
   replyWrite2 : Except (LeanIn.Net.WriterError DriverError) Nat
   replyWrite3 : Except (LeanIn.Net.WriterError DriverError) Nat
   replyFlush : Except (LeanIn.Net.WriterError DriverError) Unit
-  replyClose : Except (LeanIn.Net.WriterError DriverError) Unit
+  replyFinish : Except (LeanIn.Net.FinishError DriverError) Unit
   serverResetRead : Except DriverError (Option (Option ByteArray))
 
 private structure PeerResult where
@@ -82,7 +82,7 @@ private structure PeerResult where
   requestWrite2 : Except (LeanIn.Net.WriterError DriverError) Nat
   requestWrite3 : Except (LeanIn.Net.WriterError DriverError) Nat
   requestFlush : Except (LeanIn.Net.WriterError DriverError) Unit
-  requestClose : Except (LeanIn.Net.WriterError DriverError) Unit
+  requestFinish : Except (LeanIn.Net.FinishError DriverError) Unit
   clientReplyRead : Except DriverError (Option (Option ByteArray))
   clientReplyEof : Except DriverError (Option (Option ByteArray))
   clientReset : Except DriverError Unit
@@ -129,8 +129,8 @@ private async def pinnedStreamMachine
       (LeanIn.Net.BufferedWriter.write serverWriter replyChunk3))
   let replyFlush : Except (LeanIn.Net.WriterError DriverError) Unit :=
     await (LeanIn.Async.awaitOp push (LeanIn.Net.BufferedWriter.flush serverWriter))
-  let replyClose : Except (LeanIn.Net.WriterError DriverError) Unit :=
-    await (LeanIn.Async.awaitOp push (LeanIn.Net.BufferedWriter.close serverWriter))
+  let replyFinish : Except (LeanIn.Net.FinishError DriverError) Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Net.BufferedWriter.finish serverWriter))
   let _resetSignal : Unit :=
     await (LeanIn.Async.awaitOp push (awaitJoinUnit resetCell))
   let _resetBarrier : Except IO.Error Unit :=
@@ -146,7 +146,7 @@ private async def pinnedStreamMachine
       replyWrite2 := replyWrite2
       replyWrite3 := replyWrite3
       replyFlush := replyFlush
-      replyClose := replyClose
+      replyFinish := replyFinish
       serverResetRead := serverResetRead }
   return result
 
@@ -158,6 +158,11 @@ private def newStop : IOAsync (LeanIn.Task.Task Unit) := do
 private def captureWriter {α : Type}
     (action : LeanIn.Task.EAsync (LeanIn.Net.WriterError DriverError) α) :
     IOAsync (Except (LeanIn.Net.WriterError DriverError) α) :=
+  ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+private def captureFinish {α : Type}
+    (action : LeanIn.Task.EAsync (LeanIn.Net.FinishError DriverError) α) :
+    IOAsync (Except (LeanIn.Net.FinishError DriverError) α) :=
   ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
 private def openSeedAcceptedBidi (pair : Pair) :
@@ -252,6 +257,13 @@ private def checkWriterUnit (label : String)
   | .error error =>
       throw (IO.userError s!"{label}: expected .ok (), observed .error {reprStr error}")
 
+private def checkFinishUnit (label : String)
+    (result : Except (LeanIn.Net.FinishError DriverError) Unit) : IO Unit :=
+  match result with
+  | .ok () => pure ()
+  | .error error =>
+      throw (IO.userError s!"{label}: expected .ok (), observed .error {reprStr error}")
+
 private def teardown (hc : LeanIn.Runtime.HarnessClock) (pair : Pair) : IOAsync Unit := do
   let serverConnShutdown ← captureDriver (ConnectionHandle.shutdown pair.serverConn)
   let clientShutdown ← captureDriver (ConnectionHandle.shutdown pair.client)
@@ -267,8 +279,11 @@ private def teardown (hc : LeanIn.Runtime.HarnessClock) (pair : Pair) : IOAsync 
     ensureEq "ST17 no harness timers remain after teardown" (0 : Nat) pending)
 
 /-- The client-side peer task driving the opposite-direction views concurrently with the
-pinned-body machine: writes the named request chunks, closes its write half, reads the reply
-and EOF through `BufReader.read?`, and resets the stream with the named code. -/
+pinned-body machine: writes the named request chunks, finishes its write half through
+`BufferedWriter.finish`, reads the reply and EOF through `BufReader.read?`, and resets the
+stream with the named code. A finish refusal at this pre-fix boundary resets the stream and
+resolves the reset barrier before reporting the refusal, so the peer machine cannot remain
+parked on a write-half FIN that was never submitted. -/
 private def peerProgram (clientHandle : StreamHandle) (hc : LeanIn.Runtime.HarnessClock)
     (hooks : LeanIn.Runtime.Hooks) (stop : LeanIn.Task.Task Unit)
     (resetCell : LeanIn.Task.Join Unit)
@@ -284,22 +299,29 @@ private def peerProgram (clientHandle : StreamHandle) (hc : LeanIn.Runtime.Harne
   let requestWrite3 ← captureWriter
     (LeanIn.Net.BufferedWriter.write clientWriter requestChunk3)
   let requestFlush ← captureWriter (LeanIn.Net.BufferedWriter.flush clientWriter)
-  let requestClose ← captureWriter (LeanIn.Net.BufferedWriter.close clientWriter)
-  let clientReplyRead ← captureDriver
-    (LeanIn.Net.BufReader.read? clientReader hooks clock stop none replyBytes.size.toUInt64)
-  let clientReplyEof ← captureDriver
-    (LeanIn.Net.BufReader.read? clientReader hooks clock stop none 1)
-  let clientReset ← captureDriver (StreamHandle.reset clientHandle resetCode)
-  liftIO (LeanIn.Task.Join.resolveFirst resetCell peerPush ())
-  pure
-    { requestWrite1 := requestWrite1
-      requestWrite2 := requestWrite2
-      requestWrite3 := requestWrite3
-      requestFlush := requestFlush
-      requestClose := requestClose
-      clientReplyRead := clientReplyRead
-      clientReplyEof := clientReplyEof
-      clientReset := clientReset }
+  let requestFinish ← captureFinish (LeanIn.Net.BufferedWriter.finish clientWriter)
+  match requestFinish with
+  | .error error =>
+      let _ ← captureDriver (StreamHandle.reset clientHandle resetCode)
+      liftIO (LeanIn.Task.Join.resolveFirst resetCell peerPush ())
+      throw (.userError
+        s!"ST17 peer client BufferedWriter.finish resolves .ok (): expected .ok (), observed .error {reprStr error}")
+  | .ok () =>
+      let clientReplyRead ← captureDriver
+        (LeanIn.Net.BufReader.read? clientReader hooks clock stop none replyBytes.size.toUInt64)
+      let clientReplyEof ← captureDriver
+        (LeanIn.Net.BufReader.read? clientReader hooks clock stop none 1)
+      let clientReset ← captureDriver (StreamHandle.reset clientHandle resetCode)
+      liftIO (LeanIn.Task.Join.resolveFirst resetCell peerPush ())
+      pure
+        { requestWrite1 := requestWrite1
+          requestWrite2 := requestWrite2
+          requestWrite3 := requestWrite3
+          requestFlush := requestFlush
+          requestFinish := requestFinish
+          clientReplyRead := clientReplyRead
+          clientReplyEof := clientReplyEof
+          clientReset := clientReset }
 
 private def machineProgram (e : LeanIn.Runtime.Executor 256) : IOAsync Unit := do
   liftIO (do
@@ -369,8 +391,8 @@ private def machineProgram (e : LeanIn.Runtime.Executor 256) : IOAsync Unit := d
           replyChunk3.size result.replyWrite3
         checkWriterUnit "ST17 machine server BufferedWriter.flush resolves .ok ()"
           result.replyFlush
-        checkWriterUnit "ST17 machine server BufferedWriter.close resolves .ok ()"
-          result.replyClose
+        checkFinishUnit "ST17 machine server BufferedWriter.finish resolves .ok ()"
+          result.replyFinish
         expectOptOptBytesResult "ST17 machine server BufReader.read? after peer reset returns exactly .error (.streamReset resetCode)"
           (.error (.streamReset resetCode) : Except DriverError (Option (Option ByteArray)))
           result.serverResetRead
@@ -382,8 +404,8 @@ private def machineProgram (e : LeanIn.Runtime.Executor 256) : IOAsync Unit := d
           requestChunk3.size peerResult.requestWrite3
         checkWriterUnit "ST17 peer client BufferedWriter.flush resolves .ok ()"
           peerResult.requestFlush
-        checkWriterUnit "ST17 peer client BufferedWriter.close resolves .ok ()"
-          peerResult.requestClose
+        checkFinishUnit "ST17 peer client BufferedWriter.finish resolves .ok ()"
+          peerResult.requestFinish
         expectOptOptBytesResult "ST17 peer client BufReader.read? returns exactly the named reply payload"
           (.ok (some (some replyBytes)) : Except DriverError (Option (Option ByteArray)))
           peerResult.clientReplyRead
@@ -405,7 +427,7 @@ def group : CheckGroup :=
   { name := "contract/drv-st-machine1"
     cases := []
     ioCases :=
-      [ checkIO "ST17 compiled PinnedConn async def machine awaits BufReader/BufferedWriter over QUIC views with exact bytes, write-half FIN, typed stream error and clean teardown"
+      [ checkIO "ST17 compiled PinnedConn async def machine awaits BufReader/BufferedWriter over QUIC views with first-class finish, exact bytes, write-half FIN, typed stream error and clean teardown"
           (runScenarioWithExecutor "ST17 pinned-body machine" machineProgram) ] }
 
 end MachinePinned

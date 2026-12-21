@@ -8,11 +8,13 @@ import LeanIn
 # Owner-lane carrier loop and opaque handles
 
 The loop runs on the same LeanIn owner lane that opened the endpoint. Each iteration drains queued
-handle commands, processes an immediate engine deadline when one is due, or parks exactly one
-`Endpoint.recvFromWith?` with the engine's next deadline rounded up to a millisecond offset and a
-fresh stop handle. A command enqueued while the receive is parked cancels that stop handle, waking
-the owner-lane receive as `.cancelled`; the loop then drains the commands without losing the
-wakeup. Datagram sends and endpoint closes happen only from this owner-lane loop.
+handle commands, processes an immediate engine deadline when one is due, or parks in a
+`Runtime.selectOwner` wait-any-of over a retained `Submitted.start` UDP receive
+(`Endpoint.recvFromWith?` with no stop handle or receive deadline), a submitted mailbox wake over
+an `Mpsc` whose strict owner wake route was attached at start, and an absolute engine-deadline arm.
+A losing arm or a command wake withdraws only that arm's registration: the accepted receive stays
+in flight and its datagram is delivered exactly once when the retained slot is re-armed. Datagram
+sends and endpoint closes happen only from this owner-lane loop.
 
 The client carrier drives one connection on one endpoint. The server carrier drives one endpoint
 with a table of connections: each received datagram is routed by destination connection ID through
@@ -53,6 +55,26 @@ private def liftIOEndpoint {α : Type} (action : IO α) : LeanIn.Task.EAsync Car
 private def captureNet {α : Type} (action : LeanIn.Task.EAsync LeanIn.Net.Error α) :
     LeanIn.Task.EAsync CarrierError (Except LeanIn.Net.Error α) :=
   ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+/-- Run a typed-error operation and keep its typed outcome as a value. -/
+private def captureEAsync {ε α : Type} (action : LeanIn.Task.EAsync ε α) :
+    LeanIn.Task.EAsync CarrierError (Except ε α) :=
+  ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+/-- Run an `IO` action and keep an `IO.Error` as a value instead of an aborting exception. -/
+private def captureIO {α : Type} (action : IO α) :
+    LeanIn.Task.EAsync CarrierError (Except IO.Error α) :=
+  ⟨fun k ctx => do
+    try
+      let value ← action
+      k (.ok (.ok value)) ctx
+    catch error =>
+      k (.ok (.error error)) ctx⟩
+
+private def captureOwnerWake? :
+    LeanIn.Task.Async
+      (Option (LeanIn.Task.Item → BaseIO LeanIn.Sched.Executor.PinnedAdmission)) :=
+  ⟨fun k ctx => k ctx.ownerWake? ctx⟩
 
 private def sharedPushE :
     LeanIn.Task.EAsync CarrierError (LeanIn.Task.Item → BaseIO Unit) :=
@@ -289,7 +311,6 @@ private inductive Command where
 
 private structure ControlState where
   commands : List Command := []
-  stop? : Option (LeanIn.Task.Task Unit) := none
   observation : ConnectionObservation := {}
   establishedWaiters : List (LeanIn.Task.Join (Except CarrierError Unit)) := []
   closedWaiters : List (LeanIn.Task.Join (Except CarrierError Unit)) := []
@@ -299,14 +320,12 @@ private structure ControlState where
 
 private structure Control where
   state : Std.Mutex ControlState
+  /-- Doorbell mailbox whose submitted `Mpsc.awaitOwner` arm wakes the owner-lane loop for commands. -/
+  wake : LeanIn.Runtime.LaneHandoff.Mpsc
 
-private def Control.new : IO Control := do
+private def Control.new (wake : LeanIn.Runtime.LaneHandoff.Mpsc) : IO Control := do
   let state ← Std.Mutex.new ({} : ControlState)
-  pure { state := state }
-
-private inductive EnqueueOutcome where
-  | queued (stop? : Option (LeanIn.Task.Task Unit))
-  | stopped (error : CarrierError)
+  pure { state := state, wake := wake }
 
 private def resolveCommandError (push : LeanIn.Task.Item → BaseIO Unit)
     (command : Command) (error : CarrierError) : IO Unit :=
@@ -330,20 +349,21 @@ private def resolveCommandsError (push : LeanIn.Task.Item → BaseIO Unit)
 
 private def Control.enqueue (control : Control) (command : Command)
     (push : LeanIn.Task.Item → BaseIO Unit) : IO Unit := do
-  let outcome : EnqueueOutcome ← control.state.atomically do
+  let outcome ← control.state.atomically do
     let state ← get
     if state.stopped then
-      pure (EnqueueOutcome.stopped (state.failure.getD .handleClosed))
+      pure (some (state.failure.getD .handleClosed))
     else
-      let stop? := state.stop?
-      set { state with commands := state.commands ++ [command], stop? := none }
-      pure (EnqueueOutcome.queued stop?)
+      set { state with commands := state.commands ++ [command] }
+      let offered ← liftM
+        (LeanIn.Runtime.LaneHandoff.Mpsc.tryOfferControl control.wake () :
+          BaseIO LeanIn.Runtime.LaneHandoff.OfferOutcome)
+      match offered with
+      | .accepted | .full => pure (none : Option CarrierError)
+      | .closed => pure (some (state.failure.getD .handleClosed))
   match outcome with
-  | .stopped error => resolveCommandError push command error
-  | .queued stop? =>
-      match stop? with
-      | some stop => LeanIn.Task.Task.cancel stop push ()
-      | none => pure ()
+  | some error => resolveCommandError push command error
+  | none => pure ()
 
 private def Control.takeCommands (control : Control) : IO (List Command) :=
   control.state.atomically do
@@ -351,17 +371,25 @@ private def Control.takeCommands (control : Control) : IO (List Command) :=
     set { state with commands := [] }
     pure state.commands
 
-private def Control.installStop (control : Control) (stop : LeanIn.Task.Task Unit) : IO Bool :=
-  control.state.atomically do
-    let state ← get
-    if state.stopped || !state.commands.isEmpty then pure false
-    else
-      set { state with stop? := some stop }
-      pure true
-
-private def Control.clearStop (control : Control) : IO Unit :=
-  control.state.atomically do
-    modify fun state => { state with stop? := none }
+/-- Clear the doorbell tokens for commands already taken or about to be taken. Tokens are drained
+before the command list is read, so a command appended after the read still leaves its token for
+the next mailbox arm. -/
+private def Control.drainWake (control : Control) : IO Unit := do
+  let count := (← (LeanIn.Runtime.LaneHandoff.Mpsc.controlCount control.wake :
+    BaseIO UInt64)).toNat
+  let rec take (remaining : Nat) (taken : Nat) : IO Nat := do
+    match remaining with
+    | 0 => pure taken
+    | remaining + 1 =>
+        match ← LeanIn.Runtime.LaneHandoff.Mpsc.takeControl (γ := Unit) control.wake with
+        | .item () => take remaining (taken + 1)
+        | .empty | .closed => pure taken
+  let taken ← take count 0
+  if taken > 0 then
+    let _ ← (LeanIn.Runtime.LaneHandoff.Mpsc.settleInFlight control.wake taken :
+      BaseIO UInt64)
+    pure ()
+  else pure ()
 
 private def Control.setObservation (control : Control)
     (observation : ConnectionObservation) : IO Unit :=
@@ -470,7 +498,6 @@ private def Control.failAll (control : Control)
       stopped := true
       failure := some error
       commands := []
-      stop? := none
       establishedWaiters := []
       closedWaiters := []
       streams := {} }
@@ -1714,11 +1741,54 @@ private def deadlineOffset (now : Quic.Time) (deadline? : Option Quic.Time) :
       let remaining := deadline - now
       Std.Time.Millisecond.Offset.ofNat ((remaining + 999_999) / 1_000_000)
 
+/-- Client loop arms retained across select turns: a still-unconsumed submitted receive slot and a
+still-unconsumed submitted mailbox-wake slot are re-armed unchanged after a losing timer or peer
+arm, so no accepted receive is cancelled and no retained wake or datagram is consumed twice. -/
+private structure ClientArms where
+  recv? : Option (LeanIn.Runtime.Submitted
+    (Except LeanIn.Net.Error LeanIn.Net.Udp.RecvFrom)) := none
+  mail? : Option (LeanIn.Runtime.Submitted
+    LeanIn.Runtime.LaneHandoff.OwnerReady) := none
+
+private inductive ClientArm where
+  | received (result : Except LeanIn.Net.Error LeanIn.Net.Udp.RecvFrom)
+  | mailbox (ready : LeanIn.Runtime.LaneHandoff.OwnerReady)
+  | deadline
+
+private def ensureRecvArm {S : Type} (rt : LoopRuntime S) (arms : ClientArms) :
+    LeanIn.Task.EAsync CarrierError ClientArms := do
+  match arms.recv? with
+  | some _ => pure arms
+  | none =>
+      let controls : LeanIn.Net.Udp.RecvFromControls :=
+        { maxSize := 65536, deadline := none, stop := none }
+      match ← captureEAsync
+          (LeanIn.Runtime.Submitted.start (rt.endpoint.recvFromWith? rt.clock controls)) with
+      | .ok slot => pure { arms with recv? := some slot }
+      | .error refusal =>
+          throw (.invalidConfiguration
+            s!"client receive owner-lane arm refused: {reprStr refusal}")
+
+private def ensureMailArm {S : Type} (rt : LoopRuntime S) (arms : ClientArms) :
+    LeanIn.Task.EAsync CarrierError ClientArms := do
+  match arms.mail? with
+  | some _ => pure arms
+  | none =>
+      match ← captureEAsync
+          (LeanIn.Runtime.Submitted.start
+            (LeanIn.Runtime.LaneHandoff.Mpsc.awaitOwner rt.control.wake)) with
+      | .ok slot => pure { arms with mail? := some slot }
+      | .error refusal =>
+          throw (.invalidConfiguration
+            s!"client mailbox owner-lane arm refused: {reprStr refusal}")
+
 mutual
   private partial def loopRun {S : Type} (rt : LoopRuntime S)
-      (driver : DriverState S) (counters : Counters) :
+      (arms : ClientArms) (driver : DriverState S) (counters : Counters) :
       LeanIn.Task.EAsync CarrierError Unit := do
-    let commands ← liftIO (rt.control.takeCommands)
+    let commands ← liftIO (do
+      rt.control.drainWake
+      rt.control.takeCommands)
     match ← processCommands rt driver counters commands with
     | none => pure ()
     | some (driver, counters) =>
@@ -1727,80 +1797,107 @@ mutual
         match driver.deadline with
         | some deadline =>
             if deadline ≤ now then
-              advanceTimer rt driver counters now
+              advanceTimer rt arms driver counters now
             else
-              parkOnce rt driver counters (some deadline)
+              parkOnce rt arms driver counters (some deadline)
         | none =>
-            parkOnce rt driver counters none
+            parkOnce rt arms driver counters none
 
   private partial def advanceTimer {S : Type} (rt : LoopRuntime S)
-      (driver : DriverState S) (counters : Counters) (now : Quic.Time) :
+      (arms : ClientArms) (driver : DriverState S) (counters : Counters)
+      (now : Quic.Time) :
       LeanIn.Task.EAsync CarrierError Unit := do
     match Driver.step rt.crypto rt.handshake now driver .timerExpired with
     | .error error => failLoop rt (.engine error)
     | .ok (driver', effects) =>
         let (counters', _) ← applyClientEffects rt driver' counters effects
-        loopRun rt driver' counters'
+        loopRun rt arms driver' counters'
 
   private partial def parkOnce {S : Type} (rt : LoopRuntime S)
-      (driver : DriverState S) (counters : Counters)
+      (arms : ClientArms) (driver : DriverState S) (counters : Counters)
       (deadline? : Option Quic.Time) :
       LeanIn.Task.EAsync CarrierError Unit := do
     let scheduleNow ← liftIO rt.clock.now
     match deadline? with
     | some deadline =>
         if deadline ≤ scheduleNow then
-          loopRun rt driver counters
+          loopRun rt arms driver counters
         else
-          parkClientReceive rt driver counters scheduleNow deadline?
-    | none => parkClientReceive rt driver counters scheduleNow none
+          parkClientReceive rt arms driver counters deadline?
+    | none => parkClientReceive rt arms driver counters none
 
   private partial def parkClientReceive {S : Type} (rt : LoopRuntime S)
-      (driver : DriverState S) (counters : Counters) (now : Quic.Time)
+      (arms : ClientArms) (driver : DriverState S) (counters : Counters)
       (deadline? : Option Quic.Time) :
       LeanIn.Task.EAsync CarrierError Unit := do
-    let stop ← liftIO newStopTask
-    let parked ← liftIO (rt.control.installStop stop)
-    if !parked then
-      loopRun rt driver counters
-    else
-      let controls : LeanIn.Net.Udp.RecvFromControls :=
-        { maxSize := 65536, deadline := deadlineOffset now deadline?, stop := some stop }
-      let result ← captureNet (rt.endpoint.recvFromWith? rt.clock controls)
-      liftIO (rt.control.clearStop)
-      match result with
-      | .ok received =>
-          let bytes := received.payload.toList
-          let counters := { counters with
-            datagramsReceived := counters.datagramsReceived + 1
-            bytesReceived := counters.bytesReceived + bytes.length }
-          let observeNow ← liftIO rt.clock.now
-          match Driver.step rt.crypto rt.handshake observeNow driver (.receiveDatagram bytes) with
-          | .error _ =>
-              -- The engine refused the datagram without changing state; drop it and keep serving.
-              publishObservation rt driver counters
-              loopRun rt driver counters
-          | .ok (driver', effects) =>
-              let (counters', _) ← applyClientEffects rt driver' counters effects
-              loopRun rt driver' counters'
-      | .error .deadline =>
-          let observeNow ← liftIO rt.clock.now
-          advanceTimer rt driver counters observeNow
-      | .error .cancelled =>
-          loopRun rt driver counters
-      | .error .closed =>
-          failLoop rt (.transport .closed)
-      | .error error =>
-          failLoop rt (.transport error)
+    let arms ← ensureRecvArm rt arms
+    let arms ← ensureMailArm rt arms
+    match arms.recv?, arms.mail? with
+    | some recvSlot, some mailSlot =>
+        let deadlineArms : List (LeanIn.Runtime.SelectArm ClientArm) :=
+          match deadline? with
+          | some deadline =>
+              [LeanIn.Runtime.SelectArm.deadline rt.clock deadline ClientArm.deadline]
+          | none => []
+        let arm := LeanIn.Runtime.SelectArm.submitted recvSlot ClientArm.received
+        let rest := LeanIn.Runtime.SelectArm.submitted mailSlot ClientArm.mailbox ::
+          deadlineArms
+        match ← captureEAsync (LeanIn.Runtime.selectOwner arm rest) with
+        | .error refusal =>
+            throw (.invalidConfiguration
+              s!"client owner-lane select refused: {reprStr refusal}")
+        | .ok outcome =>
+            match outcome with
+            | .received result =>
+                -- The winning submitted receive is consumed once; the next park starts a fresh one.
+                let arms : ClientArms := { arms with recv? := none }
+                match result with
+                | .ok received =>
+                    let bytes := received.payload.toList
+                    let counters := { counters with
+                      datagramsReceived := counters.datagramsReceived + 1
+                      bytesReceived := counters.bytesReceived + bytes.length }
+                    let observeNow ← liftIO rt.clock.now
+                    match Driver.step rt.crypto rt.handshake observeNow driver
+                        (.receiveDatagram bytes) with
+                    | .error _ =>
+                        -- The engine refused the datagram without changing state; drop it and keep serving.
+                        publishObservation rt driver counters
+                        loopRun rt arms driver counters
+                    | .ok (driver', effects) =>
+                        let (counters', _) ← applyClientEffects rt driver' counters effects
+                        loopRun rt arms driver' counters'
+                | .error .deadline =>
+                    let observeNow ← liftIO rt.clock.now
+                    advanceTimer rt arms driver counters observeNow
+                | .error .cancelled =>
+                    loopRun rt arms driver counters
+                | .error .closed =>
+                    failLoop rt (.transport .closed)
+                | .error error =>
+                    failLoop rt (.transport error)
+            | .mailbox ready =>
+                -- The winning mailbox wake is consumed once; a fresh awaitOwner is submitted next park.
+                let arms : ClientArms := { arms with mail? := none }
+                match ready with
+                | .work | .sealed => loopRun rt arms driver counters
+                | .closed => failLoop rt .handleClosed
+            | .deadline =>
+                -- A losing deadline arm leaves both submitted arms running and retained unchanged.
+                let observeNow ← liftIO rt.clock.now
+                advanceTimer rt arms driver counters observeNow
+    | _, _ =>
+        throw (.invalidConfiguration "client owner-lane arms were not retained")
 end
 
 private partial def clientLoopWithCatch {S : Type} (rt : LoopRuntime S)
     (driver : DriverState S) (counters : Counters) :
     LeanIn.Task.EAsync CarrierError Unit := do
   try
-    loopRun rt driver counters
+    loopRun rt {} driver counters
   catch error =>
     failLoop rt (error : CarrierError)
+  liftIO (LeanIn.Runtime.LaneHandoff.Mpsc.destroy rt.control.wake)
 
 private def publishServerObservation {S : Type} (rt : ServerLoopRuntime S)
     (connId : Nat) (driver : DriverState S) (counters : Counters) :
@@ -2545,6 +2642,13 @@ The returned handle is opaque; the loop runs as a child task on the calling owne
 the module boundary helper behind `Client.start` and `Client.startWithEndpoint`. -/
 def startClientCarrier {S : Type} (config : ClientConfig S)
     (supplied : Option Endpoint) : LeanIn.Task.EAsync CarrierError ConnectionHandle := do
+  let ownerRoute? ← LeanIn.Task.EAsync.ofAsync (captureOwnerWake? :
+    LeanIn.Task.Async
+      (Option (LeanIn.Task.Item → BaseIO LeanIn.Sched.Executor.PinnedAdmission)))
+  let ownerPush ← match ownerRoute? with
+    | some push => pure push
+    | none =>
+        throw (.invalidConfiguration "client carrier requires a recorded owner wake route")
   let endpoint ←
     match supplied with
     | some endpoint => pure endpoint
@@ -2565,7 +2669,22 @@ def startClientCarrier {S : Type} (config : ClientConfig S)
     | .error error =>
         let _ ← captureNet endpoint.close
         throw (.engine error)
-  let control ← liftIO Control.new
+  let wake ←
+    match ← captureIO (LeanIn.Runtime.LaneHandoff.Mpsc.new 1 1) with
+    | .ok wake => pure wake
+    | .error error =>
+        let _ ← captureNet endpoint.close
+        throw (.invalidConfiguration
+          s!"client wake mailbox allocation failed: {error}")
+  match ← captureIO (LeanIn.Runtime.LaneHandoff.Mpsc.attachOwner wake
+      { ownerPush := some ownerPush, fallback := fun _ => pure () }) with
+  | .ok () => pure ()
+  | .error error =>
+      let _ ← captureNet endpoint.close
+      let _ ← captureIO (LeanIn.Runtime.LaneHandoff.Mpsc.destroy wake)
+      throw (.invalidConfiguration
+        s!"client wake mailbox attach failed: {error}")
+  let control ← liftIO (Control.new wake)
   let rt : LoopRuntime S :=
     { crypto := config.crypto
       handshake := config.handshake
@@ -2577,6 +2696,7 @@ def startClientCarrier {S : Type} (config : ClientConfig S)
       processActions rt.endpoint driver {} none effects.actions
     catch error =>
       let _ ← captureNet endpoint.close
+      let _ ← captureIO (LeanIn.Runtime.LaneHandoff.Mpsc.destroy wake)
       throw (error : CarrierError)
   let counters := initial.counters
   liftIO (control.setObservation (observationOf driver counters))
