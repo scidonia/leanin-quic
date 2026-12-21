@@ -195,9 +195,13 @@ STOP_SENDING (refused `.engine (.stream .invalidTransition)` only on a send-only
 unidirectional stream) and records its code in `stopSendingSent`. Unread complete received
 responses are mirrored per stream and delivered before connection close, idle timeout, or
 peer reset terminals across `takeData`, `StreamHandle.read`/`read?`, parked reads, directional
-read views, and server-accepted handles; `takeData` terminals are delivered exactly once while
-`StreamHandle.read` errors are sticky, and local handle `close`/shutdown takes precedence over
-every terminal and discards the mirrored buffer. `openStream` parks after the peer's transport parameters are
+read views, and server-accepted handles; a complete `STREAM(data, FIN)` response co-arriving
+with `RESET_STREAM` or connection close in the same received datagram/transition is preserved
+via a receive pre-scan into the per-stream mirror and likewise delivered as data+FIN before
+the reset/close terminal, while partial unread data without FIN is discarded. `takeData`
+terminals are delivered exactly once while `StreamHandle.read` errors are sticky, and local
+handle `close`/shutdown takes precedence over every terminal and discards the mirrored buffer.
+`openStream` parks after the peer's transport parameters are
 known when peer `MAX_STREAMS` credit is exhausted, in a single bounded mixed-kind FIFO
 (`maxPendingOpens`, default 16) that refuses `.admissionFull` when full; before peer
 transport parameters are known it keeps the immediate `.engine (.stream
@@ -221,7 +225,7 @@ reports `.unsupported`. Peer `MAX_STREAMS` credit-growth release after parking a
 withdrawn parked-open kind's index observation are not scenario-covered by the current
 contracts. The server handle provides destination-CID demultiplexed `acceptConnection`.
 `quic-driver-check` links OpenSSL and libuv (`-lssl -lcrypto -luv`) and runs 27 real loopback
-behavior contract groups (260 cases, register `tests/driver-contract.md`) through
+behavior contract groups (261 cases, register `tests/driver-contract.md`) through
 `tests/driver-check.sh` with credentials generated at run time under a temporary directory
 (no committed private keys, no public network): the fourteen existing groups (51 cases) are
 the ten `DRV1`–`DRV10` groups (23 cases) covering a real loopback client/server handshake, a
@@ -254,10 +258,11 @@ as LeanIn machine operations. The four live groups (41 cases) add `contract/drv-
 batches/snapshots/wakes/fairness/coalesced emission and fatal hook error, owned-copy
 `takeData`, partial `write`, owned `writeOwned`, lifecycle operations and the single stream
 registry, and same-owner-lane direct-path ordering/equivalence, parked waits, cancellation,
-and preserved server queue path. The terminal group `contract/drv-term1` (4 cases,
-`TERM1`–`TERM4`) pins directional peer STOP_SENDING and local `stopSending`, separate snapshot
+and preserved server queue path. The terminal group `contract/drv-term1` (5 cases,
+`TERM1`–`TERM5`) pins directional peer STOP_SENDING and local `stopSending`, separate snapshot
 codes and `peerClosed`, no `.stopped` read/takeData terminal, complete-response data+FIN
-precedence over connection close/idle timeout/reset, discarded partial data on reset/close,
+precedence over connection close/idle timeout/reset including same-transition co-arriving
+complete `STREAM(data, FIN)` before reset/close, discarded partial data on reset/close,
 local close precedence, directional read-view delivery, and `takeData` `maxBytes=0` non-consumption. The package's
 `packages/quic-driver/tests/contract-package.sh`
 (PKG1) verifies its pinned manifest, tracked offline dependency fixture bundles, and a fresh
@@ -356,7 +361,7 @@ the three adapter packages by path (`../quic-crypto`, `../leanin-quic`, `../quic
 three tracked offline dependency fixture bundles under `tests/fixtures/` (the LeanIn bundle is
 `leanin-v0.29.0.bundle`). Its `lake build`
 compiles the `QuicDriver` library, and `quic-driver-check` links OpenSSL and libuv
-(`-lssl -lcrypto -luv`) and runs 27 real loopback behavior contract groups (260 cases)
+(`-lssl -lcrypto -luv`) and runs 27 real loopback behavior contract groups (261 cases)
 through `tests/driver-check.sh` with credentials generated at run time under a temporary
 directory (no committed private keys, no public network): the ten `DRV` groups cover real
 handshake, a client Retry handshake over a Retry-issuing peer, idle timeout, connection
@@ -376,8 +381,9 @@ observation, bounded send-buffer backpressure, directional `ConnectedStream` vie
 check; and the four live groups (41 cases) are `contract/drv-live-api1` (23 cases,
 `LAPI1`–`LAPI3`), `contract/drv-live-turn1` (7 cases, `LIVET1`–`LIVET7`),
 `contract/drv-live-ops1` (6 cases, `LIVOP1`–`LIVOP6`), `contract/drv-lane1` (5 cases,
-`LDIR1`–`LDIR5`), and `contract/drv-term1` (4 cases, `TERM1`–`TERM4`, pinning directional
-STOP_SENDING and complete-response terminal precedence). The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies
+`LDIR1`–`LDIR5`), and the terminal group `contract/drv-term1` (5 cases, `TERM1`–`TERM5`,
+pinning directional STOP_SENDING and complete-response terminal precedence including
+same-transition co-arriving complete response before reset/close). The package's `packages/quic-driver/tests/contract-package.sh` (PKG1) verifies
 its pinned manifest, fixture bundles, and a fresh offline package build and check (running
 `lake build`, never `lake update`, which would regenerate the cross-package `leanin-core` path),
 and

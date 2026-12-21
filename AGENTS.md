@@ -71,7 +71,7 @@ which of the two ran.
   is `leanin-v0.29.0.bundle`): build and check it
   with
   `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && lake exe quic-driver-check'`
-  (27 behavior contract groups, 260 cases, through `tests/driver-check.sh`, which generates
+  (27 behavior contract groups, 261 cases, through `tests/driver-check.sh`, which generates
   temporary CA, server, and client credentials with OpenSSL at run time; the executable links
   OpenSSL and libuv with `-lssl -lcrypto -luv`). The `QuicDriver` library exposes
   `DriverError` (including typed `wrongLane`, `turnReentrant`, `ownerWakeUnavailable`,
@@ -182,9 +182,13 @@ which of the two ran.
   `stopSendingSent`. Unread complete received responses are mirrored per stream and delivered
   before connection close, idle timeout, or peer reset terminals across `takeData`,
   `StreamHandle.read`/`read?`, parked reads, directional read views, and server-accepted
-  handles; `takeData` terminals are delivered exactly once while `StreamHandle.read` errors
-  are sticky, and local handle `close`/shutdown takes precedence over every terminal and
-  discards the mirrored buffer. Each stream's local
+  handles; a complete `STREAM(data, FIN)` response co-arriving with `RESET_STREAM` or
+  connection close in the same received datagram/transition is preserved via a receive
+  pre-scan into the per-stream mirror and likewise delivered as data+FIN before the
+  reset/close terminal, while partial unread data without FIN is discarded. `takeData`
+  terminals are delivered exactly once while `StreamHandle.read` errors are sticky, and local
+  handle `close`/shutdown takes precedence over every terminal and discards the mirrored buffer.
+  Each stream's local
   send buffer is bounded by `maxSendBufferBytes` (default 16384): writes park on backpressure
   until a flush acceptance, reset, release, or close wakes them, and a single write larger
   than the bound is refused `.sendBufferLimitExceeded` without mutating the buffer.
@@ -374,7 +378,7 @@ which of the two ran.
   close, TLS free, pending-waiter failure, and wake retirement (no live-lease count), and
   sequential, repeated, or concurrent `shutdown` callers share one teardown, wait for it to
   complete before settling, and receive its outcome, including a preserved typed loop or
-  teardown failure. `quic-driver-check` runs 27 real loopback behavior contract groups (260
+  teardown failure. `quic-driver-check` runs 27 real loopback behavior contract groups (261
   cases) with runtime-generated temporary credentials: the fourteen existing groups (51
   cases) are the ten `DRV1`–`DRV10` groups (23 cases, including a client Retry handshake over
   a Retry-issuing peer), `contract/drv-turn1` (15 cases, `TURN1`–`TURN7`),
@@ -387,10 +391,11 @@ which of the two ran.
   error-surface breadth, and a compiled pinned-body machine check, and the four live groups
   (41 cases) are `contract/drv-live-api1` (23 cases, `LAPI1`–`LAPI3`),
   `contract/drv-live-turn1` (7 cases, `LIVET1`–`LIVET7`), `contract/drv-live-ops1` (6 cases,
-  `LIVOP1`–`LIVOP6`), `contract/drv-lane1` (5 cases, `LDIR1`–`LDIR5`), and
-  `contract/drv-term1` (4 cases, `TERM1`–`TERM4`) pinning directional peer STOP_SENDING and
+  `LIVOP1`–`LIVOP6`), `contract/drv-lane1` (5 cases, `LDIR1`–`LDIR5`), and the terminal group
+  `contract/drv-term1` (5 cases, `TERM1`–`TERM5`) pinning directional peer STOP_SENDING and
   local `stopSending`, separate snapshot codes and `peerClosed`, no `.stopped` terminal,
-  complete-response data+FIN precedence over close/idle/reset, discarded partial data, local
+  complete-response data+FIN precedence over close/idle/reset including same-transition
+  co-arriving complete `STREAM(data, FIN)` before reset/close, discarded partial data, local
   close precedence, directional read-view delivery, and `takeData` `maxBytes=0` non-consumption. The
   package carries PKG1 and FFI1 boundary checks. The delivered independent OpenSSL QUIC peer interop package
   (`packages/quic-interop`) composes the delivered `QuicDriver.Server.start` with real

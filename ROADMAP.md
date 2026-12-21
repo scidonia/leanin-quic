@@ -78,9 +78,11 @@ concurrent-shutdown completion. The client session also provides an owner-lane s
 teardown, and a same-owner-lane direct `StreamHandle` path over `OwnerLaneCell` state that
 retains the cross-lane mailbox path and the server queue path, with directional peer
 STOP_SENDING (send-side only) and unread complete-response delivery before connection
-close/idle-timeout/reset terminals; its client connection is checked by 27 behavior contract
-groups (260 cases, including a client Retry handshake over a Retry-issuing peer and a compiled
-pinned-body machine check).
+close/idle-timeout/reset terminals, including a complete `STREAM(data, FIN)` response
+co-arriving with reset or close in one transition preserved via receive pre-scan/mirror and
+delivered before the reset/close terminal; its client connection is checked by 27 behavior
+contract groups (261 cases, including a client Retry handshake over a Retry-issuing peer and
+a compiled pinned-body machine check).
 The delivered independent OpenSSL QUIC peer
 interop package (`packages/quic-interop`)
 drives the delivered server driver against OpenSSL 3.5.8's independent `openssl s_client
@@ -846,9 +848,9 @@ against an independent QUIC peer.
   `ConnectionHandle` close with shared concurrent-shutdown completion. The driver server loop
   remains on its controlled stop-token receive.
   `quic-driver-check`, linked with `-lssl -lcrypto -luv`, runs 27 real loopback behavior
-  contract groups (260 cases: the 14 base groups and 51 cases listed here, the 8 ST stream
+  contract groups (261 cases: the 14 base groups and 51 cases listed here, the 8 ST stream
   groups and 164 cases in Milestone 6, the 4 live groups and 41 cases in Milestone 7, and the
-  1 terminal group and 4 cases in the terminal-semantics update)
+  1 terminal group and 5 cases in the terminal-semantics update)
   through `tests/driver-check.sh` with
   runtime-generated temporary credentials: `DRV1`–`DRV10` (23 cases) pin the TLS 1.3
   handshake, a client Retry handshake over a Retry-issuing peer, idle timeout, connection
@@ -867,11 +869,12 @@ against an independent QUIC peer.
   groups in Milestone 7 add `contract/drv-live-api1` (23 cases, `LAPI1`–`LAPI3`),
   `contract/drv-live-turn1` (7 cases, `LIVET1`–`LIVET7`), `contract/drv-live-ops1` (6 cases,
   `LIVOP1`–`LIVOP6`), and `contract/drv-lane1` (5 cases, `LDIR1`–`LDIR5`), 41 cases in total;
-  `contract/drv-term1` (4 cases, `TERM1`–`TERM4`) pins directional peer STOP_SENDING and local
+  `contract/drv-term1` (5 cases, `TERM1`–`TERM5`) pins directional peer STOP_SENDING and local
   `stopSending`, separate snapshot codes and `peerClosed`, no `.stopped` read/takeData
-  terminal, complete-response data+FIN precedence over connection close/idle timeout/reset,
-  discarded partial data on reset/close, local close precedence, directional read-view
-  delivery, and `takeData` `maxBytes=0` non-consumption. `contract-package.sh` (`PKG1`) verifies the pinned
+  terminal, complete-response data+FIN precedence over connection close/idle timeout/reset
+  including same-transition co-arriving complete `STREAM(data, FIN)` before reset/close
+  preserved via receive pre-scan/mirror, discarded partial data on reset/close, local close
+  precedence, directional read-view delivery, and `takeData` `maxBytes=0` non-consumption. `contract-package.sh` (`PKG1`) verifies the pinned
   manifest, offline fixture bundles, and a fresh offline package build and check (running
   `lake build`, never `lake update`, which would regenerate the cross-package `leanin-core`
   path and break transitive builds);
@@ -911,7 +914,7 @@ against an independent QUIC peer.
   cleanup) through `tests/interop-contract.sh --scenario IX1..IX6`. `interop.sh` is the last
   conditional clause of the roadmap gate. The pure `Quic` library and root `lakefile.lean`
   remain FFI-free and unchanged, and root `quic-check` (249 groups, 8124 cases) and
-  `quic-driver-check` (27 groups, 260 cases) remain green. Server-side Retry generation, 0-RTT,
+  `quic-driver-check` (27 groups, 261 cases) remain green. Server-side Retry generation, 0-RTT,
   session resumption, connection migration, key update policy, and HTTP/3 remain later work.
 
 ## 14. Milestone 6 client seam and Retry
@@ -1024,8 +1027,8 @@ generic QUIC session and stream operations plus a synchronous owner-lane turn ho
   cases, `ST16`), and `contract/drv-st-machine1` (1 case, `ST17`), bringing
   `quic-driver-check` to 22 groups and 215 cases at this milestone through
   `tests/driver-check.sh` and the register `tests/driver-contract.md`; TC in Milestone 7 adds
-  the four live groups (41 cases) and the terminal group `contract/drv-term1` (4 cases,
-  `TERM1`–`TERM4`), bringing the suite to 27 groups and 260 cases. Peer
+  the four live groups (41 cases) and the terminal group `contract/drv-term1` (5 cases,
+  `TERM1`–`TERM5`), bringing the suite to 27 groups and 261 cases. Peer
   `MAX_STREAMS` credit-growth release after parking
   and the withdrawn parked-open kind's index observation are not scenario-covered (no public
   driver or engine event injects a peer `MAX_STREAMS` frame; parked admission is pinned on
@@ -1103,7 +1106,11 @@ operations, delivered by TC), issue #16 (per-operation cancellation tokens), and
    close/idle/reset terminals across `takeData`, `StreamHandle.read`/`read?`, parked reads,
    directional read views, and server-accepted handles (`takeData` terminals exactly once,
    `StreamHandle.read` errors sticky, local `close`/shutdown highest and discarding the
-   mirrored buffer). `TurnConfig` bounds events, packets, actions, data bytes, write bytes,
+   mirrored buffer); a complete `STREAM(data, FIN)` response co-arriving with `RESET_STREAM`
+   or connection close in the same received datagram/transition is preserved via a receive
+   pre-scan into the per-stream mirror and likewise delivered as data+FIN before the
+   reset/close terminal, while partial unread data without FIN is discarded. `TurnConfig`
+   bounds events, packets, actions, data bytes, write bytes,
    operations, and readable streams per turn (each clamped to at least 1); excess work queues
    with a wake, readable streams rotate round-robin, outbound packets coalesce once per turn
    bounded by `maxPacketsPerTurn`, and due ACKs and timers are processed before hook work.
@@ -1123,9 +1130,10 @@ operations, delivered by TC), issue #16 (per-operation cancellation tokens), and
    new behavior groups add `contract/drv-live-api1` (23 cases, `LAPI1`–`LAPI3`),
    `contract/drv-live-turn1` (7 cases, `LIVET1`–`LIVET7`), `contract/drv-live-ops1` (6 cases,
    `LIVOP1`–`LIVOP6`), and `contract/drv-lane1` (5 cases, `LDIR1`–`LDIR5`), 41 cases in total,
-   plus the terminal group `contract/drv-term1` (4 cases, `TERM1`–`TERM4`) pinning directional
-   STOP_SENDING, complete-response precedence, and snapshot/read semantics, bringing
-   `quic-driver-check` to 27 groups and 260 cases through `tests/driver-check.sh`
+   plus the terminal group `contract/drv-term1` (5 cases, `TERM1`–`TERM5`) pinning directional
+   STOP_SENDING, complete-response precedence including same-transition co-arriving complete
+   response before reset/close, and snapshot/read semantics, bringing `quic-driver-check` to
+   27 groups and 261 cases through `tests/driver-check.sh`
    and the register `tests/driver-contract.md`.
 3. **BP — `ByteArray` chunks and pinned output buffers.** Stream buffers hold owned
    `ByteArray` chunks/slices; `writeOwned` transfers ownership without copying; reads return
