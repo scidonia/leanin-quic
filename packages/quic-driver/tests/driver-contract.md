@@ -1497,10 +1497,11 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   `8541e02454cc9202f4bc681607d2ef726efc6662`), `tls`
   (`https://github.com/scidonia/sc-tls-lean.git`, `v0.8.0`,
   `766d720d0cc55416b634772b192f807265c2e6c2`), and `leanin`
-  (`https://github.com/scidonia/leanin.git`, `v0.29.0`,
-  `494592a7937e45527a676d200f78b5e298e671c5`); the fixture bundles `sc-crypto-lean-v0.2.0.bundle`,
-  `sc-tls-lean-v0.8.0.bundle`, and `leanin-v0.29.0.bundle` exist and are non-empty, the
-  superseded `leanin-v0.28.1.bundle` and older `leanin-v0.27.0.bundle` are absent,
+  (`https://github.com/scidonia/leanin.git`, `v0.30.0`,
+  `6d07ef3f43296b257f7798846d05a051069c976c`); the fixture bundles `sc-crypto-lean-v0.2.0.bundle`,
+  `sc-tls-lean-v0.8.0.bundle`, and `leanin-v0.30.0.bundle` exist and are non-empty, the
+  superseded `leanin-v0.29.0.bundle` and `leanin-v0.28.1.bundle` and older
+  `leanin-v0.27.0.bundle` are absent,
   `git bundle verify` passes, the bundle tags peel to those exact pinned commits, and the
   LeanIn bundle tree contains `leanin-core/lakefile.lean`; a
   fresh temporary copy of the worktree excludes `.git` and `.lake` at every depth and is
