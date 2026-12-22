@@ -86,6 +86,15 @@ which of the two ran.
   warmup/iteration configuration, observed `live_view_roundtrip` medians, pure-leg limits,
   the CT cancellation before/after `--legs=1,5 --warmup=10 --iterations=50` medians and
   hardcoded leg-5 label limit, and final-tree gate counts are summarized in `README.md`.
+  Leg 6 (`--legs=6 --connections=N`) measures 1, 16, and 64 client connections sharing one
+  owner lane with a distinct server lane, paired forwarding streams, burst pending work, and
+  bounded idle gaps; it reports per-connection and aggregate throughput, per-turn and
+  per-packet p50/p99, wake counts, RSS, per-connection `TurnConfig` bound checks, and
+  structural fairness observations. The client actor loop yields one owner-lane scheduling
+  slice between busy turns when pending work remains; the bench-side FAIR1 contract at
+  `packages/quic-driver/bench/tests/fairness-contract.md` pins the one-turn maximum while a
+  co-located connection is queued, and the post-fix N=1/16/64 measurements are recorded in
+  `packages/quic-driver/bench/REPORT.md`; `quic-driver-check` remains 31 groups/279 cases.
   The `QuicDriver` library exposes
   `DriverError` (including typed `wrongLane`, `turnReentrant`, `ownerWakeUnavailable`,
   `ownerWakeRefused`, the stream lifecycle causes `cancelled`, `deadline`, `idleTimeout`,
@@ -463,7 +472,11 @@ which of the two ran.
   and the three ByteArray groups (12 cases) are `contract/drv-byte1` (4 cases,
   `BYTE1`–`BYTE4`), `contract/drv-byte2` (5 cases, `BYTE5`–`BYTE9`), and
   `contract/drv-byte3` (3 cases, `BYTE10`–`BYTE12`). The
-  package carries PKG1 and FFI1 boundary checks. The delivered independent OpenSSL QUIC peer interop package
+  package carries PKG1 and FFI1 boundary checks, and its non-default `quic-driver-bench`
+  executable adds leg 6 multi-connection owner-lane measurement plus the bench-side FAIR1
+  fairness contract; the client session actor loop yields one owner-lane scheduling slice
+  between busy turns when pending work remains, and the recorded N=1/16/64 results are in
+  `packages/quic-driver/bench/REPORT.md`. The delivered independent OpenSSL QUIC peer interop package
   (`packages/quic-interop`) composes the delivered `QuicDriver.Server.start` with real
   `QuicCrypto.primitives`, real `QuicTls.adapter`, and the live LeanIn clock on loopback with
   ALPN `h3`, and its `interop.sh` check drives that server against OpenSSL 3.5.8's independent
