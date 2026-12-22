@@ -1,6 +1,7 @@
 import Bench.Stats
 import Bench.Pure
 import Bench.Live
+import Bench.Scale
 
 /-!
 # Bench support root

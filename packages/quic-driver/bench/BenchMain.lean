@@ -1,6 +1,7 @@
 import Bench.Stats
 import Bench.Pure
 import Bench.Live
+import Bench.Scale
 
 /-!
 # `quic-driver-bench`
@@ -14,7 +15,7 @@ sanity invariant. It changes no production driver behavior.
 open Bench
 
 private def usage : String :=
-  "usage: quic-driver-bench [--legs=1,2,3,4,5] [--warmup=<n>] [--iterations=<n>] [--sizes=<n,n,...>]"
+  "usage: quic-driver-bench [--legs=1,2,3,4,5,6] [--warmup=<n>] [--iterations=<n>] [--sizes=<n,n,...>] [--connections=<n>]"
 
 private def parsePositiveNat (name value : String) : Except String Nat :=
   match String.toNat? value with
@@ -49,9 +50,13 @@ private partial def parseArgs (args : List String) (opts : Options) :
         match parseNatList "--legs" value with
         | .error message => .error message
         | .ok legs =>
-            match legs.find? (fun leg => !(leg >= 1 && leg <= 5)) with
-            | some bad => .error s!"--legs names unsupported leg {bad}; choose 1..5"
+            match legs.find? (fun leg => !(leg >= 1 && leg <= 6)) with
+            | some bad => .error s!"--legs names unsupported leg {bad}; choose 1..6"
             | none => parseArgs rest { opts with legs := legs }
+      else if arg.startsWith "--connections=" then
+        match parsePositiveNat "--connections" (arg.drop 14).toString with
+        | .ok number => parseArgs rest { opts with connections := number }
+        | .error message => .error message
       else if arg.startsWith "--warmup=" then
         match String.toNat? (arg.drop 9).toString with
         | some number => parseArgs rest { opts with warmup := number }
@@ -83,7 +88,7 @@ private def runAllLegs (opts : Options) : IO Unit := do
   -- Credentials are required by every live leg; check them before entering any runtime.
   let _ ← readCredentials
   let mut floor? : Option Stats := none
-  for leg in [1, 2, 3, 4, 5] do
+  for leg in [1, 2, 3, 4, 5, 6] do
     if opts.legs.contains leg then
       match leg with
       | 1 =>
@@ -99,6 +104,8 @@ private def runAllLegs (opts : Options) : IO Unit := do
           Bench.leg4LiveScenario opts
       | 5 =>
           Bench.runLeg5 opts floor?
+      | 6 =>
+          Bench.leg6Scenario opts
       | _ => pure ()
 
 def main (args : List String) : IO UInt32 := do
