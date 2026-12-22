@@ -1390,11 +1390,13 @@ parity (issue #20) follows the client work.
    `selectOwner`, or a per-lane round-robin) with a contract/check and re-measurement; the
    server path and multi-worker UDP demux stay out of scope. The report is committed alongside
    the benchmark and the full gate remains green. Tracked as issue #18.
-2. **PB — pin LeanIn v0.29.3 (issue #19; delivered before publication).** LeanIn v0.29.3 is
-   tagged (`e83aa820b12af55dc103430cdbb37ba3b8d097ae`) and folds the patch fast paths we asked
-   for: #295 owner-lane eager pinned send, #297 owner-lane eager pinned receive, and #300
-   no-controls owner-lane eager receive/settlement (our client retained-receive arm already
-   calls `recvFromWith?` with no controls). The pin bump updates the carrier lakefile and the
+2. **PB — pin LeanIn v0.30.0 (issue #19; delivered before publication).** LeanIn v0.30.0 is
+   tagged (`6d07ef3f43296b257f7798846d05a051069c976c`) and supersedes v0.29.3: it folds the
+   patch fast paths we asked for (#295 owner-lane eager pinned send, #297 owner-lane eager
+   pinned receive, #300 no-controls owner-lane eager receive/settlement; our client
+   retained-receive arm already calls `recvFromWith?` with no controls) plus #303 owner-lane
+   readiness/select, #304 Pinned client streaming exchange, #305 per-carrier client ownership
+   and #298 bounded native stream-job queue, with no API path change required for the pin. The pin bump updates the carrier lakefile and the
    materialized manifests for `leanin-quic`, `quic-driver`, and `quic-interop`, the offline
    dependency bundle and its absence/pin contracts, `PackageBoundary` expectations, PKG1 prose
    and docs, with no API adoption. Verification is the full gate under the shared heavy-build
@@ -1473,11 +1475,11 @@ and per-connection bound checks are recorded in `packages/quic-driver/bench/REPO
        "workflow": "build-first",
        "branch": "wi/pb-pin-0293",
        "evidence": [
-         "pin and materialized manifest values v0.29.3 / e83aa820b12af55dc103430cdbb37ba3b8d097ae with updated offline fixture bundle and absence control for the old bundle",
+         "pin and materialized manifest values v0.30.0 / 6d07ef3f43296b257f7798846d05a051069c976c with updated offline fixture bundle and absence control for the old bundle",
          "updated package boundary and PKG1 pin contracts green on the new pin",
          "full root and package gate green under the shared heavy-build lock and receive-path benchmark before/after numbers on the same setup"
        ],
-       "commit": "carrier: pin LeanIn v0.29.3"
+       "commit": "carrier: pin LeanIn v0.30.0"
      }
    ]
  }
