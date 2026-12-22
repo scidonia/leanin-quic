@@ -8,7 +8,8 @@ cd "$root"
 pkg="packages/quic-driver"
 manifest="$pkg/lake-manifest.json"
 fixtures="$pkg/tests/fixtures"
-fixture_bundle="$fixtures/leanin-v0.29.0.bundle"
+fixture_bundle="$fixtures/leanin-v0.30.0.bundle"
+removed_bundle="$fixtures/leanin-v0.29.0.bundle"
 superseded_bundle="$fixtures/leanin-v0.28.1.bundle"
 old_bundle="$fixtures/leanin-v0.27.0.bundle"
 
@@ -54,6 +55,8 @@ for path in \
 done
 [[ -e "$fixture_bundle" ]] ||
   fail "control failed: bundle existence detector did not report $fixture_bundle"
+[[ ! -e "$removed_bundle" ]] ||
+  fail "superseded fixture bundle $removed_bundle is still present"
 [[ ! -e "$superseded_bundle" ]] ||
   fail "superseded fixture bundle $superseded_bundle is still present"
 [[ ! -e "$old_bundle" ]] ||
@@ -152,8 +155,8 @@ git_expected = {
     "leanin": {
         "url": "https://github.com/scidonia/leanin.git",
         "subDir": None,
-        "inputRev": "v0.29.0",
-        "rev": "494592a7937e45527a676d200f78b5e298e671c5",
+        "inputRev": "v0.30.0",
+        "rev": "6d07ef3f43296b257f7798846d05a051069c976c",
     },
 }
 
@@ -254,12 +257,12 @@ prepare_bare "$bare_crypto" "$root/$fixtures/sc-crypto-lean-v0.2.0.bundle" "v0.2
   "8541e02454cc9202f4bc681607d2ef726efc6662"
 prepare_bare "$bare_tls" "$root/$fixtures/sc-tls-lean-v0.8.0.bundle" "v0.8.0" \
   "766d720d0cc55416b634772b192f807265c2e6c2"
-prepare_bare "$bare_leanin" "$root/$fixture_bundle" "v0.29.0" \
-  "494592a7937e45527a676d200f78b5e298e671c5"
-git -C "$bare_leanin" ls-tree -d --name-only "refs/tags/v0.29.0^{tree}" |
+prepare_bare "$bare_leanin" "$root/$fixture_bundle" "v0.30.0" \
+  "6d07ef3f43296b257f7798846d05a051069c976c"
+git -C "$bare_leanin" ls-tree -d --name-only "refs/tags/v0.30.0^{tree}" |
   grep -Fxq 'leanin-core' ||
   fail "bundle $fixture_bundle tree does not contain the leanin-core package directory"
-git -C "$bare_leanin" cat-file -e "refs/tags/v0.29.0:leanin-core/lakefile.lean" 2>/dev/null ||
+git -C "$bare_leanin" cat-file -e "refs/tags/v0.30.0:leanin-core/lakefile.lean" 2>/dev/null ||
   fail "bundle $fixture_bundle tree does not contain leanin-core/lakefile.lean"
 
 mkdir -p "$tree" || fail "could not create temporary worktree copy"
@@ -276,6 +279,8 @@ cmp -s "$root/$fixtures/sc-tls-lean-v0.8.0.bundle" \
 cmp -s "$root/$fixture_bundle" \
   "$tree/$fixture_bundle" ||
   fail "temporary worktree copy does not contain an identical leanin bundle"
+[[ ! -e "$tree/$removed_bundle" ]] ||
+  fail "temporary worktree copy still contains superseded bundle $removed_bundle"
 [[ ! -e "$tree/$superseded_bundle" ]] ||
   fail "temporary worktree copy still contains superseded bundle $superseded_bundle"
 [[ ! -e "$tree/$old_bundle" ]] ||
@@ -315,7 +320,7 @@ control_urls=(
 control_revs=(
   "8541e02454cc9202f4bc681607d2ef726efc6662"
   "766d720d0cc55416b634772b192f807265c2e6c2"
-  "494592a7937e45527a676d200f78b5e298e671c5"
+  "6d07ef3f43296b257f7798846d05a051069c976c"
 )
 for index in 0 1 2; do
   url="${control_urls[$index]}"
@@ -363,7 +368,7 @@ printf '%s\n' "$build_output" | grep -E '^all checks passed \(' >/dev/null ||
 
 for dep_spec in \
   "sc-crypto-ffi:8541e02454cc9202f4bc681607d2ef726efc6662" \
-  "leanin:494592a7937e45527a676d200f78b5e298e671c5" \
+  "leanin:6d07ef3f43296b257f7798846d05a051069c976c" \
   "tls:766d720d0cc55416b634772b192f807265c2e6c2"; do
   dep_name="${dep_spec%%:*}"
   dep_pin="${dep_spec#*:}"

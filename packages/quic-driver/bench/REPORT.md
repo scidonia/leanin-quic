@@ -387,5 +387,464 @@ performance claim.
 - Leg 2 live transfers use bounded chunks (`min(size, 4096)`) and owner-lane barrier commands
   outside timed regions; leg 1/leg 4/leg 5 insert owner-lane barriers after server-side awaits
   because server operation completions can resume the caller on another carrier worker.
-- `leg5` measures its own inline flush floor when leg 1 is not selected; when leg 1 runs, it
+ - `leg5` measures its own inline flush floor when leg 1 is not selected; when leg 1 runs, it
   reports deltas against leg 1's recorded floor (`floor_source=leg1` in the canonical output).
+
+## Milestone 8 LS — multi-connection owner-lane scaling and fairness
+
+### Measurement state and environment
+
+- Repository checkout on branch `wi/ls-lane-scale`; base revision
+  `ff7f3dcce19f9fc3a2c5ad509a69399d5056ca86`; pre-fairness benchmark commit
+  `705c1b36c9581a5238f81c59b0137ec82cb31618`; fairness commit
+  `c897c3c5f0d6646eb7034e03134331f6e4f3af55`.
+- Host: Linux 6.18.68, `x86_64`. Toolchain: Lean 4.35.0 (`leanprover/lean4:v4.35.0`)
+  through the repository flake (`nix develop "path:$PWD"`).
+- Clock: host monotonic nanoseconds (`IO.monoNanosNow`); engine deadlines use a
+  `Clock.live` wrapper shifted to start near zero so the configured idle deadline does not
+  fire immediately.
+- Build tree: warmed incremental tree; `lake build quic-driver-bench` was up to date before
+  the measured runs. Each N ran in a fresh process as its own short invocation under the
+  host heavy-build lock, with the lock released between legs.
+- All timings are host- and load-dependent observations, not fixed performance promises.
+  Every wait, read, and settle loop is bounded; fresh processes avoid RSS contamination
+  between N values.
+
+### Workload and metric definitions
+
+- Executor: 3 workers. All N client connections start on worker lane 0; the loopback server
+  endpoint and its connections run on worker lane 1; the orchestrator and observation
+  polling run on worker lane 2. Every run asserts
+  `clients_same_owner_lane=true`, `server_connections_same_lane=true`,
+  `client_server_lanes_distinct=true`, and `orchestrator_distinct=true`.
+- Per connection: two paired client-initiated bidirectional streams. The server emits 8
+  pieces of 1024 bytes (8192 bytes per connection) in 2 rounds of 4 pieces per connection
+  as a burst, with one scheduled 15 ms idle gap between rounds, then finishes the inbound
+  stream. The client live hook validates every piece's connection index, piece index, and
+  payload bytes, and forwards it with `writeOwned` to the paired outbound stream, carrying
+  FIN. Payloads and forwarded byte streams are validated exactly at client and server,
+  including FIFO piece order `0..7` and FIN; no bypass or skipped piece is accepted.
+- Turn bounds: `TurnConfig` caps are `maxEventsPerTurn=3`, `maxPacketsPerTurn=2`,
+  `maxActionsPerTurn=4`, `maxDataBytesPerTurn=1024`, `maxWriteBytesPerTurn=512`,
+  `maxOpsPerTurn=3`, and `maxReadableStreamsPerTurn=1`. Forwarding uses 512-byte hook chunks,
+  so pieces require multiple turns; bounded `.turnBudget` deferrals retain pending pieces
+  and request follow-up turns. Every connection asserts its observed turn maxima stay
+  within every configured cap.
+- Throughput: `measured_window_ns` runs from server workload start through server
+  validation end and includes the 15 ms scheduled idle gap and the server's post-emission
+  validation reads. Aggregate throughput is total forwarded bytes divided by that shared
+  window. Per-connection throughput in the tables is that connection's forwarded bytes
+  divided by the same shared window; per-connection rows also emit
+  `active_transfer_throughput_bytes_per_sec` over first-to-last client progress for
+  comparison. N=1 is the baseline.
+- Latency: per-turn latency is the host monotonic duration of each live-hook turn, summarised
+  per connection and across all connections (nearest-rank p50/p99). Per-packet (piece)
+  latency is the drain-free interval from the server's piece emission timestamp, published
+  before the piece can become observable to the client hook, to the client forward
+  acceptance (`writeOwned` success), summarised per connection and across all connections.
+  At co-located scale this includes queueing behind other connections' forwarding turns.
+- Wake counts: per-batch wake kinds (`network`, `timer`, `appWake`, `readable`, `credit`,
+  `connection`) summed per connection and in the aggregate, plus `TurnObservation`
+  counters (owner turns, live-hook invocations, high-water marks, deferrals, coalesced
+  emissions). RSS: `/proc/self/status` `VmRSS` (`vm_rss_kb`) and `VmHWM` (`vm_hwm_kb`)
+  sampled at start, after setup, and after teardown.
+- Fairness: the structural metric is
+  `max_same_connection_run_turns_while_other_queued` — the longest run of consecutive
+  live-hook turns by one connection while at least one other connection has server-emitted
+  unforwarded pieces in the progress-turn snapshot — with per-connection maxima and the
+  count of connections exceeding 1. `max_wait_turns_while_queued` and no-progress gap
+  distributions are observational only and are not pass/fail thresholds.
+
+### Canonical commands and observed results
+
+Each invocation ran under the host heavy-build lock; the lock was released between legs.
+All observed exit statuses were `0`.
+
+```bash
+cd packages/quic-driver
+lake build quic-driver-bench
+bash bench/run.sh --legs=6 --connections=1
+bash bench/run.sh --legs=6 --connections=16
+bash bench/run.sh --legs=6 --connections=64
+bash bench/run.sh --fairness-contract=FAIR1
+bash bench/run.sh --legs=1 --warmup=1 --iterations=2
+```
+
+The leg 6 executable emits `BENCH_CONFIG`, per-N `rss_start`, `config`, `lane`,
+`rss_after_setup`, one `conn` record per connection, one `aggregate` record, and
+`rss_after_teardown`. Complete per-connection rows are reproduced in the tables below; the
+verbatim aggregate fields are quoted in the aggregate table. The leg 1 smoke run preserved
+the existing record format and exit 0.
+
+#### Aggregate observations (verbatim fields from the observed aggregate records)
+
+| metric | N=1 | N=16 | N=64 | N=64 vs N=1 |
+|---|---:|---:|---:|---:|
+| forwarded pieces total | 8 | 128 | 512 | 64× |
+| forwarded bytes total | 8192 | 131072 | 524288 | 64× |
+| forwarded bytes per connection | 8192 | 8192 | 8192 | equal |
+| measured window (ns) | 31634215 | 364071226 | 2629172396 | 83.1× |
+| emission window (ns) | 17302389 | 31697461 | 100448633 | 5.81× |
+| validation window (ns) | 14331826 | 332373765 | 2528723763 | 176.4× |
+| aggregate throughput (bytes/s) | 258960 | 360017 | 199411 | 0.770× |
+| aggregate throughput (MiB/s) | 0.247 | 0.343 | 0.190 | 0.770× |
+| per-connection shared-window throughput (bytes/s) | 258960 | 22501 | 3115 | 0.012× |
+| turn latency count | 31 | 337 | 1295 | |
+| turn p50 (ns) | 157751 | 293650 | 310132 | 1.966× |
+| turn p99 (ns) | 772193 | 601096 | 793152 | 1.027× |
+| turn mean (ns) | 266647 | 309915 | 336368 | 1.261× |
+| turn max (ns) | 772193 | 702249 | 1278718 | 1.656× |
+| packet latency count | 8 | 128 | 512 | |
+| packet p50 (ns) | 4770716 | 77081014 | 352145837 | 73.8× |
+| packet p99 (ns) | 8213680 | 195245763 | 956036609 | 116.4× |
+| packet mean (ns) | 4971593 | 95224954 | 435653483 | 87.6× |
+| packet max (ns) | 8213680 | 196247834 | 1110894992 | 135.3× |
+| wakes: network total | 15 | 81 | 268 | |
+| wakes: timer total | 0 | 0 | 161 | |
+| wakes: appWake total | 14 | 224 | 896 | |
+| wakes: readable total | 3 | 48 | 192 | |
+| wakes: credit total | 16 | 256 | 1024 | |
+| wakes: connection total | 0 | 0 | 0 | |
+| deferrals total (all turn-budget) | 14 | 224 | 896 | |
+| max same-connection run while other queued | 0 | 2 | 2 | |
+| connections exceeding run 1 | 0 | 1 | 1 | |
+| max wait turns while queued (observational) | 0 | 15 | 45 | |
+| max no-progress gap (ns, observational) | 13606122 | 58945860 | 259611773 | |
+| RSS start (kB) | 67660 | 67660 | 67660 | |
+| RSS after setup (kB) | 85804 | 122568 | 237700 | |
+| RSS after teardown (kB) | 94360 | 147596 | 283784 | |
+| VmHWM after teardown (kB) | 94360 | 147596 | 284416 | |
+| duplicate server connections discarded (setup only) | 0 | 0 | 21 | |
+| pending driver timers after teardown | 0 | 0 | 0 | |
+| zero-progress / under-budget connections | 0 / 0 | 0 / 0 | 0 / 0 | |
+
+Observed throughput relative to the single-connection baseline is 1.39× at N=16 and 0.77×
+at N=64. The N=64 shared window is dominated by the post-emission validation window
+(2528723763 ns of 2629172396 ns), which includes server-side `readBytes?` validation and
+timer/yield turns; the emission window grew 5.81× from N=1 to N=64. Every connection
+forwarded its full equal budget with exact bytes, FIFO order, and FIN.
+
+#### Per-connection bounded-turn observations
+
+Every connection reported `bounds_ok=true`; maxima across all connections at N=1/16/64 were
+events 2/2/3 (cap 3), packets 1/1/1 (cap 2), readable streams 1/1/1 (cap 1), taken bytes
+1024/1024/1024 (cap 1024), written bytes 512/512/512 (cap 512), and operations 3/3/3
+(cap 3), with 14 deferrals per connection (7 consecutive pending turns), and zero
+`hookFailures`. All connections observed `stress_deferral_connections`,
+`stress_sustained_pending_connections`, and `stress_cap_reach_connections` equal to N; all
+connections forwarded 8/8 pieces (8192/8192 bytes) and FIN.
+
+#### Per-connection details (observed `conn` records)
+
+Each row's `wake` columns are the batch wake kinds for that connection; `max run` is
+`max_same_connection_run_turns_while_other_queued`; `shared B/s` is that connection's
+8192 bytes divided by the shared measured window; every row's `bounds_ok=true`.
+
+### N=1
+
+| conn | bytes | turns | turn p50 ns | turn p99 ns | packet p50 ns | packet p99 ns | wake net | wake timer | wake app | wake read | wake credit | wake conn | deferrals | max run | shared B/s | bounds |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| 0 | 8192 | 31 | 157751 | 772193 | 4770716 | 8213680 | 15 | 0 | 14 | 3 | 16 | 0 | 14 | 0 | 258960 | true |
+
+### N=16
+
+| conn | bytes | turns | turn p50 ns | turn p99 ns | packet p50 ns | packet p99 ns | wake net | wake timer | wake app | wake read | wake credit | wake conn | deferrals | max run | shared B/s | bounds |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| 0 | 8192 | 23 | 296055 | 702249 | 59032705 | 181031884 | 7 | 0 | 14 | 3 | 16 | 0 | 14 | 2 | 22501 | true |
+| 1 | 8192 | 22 | 286015 | 601096 | 62937209 | 182050316 | 6 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+| 2 | 8192 | 22 | 284112 | 558665 | 63447391 | 183018562 | 6 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+| 3 | 8192 | 22 | 287458 | 532545 | 63959568 | 183990685 | 6 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+| 4 | 8192 | 21 | 304491 | 544228 | 67491742 | 185006282 | 5 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+| 5 | 8192 | 21 | 297016 | 532986 | 68017444 | 185989086 | 5 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+| 6 | 8192 | 21 | 288199 | 537585 | 68538307 | 186976237 | 5 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+| 7 | 8192 | 21 | 281547 | 535331 | 69041927 | 187959372 | 5 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+| 8 | 8192 | 21 | 301175 | 533487 | 69557280 | 188939080 | 5 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+| 9 | 8192 | 21 | 293279 | 548435 | 70053516 | 189936671 | 5 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+| 10 | 8192 | 21 | 293650 | 534158 | 70549612 | 190922231 | 5 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+| 11 | 8192 | 21 | 286586 | 537254 | 71028515 | 191920263 | 5 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+| 12 | 8192 | 20 | 295043 | 618730 | 75500801 | 193255699 | 4 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+| 13 | 8192 | 20 | 294823 | 549308 | 76042815 | 194258360 | 4 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+| 14 | 8192 | 20 | 284953 | 581849 | 76557205 | 195245763 | 4 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+| 15 | 8192 | 20 | 281687 | 535671 | 77081014 | 196247834 | 4 | 0 | 14 | 3 | 16 | 0 | 14 | 1 | 22501 | true |
+
+### N=64
+
+| conn | bytes | turns | turn p50 ns | turn p99 ns | packet p50 ns | packet p99 ns | wake net | wake timer | wake app | wake read | wake credit | wake conn | deferrals | max run | shared B/s | bounds |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| 0 | 8192 | 23 | 311393 | 883384 | 228597115 | 791406606 | 7 | 1 | 14 | 3 | 16 | 0 | 14 | 2 | 3115 | true |
+| 1 | 8192 | 22 | 311654 | 579635 | 254668940 | 792324777 | 6 | 1 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 2 | 8192 | 22 | 296475 | 1278718 | 255212797 | 793243238 | 6 | 1 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 3 | 8192 | 21 | 330911 | 766872 | 267001302 | 794317446 | 5 | 1 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 4 | 8192 | 21 | 306925 | 632776 | 267557552 | 795255113 | 5 | 1 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 5 | 8192 | 21 | 301224 | 618369 | 268085268 | 796166742 | 5 | 1 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 6 | 8192 | 21 | 310562 | 621335 | 268620629 | 797092797 | 5 | 1 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 7 | 8192 | 21 | 305913 | 705836 | 269142383 | 798011488 | 5 | 1 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 8 | 8192 | 20 | 328226 | 1041316 | 288457387 | 804046274 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 9 | 8192 | 20 | 310772 | 834080 | 288926231 | 805041371 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 10 | 8192 | 20 | 315552 | 635661 | 289371670 | 805990420 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 11 | 8192 | 20 | 315832 | 1175491 | 289828731 | 806989825 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 12 | 8192 | 20 | 306334 | 1140595 | 290303005 | 807983059 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 13 | 8192 | 20 | 310132 | 839291 | 290761820 | 808976983 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 14 | 8192 | 20 | 325761 | 710345 | 291225163 | 810296058 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 15 | 8192 | 20 | 301846 | 639429 | 291676394 | 811312706 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 16 | 8192 | 20 | 302777 | 606336 | 292142272 | 812326790 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 17 | 8192 | 20 | 312506 | 594404 | 292591989 | 813354340 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 18 | 8192 | 20 | 307005 | 610965 | 293058038 | 814376388 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 19 | 8192 | 20 | 299601 | 648777 | 293521762 | 815397394 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 20 | 8192 | 20 | 294131 | 694875 | 293986158 | 816388463 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 21 | 8192 | 20 | 304951 | 647104 | 294445193 | 817404290 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 22 | 8192 | 20 | 300904 | 601697 | 294913095 | 818436739 | 4 | 2 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 23 | 8192 | 21 | 325230 | 1126568 | 305118651 | 918234049 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 24 | 8192 | 21 | 344818 | 704383 | 305804449 | 920055502 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 25 | 8192 | 21 | 315512 | 641673 | 306371560 | 921273765 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 26 | 8192 | 20 | 309880 | 843928 | 306882423 | 922494863 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 27 | 8192 | 20 | 308157 | 666921 | 307396945 | 923652159 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 28 | 8192 | 20 | 293580 | 683012 | 307902879 | 924808514 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 29 | 8192 | 20 | 298288 | 745241 | 308423663 | 925900455 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 30 | 8192 | 20 | 298689 | 685998 | 308949435 | 927170066 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 31 | 8192 | 20 | 297637 | 628067 | 309475337 | 928419858 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 32 | 8192 | 20 | 309339 | 573974 | 310011619 | 929508474 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 33 | 8192 | 20 | 299371 | 552043 | 310538454 | 930506557 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 34 | 8192 | 20 | 300142 | 566019 | 311072141 | 931511883 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 35 | 8192 | 20 | 297046 | 743948 | 311594748 | 932759812 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 36 | 8192 | 20 | 302847 | 635471 | 312131642 | 934110258 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 37 | 8192 | 20 | 302136 | 632606 | 312670349 | 935166310 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 38 | 8192 | 20 | 308398 | 793152 | 313210768 | 936774175 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 39 | 8192 | 20 | 309901 | 893313 | 313744466 | 938062873 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 40 | 8192 | 20 | 314780 | 565498 | 314268996 | 939120729 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 41 | 8192 | 20 | 322765 | 549117 | 314811360 | 940165091 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 42 | 8192 | 20 | 290133 | 681980 | 315326492 | 941424051 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 43 | 8192 | 20 | 294561 | 531383 | 315822658 | 942382428 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 44 | 8192 | 20 | 298178 | 557563 | 316283557 | 943345003 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 45 | 8192 | 20 | 291275 | 550128 | 316748153 | 944267692 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 46 | 8192 | 20 | 292968 | 549518 | 317213169 | 945150415 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 47 | 8192 | 20 | 291335 | 541212 | 317684498 | 946035452 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 48 | 8192 | 20 | 307125 | 575006 | 318156577 | 946981676 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 49 | 8192 | 20 | 314039 | 544118 | 318628327 | 947875560 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 50 | 8192 | 20 | 300834 | 548165 | 319101239 | 948771809 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 51 | 8192 | 20 | 301455 | 544458 | 319567999 | 949661425 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 52 | 8192 | 20 | 306475 | 810896 | 320011434 | 950521535 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 53 | 8192 | 20 | 311574 | 1218683 | 320479376 | 951406061 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 54 | 8192 | 20 | 318928 | 744770 | 320934824 | 952484207 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 55 | 8192 | 20 | 315101 | 618178 | 321398278 | 953368853 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 56 | 8192 | 20 | 290484 | 614321 | 321885086 | 954244913 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 57 | 8192 | 20 | 297458 | 595295 | 322350123 | 955160590 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 58 | 8192 | 20 | 290594 | 594143 | 322818907 | 956036609 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 59 | 8192 | 20 | 291786 | 616445 | 323273814 | 956939972 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 60 | 8192 | 20 | 294993 | 625814 | 366769988 | 1107152868 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 61 | 8192 | 20 | 303268 | 611946 | 367405129 | 1108318531 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 62 | 8192 | 20 | 317305 | 631615 | 368078844 | 1109584394 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+| 63 | 8192 | 20 | 314440 | 654437 | 368719475 | 1110894992 | 4 | 3 | 14 | 3 | 16 | 0 | 14 | 1 | 3115 | true |
+
+#### Fairness observation and fairness point
+
+The strengthened workload keeps pending work on every co-located connection across multiple
+turns (7 consecutive pending turns per connection, cap-reaching deferrals). With the
+pre-fairness client session actor loop, a busy actor immediately re-entered its next turn
+while pending work existed; the FAIR1 scenario observes a two-turn same-connection run while
+the other connection has queued unforwarded work at the pre-fix benchmark commit. The client
+session actor loop now passes through one owner-lane scheduling slice after each busy turn when
+pending work remains: `yieldActorSlice` enqueues its own continuation with
+`LeanIn.Task.Item.ofDeferred` on the owner-lane route (`ctx.ownerWake?`, falling back to
+`ctx.resume`), retaining pending queues, events, retained receive/mailbox/deadline arms, and
+wake state unchanged. Turn contents, `TurnConfig` caps, stream ordering, teardown, server
+loop, and public `QuicDriver` API/observations are unchanged.
+
+FAIR1 pre-fix failure (revision `705c1b36c9581a5238f81c59b0137ec82cb31618`, isolated throwaway
+archive, same contract bytes, exit 1):
+
+```text
+BENCH leg=0 op=FAIR1_fairness warmup=0 iterations=0 turn_count=18 turn_sequence=0,0,1,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1 per_connection_turns=0:9,1:9 per_connection_max_same_connection_run_while_other_queued=0:2,1:2 max_same_connection_run_turns_while_other_queued=2 fairness_relevant_turns=17 pending_driver_timers_after_teardown=0
+quic-driver-bench: FAIR1 fairness assertion failed: max consecutive same-connection live-hook turns while the other connection had queued unforwarded work = 2 (expected <= 1); per_connection_max_run=0:2,1:2; per_connection_turns=0:9,1:9; turn_sequence=0,0,1,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1
+```
+
+FAIR1 green on the fixed tree (same contract bytes, exit 0):
+
+```text
+BENCH leg=0 op=FAIR1_fairness warmup=0 iterations=0 turn_count=18 turn_sequence=1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0 per_connection_turns=0:9,1:9 per_connection_max_same_connection_run_while_other_queued=0:1,1:1 max_same_connection_run_turns_while_other_queued=1 fairness_relevant_turns=17 pending_driver_timers_after_teardown=0
+BENCH leg=0 op=FAIR1_result warmup=0 iterations=0 forwarded_pieces_per_connection=4 forwarded_bytes_per_connection=4096 payload_exact=true fifo_progress_sequence=true fin_forwarded=true max_same_connection_run_turns_while_other_queued=1 pending_driver_timers_after_teardown=0 fairness_ok=true
+```
+
+In the post-fix benchmark the structural maximum same-connection run is 0 at N=1 and 2 at
+N=16/64, with only connection 0 at 2 and every other connection at 1
+(`per_connection_max_same_connection_run_turns_while_other_queued` is
+`0` at N=1, `2,1,...,1` at N=16, and `2,1,...,1` at N=64). Connection 0's extra turn occurs at
+the first-wake boundary: server-emitted pieces are already queued for all connections before
+the other client actors become runnable, so connection 0 yields and runs one additional turn
+while no co-located client actor is ready yet. The gated FAIR1 scenario holds both
+connections queued before observation and asserts the steady-state maximum of 1. The earlier
+four-turn wait-count criterion was replaced because under round-robin a queued connection
+can legitimately wait up to N-1 other connections' turns; `max_wait_turns_while_queued`
+(0/15/45) and the no-progress gap distributions are retained as observations only.
+
+#### Limits
+
+- Loopback only (`127.0.0.1`), real TLS 1.3 with temporary credentials; no public network.
+- Timings and RSS are host-, load-, and iteration-history-dependent observations, not
+  universal performance promises. The shared measured window includes the scheduled idle
+  gap and the server's post-emission validation reads; per-connection rows also report the
+  active first-to-last client-progress window and throughput.
+- During N=64 setup, client Initial retransmissions under concurrent setup produced stale
+  handshaking server connections that were shut down through the public API; the count is
+  recorded as `duplicate_server_connections_discarded` with
+  `duplicate_server_connections_scope=setup_only_excluded_from_window` (0 at N=1/16 and 20–22
+  observed across N=64 runs). This is setup-only cleanup outside the measured window and not
+  a steady-state client-scaling measurement.
+- The `quic-driver-check` suite remains 31 groups/279 cases with
+  `packages/quic-driver/tests/driver-check.sh` and
+  `packages/quic-driver/tests/driver-contract.md` unchanged; the FAIR1 contract lives
+  bench-side at `packages/quic-driver/bench/tests/fairness-contract.md`.
+
+### Final gate
+
+The final code tree (benchmark and fairness commits together with the documentation edits)
+was checked in one invocation under the host heavy-build lock on the warmed incremental
+build tree: root `lake build` and `lake exe quic-check` (exit 0, 8124 cases), `packages/quic-crypto`
+build/check (457 cases), `packages/leanin-quic` build/check (1598 cases),
+`packages/quic-tls` build/check (310 pure cases plus its peer groups), `packages/quic-driver`
+build/check (31 groups/279 cases), the crypto/TLS/driver `contract-package.sh` and
+`contract-root-ffi-free.sh` checks (all `PKG1`/`FFI1` green), and
+`packages/quic-interop/interop.sh` (exit 0, `interop: ok client->server=47 bytes
+server->client=47 bytes`). `packages/quic-driver/tests/driver-check.sh`,
+`packages/quic-driver/tests/driver-contract.md`, and the 31-group/279-case driver register
+are unchanged.
+
+## PB receive-path before/after (LeanIn v0.29.0 → v0.30.0)
+
+This section records the PB receive-path before/after observation on the unchanged bench
+harness. No production API adoption, instrumentation, or harness code change was made;
+`git diff 32adc65 -- packages/quic-driver/bench/Bench packages/quic-driver/bench/BenchMain.lean packages/quic-driver/bench/run.sh` is empty for the measured tree.
+
+### Context
+
+- Host: `guanyin`, Linux 6.18.68, `x86_64`, 32 logical CPUs; same host and same session
+  for both sides, under the shared heavy-build lock with the lock released between legs.
+- Toolchain: Lean 4.35.0 (`leanprover/lean4:v4.35.0`) through the repository flake
+  (`nix develop "path:$PWD"`); clock Lean `IO.monoNanosNow` (monotonic nanoseconds).
+- Before: isolated base copy `/tmp/pb-before-base` at base revision
+  `32adc65b691e06104ab2c0bd5ab4ce707238ef23` with LeanIn v0.29.0 materialized at
+  `494592a7937e45527a676d200f78b5e298e671c5` (carrier lakefile/manifests pin v0.29.0); fresh
+  `lake build quic-driver-bench` (396 jobs).
+- After: worktree at commit `0aa17383d3331377a6a9342ce8af3f1081d99dd6` ("carrier: pin LeanIn
+  v0.30.0") with LeanIn v0.30.0 materialized at `6d07ef3f43296b257f7798846d05a051069c976c`;
+  `lake build quic-driver-bench` (402 jobs, warmed/rebuilt).
+- Selected receive-path rows: leg 1 `read_data` (timed driver read/consume path over prepared
+  bytes, with `read_zero`/`flush_data`/`flush_empty` context) and leg 3 `live_workload`
+  (live loopback receive counters). Both commands exited 0 on both sides.
+
+### Exact commands
+
+Before, from the isolated base copy:
+
+```bash
+flock /tmp/maren-heavy-build.lock nix develop "path:/tmp/pb-before-base" -c bash -c \
+  'cd packages/quic-driver && bash bench/run.sh --legs=1 --warmup=10 --iterations=50'
+flock /tmp/maren-heavy-build.lock nix develop "path:/tmp/pb-before-base" -c bash -c \
+  'cd packages/quic-driver && bash bench/run.sh --legs=3'
+```
+
+After, from the worktree:
+
+```bash
+flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash -c \
+  'cd packages/quic-driver && bash bench/run.sh --legs=1 --warmup=10 --iterations=50'
+flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash -c \
+  'cd packages/quic-driver && bash bench/run.sh --legs=3'
+```
+
+Observed exit statuses: `0` for all four invocations.
+
+### Complete observed output
+
+Before, leg 1 (exit `0`):
+
+```text
+BENCH_CONFIG legs=[1] warmup=10 iterations=50 sizes=[64, 512, 4096, 16384]
+BENCH leg=1 op=flush_empty warmup=10 iterations=50 count=50 total_ns=48216 min_ns=400 mean_ns=964 median_ns=491 p95_ns=2354 max_ns=3587
+BENCH leg=1 op=read_zero warmup=10 iterations=50 count=50 total_ns=285438 min_ns=4308 mean_ns=5708 median_ns=4950 p95_ns=7625 max_ns=33093 delta_above_flush_mean_ns=4744 delta_above_flush_median_ns=4459
+BENCH leg=1 op=finish warmup=10 iterations=50 count=50 total_ns=15427373 min_ns=298309 mean_ns=308547 median_ns=306654 p95_ns=323957 max_ns=340328 delta_above_flush_mean_ns=307583 delta_above_flush_median_ns=306163
+BENCH leg=1 op=reset warmup=10 iterations=50 count=50 total_ns=29036182 min_ns=563002 mean_ns=580723 median_ns=578342 p95_ns=608249 max_ns=619250 delta_above_flush_mean_ns=579759 delta_above_flush_median_ns=577851
+BENCH leg=1 op=stopSending warmup=10 iterations=50 count=50 total_ns=46406487 min_ns=408408 mean_ns=928129 median_ns=782551 p95_ns=1494277 max_ns=1495991 delta_above_flush_mean_ns=927165 delta_above_flush_median_ns=782060
+BENCH leg=1 op=flush_data warmup=10 iterations=50 count=50 total_ns=27816686 min_ns=366388 mean_ns=556333 median_ns=429288 p95_ns=757423 max_ns=788482 delta_above_flush_mean_ns=555369 delta_above_flush_median_ns=428797
+BENCH leg=1 op=read_data warmup=10 iterations=50 count=50 total_ns=71831755 min_ns=1372756 mean_ns=1436635 median_ns=1436166 p95_ns=1483096 max_ns=1537510 delta_above_flush_mean_ns=1435671 delta_above_flush_median_ns=1435675
+BENCH leg=1 op=openStream warmup=10 iterations=50 count=50 total_ns=27408893 min_ns=423957 mean_ns=548177 median_ns=556480 p95_ns=670558 max_ns=693040 delta_above_flush_mean_ns=547213 delta_above_flush_median_ns=555989
+```
+
+Before, leg 3 (exit `0`):
+
+```text
+BENCH_CONFIG legs=[3] warmup=50 iterations=300 sizes=[64, 512, 4096, 16384]
+BENCH leg=3 op=live_workload warmup=50 iterations=300 chunks=16 chunk_bytes=4096 payload_bytes=65536 datagrams_sent_delta=33 datagrams_received_delta=33 bytes_sent_delta=66599 bytes_received_delta=987 owner_turns_delta=33 hook_invocations_delta=33 events_hw_before=1 events_hw_after=2 events_hw_delta=1 packets_hw_before=1 packets_hw_after=1 packets_hw_delta=0 actions_hw_before=0 actions_hw_after=0 actions_hw_delta=0 datagrams_sent_per_turn=1.000 datagrams_received_per_turn=1.000 datagrams_total_per_turn=2.000 bytes_sent_per_datagram=2018.152 bytes_received_per_datagram=29.909 wire_bytes_per_turn=2048.061 account_app_write_conversion_bytes=65536 account_app_write_append_copy_bytes=65536 account_app_flush_compare_bytes=65536 account_app_flush_drop_bytes=0 account_wire_sent_bytes=66599 account_wire_received_bytes=987
+```
+
+After, leg 1 (exit `0`):
+
+```text
+BENCH_CONFIG legs=[1] warmup=10 iterations=50 sizes=[64, 512, 4096, 16384]
+BENCH leg=1 op=flush_empty warmup=10 iterations=50 count=50 total_ns=67328 min_ns=381 mean_ns=1346 median_ns=470 p95_ns=3407 max_ns=11351
+BENCH leg=1 op=read_zero warmup=10 iterations=50 count=50 total_ns=265413 min_ns=4498 mean_ns=5308 median_ns=5129 p95_ns=6934 max_ns=7163 delta_above_flush_mean_ns=3962 delta_above_flush_median_ns=4659
+BENCH leg=1 op=finish warmup=10 iterations=50 count=50 total_ns=19094878 min_ns=315791 mean_ns=381897 median_ns=343414 p95_ns=486157 max_ns=756231 delta_above_flush_mean_ns=380551 delta_above_flush_median_ns=342944
+BENCH leg=1 op=reset warmup=10 iterations=50 count=50 total_ns=34561308 min_ns=595565 mean_ns=691226 median_ns=630331 p95_ns=923559 max_ns=934110 delta_above_flush_mean_ns=689880 delta_above_flush_median_ns=629861
+BENCH leg=1 op=stopSending warmup=10 iterations=50 count=50 total_ns=56090582 min_ns=430260 mean_ns=1121811 median_ns=1110195 p95_ns=2167018 max_ns=2410874 delta_above_flush_mean_ns=1120465 delta_above_flush_median_ns=1109725
+BENCH leg=1 op=flush_data warmup=10 iterations=50 count=50 total_ns=30529293 min_ns=376478 mean_ns=610585 median_ns=726965 p95_ns=927898 max_ns=1322810 delta_above_flush_mean_ns=609239 delta_above_flush_median_ns=726495
+BENCH leg=1 op=read_data warmup=10 iterations=50 count=50 total_ns=74232581 min_ns=1440655 mean_ns=1484651 median_ns=1483366 p95_ns=1520958 max_ns=1591703 delta_above_flush_mean_ns=1483305 delta_above_flush_median_ns=1482896
+BENCH leg=1 op=openStream warmup=10 iterations=50 count=50 total_ns=27659668 min_ns=431262 mean_ns=553193 median_ns=548685 p95_ns=662913 max_ns=728699 delta_above_flush_mean_ns=551847 delta_above_flush_median_ns=548215
+```
+
+After, leg 3 (exit `0`):
+
+```text
+BENCH_CONFIG legs=[3] warmup=50 iterations=300 sizes=[64, 512, 4096, 16384]
+BENCH leg=3 op=live_workload warmup=50 iterations=300 chunks=16 chunk_bytes=4096 payload_bytes=65536 datagrams_sent_delta=33 datagrams_received_delta=33 bytes_sent_delta=66599 bytes_received_delta=987 owner_turns_delta=33 hook_invocations_delta=33 events_hw_before=1 events_hw_after=2 events_hw_delta=1 packets_hw_before=1 packets_hw_after=1 packets_hw_delta=0 actions_hw_before=0 actions_hw_after=0 actions_hw_delta=0 datagrams_sent_per_turn=1.000 datagrams_received_per_turn=1.000 datagrams_total_per_turn=2.000 bytes_sent_per_datagram=2018.152 bytes_received_per_datagram=29.909 wire_bytes_per_turn=2048.061 account_app_write_conversion_bytes=65536 account_app_write_append_copy_bytes=65536 account_app_flush_compare_bytes=65536 account_app_flush_drop_bytes=0 account_wire_sent_bytes=66599 account_wire_received_bytes=987
+```
+
+### Paired comparison
+
+Leg 1 medians (ns), same host and session:
+
+| operation | before median ns | after median ns | delta median ns | delta % |
+| --- | ---: | ---: | ---: | ---: |
+| `flush_empty` | 491 | 470 | -21 | -4.3% |
+| `read_zero` | 4,950 | 5,129 | +179 | +3.6% |
+| `finish` | 306,654 | 343,414 | +36,760 | +12.0% |
+| `reset` | 578,342 | 630,331 | +51,989 | +9.0% |
+| `stopSending` | 782,551 | 1,110,195 | +327,644 | +41.9% |
+| `flush_data` | 429,288 | 726,965 | +297,677 | +69.3% |
+| `read_data` | 1,436,166 | 1,483,366 | +47,200 | +3.3% |
+| `openStream` | 556,480 | 548,685 | -7,795 | -1.4% |
+
+`read_data` mean changed 1,436,635 → 1,484,651 ns (+48,016 ns, +3.3%), p95 1,483,096 →
+1,520,958 ns, min 1,372,756 → 1,440,655 ns, max 1,537,510 → 1,591,703 ns. The other leg-1
+rows moved both directions with wide single-session variance (`flush_data` and `stopSending`
+show the largest increases; `openStream` is slightly lower), consistent with host/load noise
+on 50-iteration runs.
+
+Leg 3 live receive counters were identical before and after:
+
+| counter | before | after |
+| --- | ---: | ---: |
+| `datagrams_sent_delta` | 33 | 33 |
+| `datagrams_received_delta` | 33 | 33 |
+| `bytes_sent_delta` | 66,599 | 66,599 |
+| `bytes_received_delta` | 987 | 987 |
+| `owner_turns_delta` | 33 | 33 |
+| `hook_invocations_delta` | 33 | 33 |
+| `datagrams_received_per_turn` | 1.000 | 1.000 |
+| `bytes_received_per_datagram` | 29.909 | 29.909 |
+| `wire_bytes_per_turn` | 2048.061 | 2048.061 |
+| `account_wire_received_bytes` | 987 | 987 |
+
+### Result and limits
+
+- The primary receive-path row, leg 1 `read_data` median, is 1,436,166 ns before and
+  1,483,366 ns after: a +47,200 ns (+3.3%) difference within host/load noise. No
+  performance-improvement claim is made from these observations.
+- Leg 3 live received datagram/byte/turn counters and per-turn/per-datagram ratios are
+  identical before and after.
+- Timings are host- and load-dependent observations from a single session of 50-iteration
+  leg-1 runs and the default leg-3 run; they are not universal performance promises or
+  thresholds. The unchanged harness's byte/FIN/teardown invariants are the assertions, and
+  all four runs exited `0`.
+- The harness bytes are identical before and after (`git diff 32adc65 -- packages/quic-driver/bench` empty
+  for the measured tree); no bench code, production API adoption, or instrumentation was
+  added.

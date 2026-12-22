@@ -3649,6 +3649,44 @@ private def completePendingOpenArm (control : ClientControl) (token : Nat)
       pure true
   | none => pure true
 
+/-- Whether the client actor has pending work for a turn, together with the current combined
+application and engine deadline. -/
+private def actorPendingWork (control : ClientControl) :
+    IO (Bool × Option Quic.Time) := do
+  let impl := toImpl control
+  let overflow ← hasOverflow control
+  let ccount ← LeanIn.Runtime.LaneHandoff.Mpsc.controlCount impl.queue
+  let dcount ← LeanIn.Runtime.LaneHandoff.Mpsc.dataCount impl.queue
+  let corePending ← impl.core.atomically do
+    let st ← get
+    pure (st.stepPendingEvents > 0 || !st.pendingTurnEvents.isEmpty ||
+      st.appWakePending || !st.pendingDatagrams.isEmpty)
+  let now ← impl.clock.now
+  let deadline? ← impl.core.atomically do
+    let st ← get
+    pure (match st.appDeadline, st.driver.deadline with
+      | some app, some engine => some (min app engine)
+      | some app, none => some app
+      | none, some engine => some engine
+      | none, none => none)
+  let timerDue := match deadline? with
+    | some d => decide (d ≤ now)
+    | none => false
+  pure (overflow || ccount.toNat > 0 || dcount.toNat > 0 || corePending || timerDue,
+    deadline?)
+
+/-- Yield one scheduling slice on the owner lane without disturbing the actor's retained arms or
+pending work. The current step returns after enqueueing its own continuation on the owner lane's
+route, so the owner lane continues with other runnable work before this actor's next slice. -/
+private def yieldActorSlice : LeanIn.Task.EAsync DriverError Unit :=
+  ⟨fun k ctx => do
+    let item := LeanIn.Task.Item.ofDeferred ctx (fun ctx' => k (.ok ()) ctx')
+    match ctx.ownerWake? with
+    | some push =>
+        let _ ← push item
+        pure ()
+    | none => ctx.resume item⟩
+
 private partial def actorLoopRun (control : ClientControl) :
     LeanIn.Task.EAsync DriverError Unit := do
   let impl := toImpl control
@@ -3658,26 +3696,9 @@ private partial def actorLoopRun (control : ClientControl) :
     if stopped then
       running := false
     else
-      let overflow ← liftIO (hasOverflow control)
-      let ccount ← liftIO (LeanIn.Runtime.LaneHandoff.Mpsc.controlCount impl.queue)
-      let dcount ← liftIO (LeanIn.Runtime.LaneHandoff.Mpsc.dataCount impl.queue)
-      let corePending ← liftIO (impl.core.atomically do
-        let st ← get
-        pure (st.stepPendingEvents > 0 || !st.pendingTurnEvents.isEmpty ||
-          st.appWakePending || !st.pendingDatagrams.isEmpty))
-      let now ← liftIO impl.clock.now
-      let deadline? ← liftIO (impl.core.atomically do
-        let st ← get
-        pure (match st.appDeadline, st.driver.deadline with
-          | some app, some engine => some (min app engine)
-          | some app, none => some app
-          | none, some engine => some engine
-          | none, none => none))
-      let timerDue := match deadline? with
-        | some d => decide (d ≤ now)
-        | none => false
+      let (pending, deadline?) ← liftIO (actorPendingWork control)
       syncDeadlineArm control deadline?
-      if overflow || ccount.toNat > 0 || dcount.toNat > 0 || corePending || timerDue then
+      if pending then
         let inner : LeanIn.Task.EAsync DriverError Unit := do
           let guardBusy ← liftIO (impl.core.atomically do
             let st ← get
@@ -3696,6 +3717,11 @@ private partial def actorLoopRun (control : ClientControl) :
                 modify fun st => { st with actorBusy := false })
               throw error
         inner
+        let stoppedAfter ← liftIO (isStopped control)
+        if !stoppedAfter then
+          let (pendingAfter, _) ← liftIO (actorPendingWork control)
+          if pendingAfter then
+            yieldActorSlice
       else
         ensureRecvArm control
         ensureMailArm control

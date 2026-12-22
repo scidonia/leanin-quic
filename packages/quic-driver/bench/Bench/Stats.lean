@@ -31,6 +31,7 @@ structure Options where
   warmup : Nat := 50
   iterations : Nat := 300
   sizes : List Nat := [64, 512, 4096, 16384]
+  connections : Nat := 1
   deriving Repr, BEq
 
 def liftIO {α : Type} (action : IO α) : IOAsync α :=

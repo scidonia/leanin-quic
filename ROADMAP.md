@@ -44,8 +44,8 @@ pinned `sc-crypto-ffi` v0.2.0) supplies a concrete `Quic.CryptoPrimitives` plus 
 (AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and
 OS random bytes; AES-256-GCM is on the package raw surface only, while the core's
 `CryptoPrimitives` interface maps AES-128-GCM and ChaCha20-Poly1305. The LeanIn carrier (Q6,
-`packages/leanin-quic`) is delivered over LeanIn v0.29.0 (tag commit
-`494592a7937e45527a676d200f78b5e298e671c5`): client and server carrier on owner-pinned UDP
+`packages/leanin-quic`) is delivered over LeanIn v0.30.0 (tag commit
+`6d07ef3f43296b257f7798846d05a051069c976c`): client and server carrier on owner-pinned UDP
 endpoints, destination-CID demux, opaque connection and stream handles, explicit clock timers,
 close, typed errors, deterministic fake handshake and crypto seams, and a loopback UDP check.
 The client carrier loop uses the LeanIn #283 owner-lane arms (`Runtime.selectOwner` over a
@@ -165,7 +165,7 @@ ordinary data and transition functions. The risk is concentrated elsewhere:
    (`Runtime.selectOwner` over `Submitted.start` receive/mailbox and `SelectArm.deadline` arms)
    and the #284 optional `ConnectedStream.finish?`; LeanIn v0.29.0 (tag commit
    `494592a7937e45527a676d200f78b5e298e671c5`) includes them. The carrier is pinned to LeanIn
-   v0.29.0. Remaining LeanIn wants are packet metadata
+   v0.30.0. Remaining LeanIn wants are packet metadata
    for ECN/path validation (`#239`) and batching/throughput (`#178`, `#240`, awaiting measured
    use).
    `sc-crypto-lean` v0.2.0 ships the HKDF/AEAD/header-protection/random primitives in
@@ -439,7 +439,7 @@ LeanIn status and remaining wants:
    owner-lane composition contract is documented (parked receive + `sendTo` + timer/command
    wakeups on the owner lane, no new helper). LeanIn v0.28.1 introduced the #283 owner-lane arms
    surface used by the carrier client loop and driver client session, and LeanIn v0.29.0
-   includes it. The carrier is pinned to LeanIn v0.29.0; `scidonia/leanin#209` covered the
+   includes it. The carrier is pinned to LeanIn v0.30.0; `scidonia/leanin#209` covered the
    `PinnedConn` analogue.
 1. **Packet metadata (ECN and path validation).** `RecvFrom` and `sendTo` carry no ECN
    codepoint and no local destination address, so ACK_ECN/congestion feedback and connection
@@ -758,7 +758,7 @@ Milestone 3 delivered the pure connection engine. Milestone 4 adds the runtime p
 boundaries while keeping the `Quic` library FFI-free: the concrete crypto primitive adapter
 (`packages/quic-crypto`), the LeanIn UDP carrier (`packages/leanin-quic`), and the concrete TLS
 adapter (`packages/quic-tls`). Each is a separate Lake package under `packages/` pinning a
-published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.29.0; `sc-tls-lean` v0.8.0). All
+published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.30.0; `sc-tls-lean` v0.8.0). All
 three adapter packages are delivered; the loopback connection driver (`packages/quic-driver`) is
 delivered in Milestone 5 over them, and HTTP/3 stays in `sc-http-lean`.
 
@@ -785,8 +785,8 @@ delivered in Milestone 5 over them, and HTTP/3 stays in `sc-http-lean`.
   (`Quic.Connection.Engine.Retry`) over that AES-128-GCM Retry Integrity Tag primitive.
 
 - **CA — LeanIn UDP carrier (delivered).** `packages/leanin-quic` requires the root `quic`
-  package and pins LeanIn v0.29.0 (git `https://github.com/scidonia/leanin.git`, tag commit
-  `494592a7937e45527a676d200f78b5e298e671c5`). The carrier, driver, and interop manifests
+  package and pins LeanIn v0.30.0 (git `https://github.com/scidonia/leanin.git`, tag commit
+  `6d07ef3f43296b257f7798846d05a051069c976c`). The carrier, driver, and interop manifests
   carry the inherited `«leanin-core»` path entry at `.lake/packages/leanin/leanin-core` with no
   explicit `leanin-core` require. Its `LeaninQuic` package runs the pure connection
   engine over `Udp.PinnedClient` on one owner lane with explicit `Runtime.Clock` timers,
@@ -843,8 +843,8 @@ against an independent QUIC peer.
 - **E2E — Loopback connection driver (delivered, package `packages/quic-driver`).** The
   package requires the root `quic` core and the three delivered adapter packages by path
   (`../quic-crypto`, `../leanin-quic`, `../quic-tls`) and pins `sc-crypto-ffi` v0.2.0, LeanIn
-  v0.29.0, and `sc-tls-lean` v0.8.0 in its manifest, with three tracked offline dependency
-  fixture bundles (the LeanIn bundle is `leanin-v0.29.0.bundle`). Its `QuicDriver` library
+  v0.30.0, and `sc-tls-lean` v0.8.0 in its manifest, with three tracked offline dependency
+  fixture bundles (the LeanIn bundle is `leanin-v0.30.0.bundle`). Its `QuicDriver` library
   exposes typed `DriverError` (including
   `wrongLane`, `turnReentrant`, `ownerWakeUnavailable`, and `ownerWakeRefused`),
   `TlsCredentials`, `ClientConfig`, `ServerConfig` (with deterministic
@@ -908,7 +908,7 @@ against an independent QUIC peer.
   remain FFI-free and green.
 - **IX — Independent OpenSSL QUIC peer interop (delivered, package `packages/quic-interop`).**
   The package requires the root `quic` package and `packages/quic-driver` by path (`../..`,
-  `../quic-driver`), inherits the driver's pinned `sc-crypto-ffi` v0.2.0, LeanIn v0.29.0, and
+  `../quic-driver`), inherits the driver's pinned `sc-crypto-ffi` v0.2.0, LeanIn v0.30.0, and
   `sc-tls-lean` v0.8.0 manifest pins, and carries no separate `PKG1`/`FFI1` scripts or offline
   dependency fixture bundles. Its `quic-interop-server` executable (`-lssl -lcrypto -luv`)
   drives the delivered `QuicDriver.Server.start` with `QuicCrypto.primitives`, real
@@ -1076,11 +1076,11 @@ client loop, and the ST write-view `close` mapping is replaced by `finish?`/`wri
 while `close` is local release with no wire frame. The carrier server loop remains on its
 stop-token receive; the driver server loop keeps its controlled stop-token idle receive when
 no owner-lane cancellation arms are pending and, with CT, uses the owner-lane arm set for
-parked read/open cancellation arms. All three manifests pin LeanIn `v0.29.0` at rev
-`494592a7937e45527a676d200f78b5e298e671c5` and carry the inherited `«leanin-core»` path entry
+parked read/open cancellation arms. All three manifests pin LeanIn `v0.30.0` at rev
+`6d07ef3f43296b257f7798846d05a051069c976c` and carry the inherited `«leanin-core»` path entry
 at `.lake/packages/leanin/leanin-core` with no explicit `leanin-core` require; fresh offline
 provisioning runs `lake build` and never `lake update`, which would regenerate the
-cross-package path. The LeanIn pin is `v0.29.0`.
+cross-package path. The LeanIn pin is `v0.30.0`.
 
 ## Milestone 7 — fast path for H3 adoption
 
@@ -1205,7 +1205,7 @@ operations, delivered by TC), issue #16 (per-operation cancellation tokens), and
    unchanged M harness `--legs=1,5 --warmup=10 --iterations=50` before/after run is green on
    both sides and its observed medians are in `README.md`.
 
-```json
+```text
 {
   "version": 2,
   "collector": "dag/m8-fastpath",
@@ -1367,3 +1367,137 @@ operations, delivered by TC), issue #16 (per-operation cancellation tokens), and
   ]
 }
 ```
+
+## Milestone 8 — client multi-connection owner-lane scale
+
+Milestone 7 made the single-connection client fast path usable for HTTP/3 adoption. The next
+client-side question is scale on one LeanIn owner lane: an HTTP/3 client with a connection pool
+or forwarding proxy may run many QUIC connections on one owner lane, and the single-connection
+benchmark from M says nothing about per-turn budgets, wake coalescing, or whether the client
+actor loop's immediate re-loop while pending work exists starves co-located connection actors.
+This milestone closes that gap for the client. LeanIn v0.29.3 (issue #19, eager send/receive
+and no-controls receive/settlement fast paths) is pinned once released; server-side live-turn
+parity (issue #20) follows the client work.
+
+1. **LS — client multi-connection owner-lane scaling and fairness (issue #18).** The benchmark
+   harness gains a multi-connection leg (N = 1 baseline, 16, and 64 client connections on a
+   single owner lane) with interleaved streams and forwarding-style piece loops (read -> owned
+   write to a paired stream or loopback peer) plus idle gaps. It records per-connection and
+   aggregate throughput, per-turn/per-packet latency p50/p99, wake counts, and RSS against the
+   single-connection baseline, verifies `TurnConfig` bounds are honoured per connection, and
+   observes whether a busy connection starves co-located actors. If starvation is observed, the
+   client session actor loop gains an explicit fairness point (one-turn-per-wake/yield to
+   `selectOwner`, or a per-lane round-robin) with a contract/check and re-measurement; the
+   server path and multi-worker UDP demux stay out of scope. The report is committed alongside
+   the benchmark and the full gate remains green. Tracked as issue #18.
+2. **PB — pin LeanIn v0.30.0 (issue #19; delivered before publication).** LeanIn v0.30.0 is
+   tagged (`6d07ef3f43296b257f7798846d05a051069c976c`) and supersedes v0.29.3: it folds the
+   patch fast paths we asked for (#295 owner-lane eager pinned send, #297 owner-lane eager
+   pinned receive, #300 no-controls owner-lane eager receive/settlement; our client
+   retained-receive arm already calls `recvFromWith?` with no controls) plus #303 owner-lane
+   readiness/select, #304 Pinned client streaming exchange, #305 per-carrier client ownership
+   and #298 bounded native stream-job queue, with no API path change required for the pin. The pin bump updates the carrier lakefile and the
+   materialized manifests for `leanin-quic`, `quic-driver`, and `quic-interop`, the offline
+   dependency bundle and its absence/pin contracts, `PackageBoundary` expectations, PKG1 prose
+   and docs, with no API adoption. Verification is the full gate under the shared heavy-build
+   lock plus a receive-path benchmark leg before/after on the same host. Tracked as issue #19.
+
+Status (LS delivered): leg 6 measures N=1, 16, and 64 client connections on one owner lane
+with a distinct server lane, two paired bidirectional streams per connection, forwarding-style
+live-hook pieces under bounded `TurnConfig` caps, burst pending work, and a bounded idle gap.
+The pre-fix stress run observes starvation between co-located connection actors at N=16 and
+N=64 (a busy actor re-loops while pending work remains), so the client session actor loop now
+yields one owner-lane scheduling slice after a busy turn when pending work remains. The FAIR1
+behavior contract in `packages/quic-driver/bench/tests/fairness-contract.md` fails at the
+pre-fix benchmark commit with a two-turn same-connection run while the other connection is
+queued and passes on the fixed tree with a one-turn maximum; post-fix N=1/16/64 measurements,
+per-connection and aggregate throughput, turn and packet latency p50/p99, wake counts, RSS,
+and per-connection bound checks are recorded in `packages/quic-driver/bench/REPORT.md`.
+`quic-driver-check` remains 31 groups/279 cases and the full root/package gate is green.
+
+Status (PB delivered): LeanIn is pinned to v0.30.0 (tag commit
+`6d07ef3f43296b257f7798846d05a051069c976c`) across the carrier `lakefile.lean` and the
+materialized `lake-manifest.json` files of `leanin-quic`, `quic-driver`, and `quic-interop`,
+with no explicit `leanin-core` require and no `lake update`. The offline fixture bundle
+`packages/quic-driver/tests/fixtures/leanin-v0.30.0.bundle` replaces the superseded
+`leanin-v0.29.0.bundle` (absent alongside `leanin-v0.28.1.bundle` and `leanin-v0.27.0.bundle`),
+and the pin/boundary contracts verify the new bundle's tag, peel commit, and `leanin-core`
+tree together with that absence control; `leanin-quic-check` remains 1598 cases
+(`c1-package-pin` 23, `c1-pure-core-boundary` 5) and `quic-driver-check` remains 31 groups/279
+cases. No API is adopted beyond the pin. Before/after receive-path measurements under the
+unchanged driver bench harness on the same host and session give leg 1 `read_data` median
+1,436,166 ns before (base `32adc65`, LeanIn v0.29.0) and 1,483,366 ns after (LeanIn v0.30.0),
+a +47,200 ns (+3.3%) difference within host/load noise, and identical leg 3 live received
+counters (33 datagrams, 987 bytes, 33 turns); the complete commands, output, and limits are in
+`packages/quic-driver/bench/REPORT.md`, and the observation is not a performance-improvement
+claim.
+
+```json
+{
+  "version": 2,
+  "collector": "dag/m9-lane-scale",
+  "base": "origin/main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && lake exe quic-check && (test ! -f packages/quic-crypto/lakefile.lean || (cd packages/quic-crypto && lake build && lake exe quic-crypto-check)) && for d in packages/*leanin*; do [ -f \"$d/lakefile.lean\" ] || continue; (cd \"$d\" && lake build && lake exe \"$(basename \"$d\")-check\") || exit 1; done && (test ! -f packages/quic-tls/lakefile.lean || (cd packages/quic-tls && lake build && lake exe quic-tls-check)) && (test ! -f packages/quic-driver/lakefile.lean || (cd packages/quic-driver && lake build && lake exe quic-driver-check)) && (test ! -x packages/quic-interop/interop.sh || packages/quic-interop/interop.sh)'",
+  "interfaces": [],
+  "settlements": [],
+  "items": [
+    {
+      "id": "LS",
+      "title": "Client multi-connection owner-lane scaling and fairness",
+      "outcome": "A reproducible multi-connection benchmark measures 1, 16, and 64 client QUIC connections sharing one LeanIn owner lane with interleaved streams and forwarding-style piece loops, reporting per-connection and aggregate throughput, latency, wake counts, and RSS against the single-connection baseline; per-turn bounds are verified per connection; any starvation between co-located connection actors is fixed with an explicit fairness point in the client actor loop and a pinned contract, or the measurement establishes that none occurs.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/quic-driver/bench/",
+        "packages/quic-driver/QuicDriver/Session.lean",
+        "packages/quic-driver/QuicDriver/Turn.lean",
+        "packages/quic-driver/QuicDriver/Types.lean",
+        "packages/quic-driver/check/",
+        "packages/quic-driver/tests/driver-check.sh",
+        "packages/quic-driver/tests/driver-contract.md",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "documentation is shared surface; only one item in this milestone.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/ls-lane-scale",
+      "evidence": [
+        "benchmark command and observed output for N=1, 16, and 64 connections on one owner lane, with per-connection and aggregate throughput, latency p50/p99, wake counts, and RSS",
+        "report of equal-budget interleaving and bounded-turn observations, with a pinned contract if a fairness point is added to the client actor loop",
+        "full root and package gate green under the shared heavy-build lock and driver checks unchanged"
+      ],
+       "commit": "driver: measure and verify multi-connection owner-lane scaling"
+     },
+     {
+       "id": "PB",
+       "title": "Pin LeanIn v0.29.3",
+       "outcome": "The LeanIn dependency is pinned to v0.29.3 (e83aa820b12af55dc103430cdbb37ba3b8d097ae) across the carrier lakefile, materialized manifests for leanin-quic, quic-driver and quic-interop, the offline fixture bundle, and the pin/boundary contracts and PKG1 documentation; the full root and package gate is green under the shared heavy-build lock, and a receive-path benchmark leg records before/after measurements on the same host.",
+       "dependsOn": [],
+       "ownedPaths": [
+         "packages/leanin-quic/",
+         "packages/quic-driver/",
+         "packages/quic-interop/",
+         "README.md",
+         "AGENTS.md",
+         "ROADMAP.md"
+       ],
+       "overlap": "advisory",
+       "overlapNote": "per-connection manifests and docs are shared only with the completed LS item; PB lands after LS.",
+       "profile": "Assurance",
+       "workflow": "build-first",
+       "branch": "wi/pb-pin-0293",
+       "evidence": [
+         "pin and materialized manifest values v0.30.0 / 6d07ef3f43296b257f7798846d05a051069c976c with updated offline fixture bundle and absence control for the old bundle",
+         "updated package boundary and PKG1 pin contracts green on the new pin",
+         "full root and package gate green under the shared heavy-build lock and receive-path benchmark before/after numbers on the same setup"
+       ],
+       "commit": "carrier: pin LeanIn v0.30.0"
+     }
+   ]
+ }
+ ```
