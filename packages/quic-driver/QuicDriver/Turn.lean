@@ -1,4 +1,5 @@
 import QuicDriver.Types
+import QuicDriver.Stream
 import Quic.Connection.Engine
 import LeanIn
 
@@ -66,6 +67,206 @@ def ofCurrent? : LeanIn.Task.EAsync DriverError (Option OwnerLane) :=
 
 end OwnerLane
 
+/-- Why a non-idle owner-lane turn ran. `network` reports received datagrams or retained-receive
+readiness, `timer` an engine timer or application deadline expiry, `appWake` an explicit
+application request, `readable` stream data/FIN/reset/STOP_SENDING or peer stream-open
+readiness, `credit` stream/connection send credit or peer `MAX_STREAMS` updates, and
+`connection` a draining/close status transition. -/
+inductive TurnWake where
+  | network
+  | timer
+  | appWake
+  | readable
+  | credit
+  | connection
+  deriving Repr, DecidableEq, BEq
+
+/-- Typed exactly-once result of `TurnContext.takeData`: owned-copy data with its FIN marker,
+a bare FIN, a peer reset or stop-sending code, a terminal close cause, or no work available. -/
+inductive TakeDataResult where
+  | data (bytes : ByteArray) (fin : Bool)
+  | fin
+  | reset (code : Nat)
+  | stopped (code : Nat)
+  | closed (cause : DriverError)
+  | empty
+
+instance : Repr TakeDataResult where
+  reprPrec result _ :=
+    match result with
+    | .data bytes fin => s!"TakeDataResult.data {reprStr bytes.toList} {fin}"
+    | .fin => "TakeDataResult.fin"
+    | .reset code => s!"TakeDataResult.reset {code}"
+    | .stopped code => s!"TakeDataResult.stopped {code}"
+    | .closed cause => s!"TakeDataResult.closed {reprStr cause}"
+    | .empty => "TakeDataResult.empty"
+
+/-- Read-only connection snapshot handed to a live turn hook. It projects live owner-lane
+protocol status, close information, idle deadline, flow-control credit, `MAX_STREAMS` slot
+counts, and parked stream-open depth. -/
+structure ConnectionSnapshot where
+  status : Quic.Connection.Engine.Status
+  draining : Bool
+  closed : Bool
+  closeInfo : Option Quic.Connection.Engine.CloseInfo
+  idleDeadline : Option Quic.Time
+  handshakeComplete : Bool
+  handshakeConfirmed : Bool
+  peerStreamsKnown : Bool
+  sendCredit : Nat
+  localMaxData : Nat
+  peerMaxData : Nat
+  localMaxStreamsBidi : Nat
+  localMaxStreamsUni : Nat
+  peerMaxStreamsBidi : Nat
+  peerMaxStreamsUni : Nat
+  peerStreamCreditBidi : Option Nat
+  peerStreamCreditUni : Option Nat
+  availableBidiSlots : Nat
+  availableUniSlots : Nat
+  pendingStreamOpens : Nat
+  deriving Repr, DecidableEq, BEq
+
+/-- Read-only expanded snapshot of one stream: direction and lifecycle flags, terminal codes,
+send-buffer occupancy and write capacity, and contiguous unread receive bytes. -/
+structure StreamSnapshot where
+  initiator : Quic.Endpoint
+  kind : Quic.StreamType
+  localClosed : Bool
+  peerClosed : Bool
+  finSent : Bool
+  finReceived : Bool
+  finDelivered : Bool
+  resetSent : Option Nat
+  resetReceived : Option Nat
+  stopSendingSent : Option Nat
+  stopSendingReceived : Option Nat
+  sendBuffered : Nat
+  sendBufferMax : Nat
+  writeCapacity : Nat
+  recvAvailable : Nat
+  finished : Bool
+  closed : Bool
+  deriving Repr, DecidableEq, BEq
+
+namespace TurnContext
+
+/-- Package-internal operation seam behind one call-scoped `TurnContext`. `Session.lean` fills
+this record with closures over the live owner-lane state; the public `TurnContext` operations
+delegate through it. -/
+structure Ops where
+  connection : IO ConnectionSnapshot
+  streamIds : IO (List Quic.StreamId)
+  streamSnapshot? : Quic.StreamId → IO (Option StreamSnapshot)
+  streamHandle? : Quic.StreamId → IO (Option StreamHandle)
+  requestTurn : IO Unit
+  requestTurnAt : Quic.Time → IO Unit
+  «open» : Quic.StreamType → IO (StreamOp Quic.StreamId)
+  acceptStream : IO (StreamOp Quic.StreamId)
+  takeData : Quic.StreamId → Nat → IO TakeDataResult
+  write : Quic.StreamId → ByteArray → Bool → IO (StreamOp WriteAccepted)
+  writeOwned : Quic.StreamId → Array ByteArray → Bool → IO (StreamOp WriteAccepted)
+  flush : Quic.StreamId → IO (Except DriverError Unit)
+  finish : Quic.StreamId → IO (Except DriverError Unit)
+  reset : Quic.StreamId → Nat → IO (Except DriverError Unit)
+  stopSending : Quic.StreamId → Nat → IO (Except DriverError Unit)
+  closeApplication : Nat → ByteArray → IO (Except DriverError Unit)
+  closeTransport : Nat → ByteArray → IO (Except DriverError Unit)
+
+private structure Impl where
+  ops : Ops
+
+private structure Spec where
+  ty : Type
+  ofImpl : Impl → ty
+  toImpl : ty → Impl
+
+private def specImpl : Spec where
+  ty := Impl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end TurnContext
+
+/-- Opaque call-scoped live turn context. Its representation is private with no public fields,
+projections, or eliminator; valid only during the synchronous invocation of its `LiveTurnHook`
+on the session owner lane. -/
+def TurnContext : Type := (TurnContext.spec).ty
+
+namespace TurnContext
+
+private def ofImpl (impl : Impl) : TurnContext := (spec).ofImpl impl
+private def toImpl (ctx : TurnContext) : Impl := (spec).toImpl ctx
+
+/-- Package-internal constructor seam: `Session.lean` builds a call-scoped context over the
+live owner-lane state and its operation closures. Not public API. -/
+def mkInternal (ops : Ops) : TurnContext := ofImpl { ops := ops }
+
+def connection (ctx : TurnContext) : IO ConnectionSnapshot :=
+  (toImpl ctx).ops.connection
+
+def streamIds (ctx : TurnContext) : IO (List Quic.StreamId) :=
+  (toImpl ctx).ops.streamIds
+
+def streamSnapshot? (ctx : TurnContext) (sid : Quic.StreamId) :
+    IO (Option StreamSnapshot) :=
+  (toImpl ctx).ops.streamSnapshot? sid
+
+def streamHandle? (ctx : TurnContext) (sid : Quic.StreamId) :
+    IO (Option StreamHandle) :=
+  (toImpl ctx).ops.streamHandle? sid
+
+def requestTurn (ctx : TurnContext) : IO Unit :=
+  (toImpl ctx).ops.requestTurn
+
+def requestTurnAt (ctx : TurnContext) (deadline : Quic.Time) : IO Unit :=
+  (toImpl ctx).ops.requestTurnAt deadline
+
+def «open» (ctx : TurnContext) (kind : Quic.StreamType) :
+    IO (StreamOp Quic.StreamId) :=
+  (toImpl ctx).ops.«open» kind
+
+def acceptStream (ctx : TurnContext) : IO (StreamOp Quic.StreamId) :=
+  (toImpl ctx).ops.acceptStream
+
+def takeData (ctx : TurnContext) (sid : Quic.StreamId) (maxBytes : Nat) :
+    IO TakeDataResult :=
+  (toImpl ctx).ops.takeData sid maxBytes
+
+def write (ctx : TurnContext) (sid : Quic.StreamId) (bytes : ByteArray) (fin : Bool) :
+    IO (StreamOp WriteAccepted) :=
+  (toImpl ctx).ops.write sid bytes fin
+
+def writeOwned (ctx : TurnContext) (sid : Quic.StreamId) (chunks : Array ByteArray)
+    (fin : Bool) : IO (StreamOp WriteAccepted) :=
+  (toImpl ctx).ops.writeOwned sid chunks fin
+
+def flush (ctx : TurnContext) (sid : Quic.StreamId) : IO (Except DriverError Unit) :=
+  (toImpl ctx).ops.flush sid
+
+def finish (ctx : TurnContext) (sid : Quic.StreamId) : IO (Except DriverError Unit) :=
+  (toImpl ctx).ops.finish sid
+
+def reset (ctx : TurnContext) (sid : Quic.StreamId) (code : Nat) :
+    IO (Except DriverError Unit) :=
+  (toImpl ctx).ops.reset sid code
+
+def stopSending (ctx : TurnContext) (sid : Quic.StreamId) (code : Nat) :
+    IO (Except DriverError Unit) :=
+  (toImpl ctx).ops.stopSending sid code
+
+def closeApplication (ctx : TurnContext) (code : Nat) (reason : ByteArray) :
+    IO (Except DriverError Unit) :=
+  (toImpl ctx).ops.closeApplication code reason
+
+def closeTransport (ctx : TurnContext) (code : Nat) (reason : ByteArray) :
+    IO (Except DriverError Unit) :=
+  (toImpl ctx).ops.closeTransport code reason
+
+end TurnContext
+
 /-- Bounds for one owner-lane turn. Excess events remain pending for the next turn, response
 actions beyond `maxActionsPerTurn` are deferred with cause `.capacity`, and at most
 `maxActionsPerTurn` actions are attempted against the engine in one turn. Effective event,
@@ -76,6 +277,10 @@ structure TurnConfig where
   maxEventsPerTurn : Nat := 64
   maxPacketsPerTurn : Nat := 16
   maxActionsPerTurn : Nat := 64
+  maxDataBytesPerTurn : Nat := 65536
+  maxWriteBytesPerTurn : Nat := 65536
+  maxOpsPerTurn : Nat := 128
+  maxReadableStreamsPerTurn : Nat := 64
   deriving Repr, DecidableEq, BEq
 
 /-- One explicit input event delivered in a bounded turn batch. Timer expiry carries its explicit
@@ -89,6 +294,13 @@ inductive TurnEvent where
   | streamReset (sid : Quic.StreamId) (code : Nat)
   | streamStopped (sid : Quic.StreamId) (code : Nat)
   | connectionStatus (status : Quic.Connection.Engine.Status)
+  | streamOpened (sid : Quic.StreamId) (kind : Quic.StreamType)
+  | streamReadable (sid : Quic.StreamId)
+  | streamClosed (sid : Quic.StreamId)
+  | streamCredit (sid : Quic.StreamId) (sendCredit : Nat)
+  | connectionCredit (sendCredit : Nat)
+  | maxStreamsUpdated (bidi : Nat) (uni : Nat)
+  | connectionDraining (closeInfo : Option Quic.Connection.Engine.CloseInfo)
   deriving Repr, DecidableEq, BEq
 
 /-- One stream action returned by the turn hook for same-turn application to the engine. `write`
@@ -124,8 +336,10 @@ from earlier turns. -/
 structure TurnBatch where
   ownerLane : OwnerLane
   now : Quic.Time
+  wakes : List TurnWake := []
   events : List TurnEvent
   deferred : List DeferredOutcome
+  readable : List Quic.StreamId := []
 
 /-- Response returned by the turn hook: stream actions to apply in the same turn where credit
 and buffers allow. -/
@@ -137,11 +351,17 @@ structure TurnResponse where
 and the opaque owner-lane identity only, never a session handle. -/
 abbrev TurnHook := TurnBatch → TurnResponse
 
-/-- Options for one client session: the optional synchronous turn hook, the per-turn bounds, and
-an optional `SharedWake` whose strict registration target supplies the owner wake route when
-present. -/
+/-- Owner-lane synchronous live turn hook: invoked once per non-idle owner-lane turn with a
+call-scoped `TurnContext` over live engine/stream state and the bounded batch. Returning
+`.error error` stops further hook work and tears the session down with that typed failure. -/
+abbrev LiveTurnHook := TurnContext → TurnBatch → IO (Except DriverError Unit)
+
+/-- Options for one client session: the optional pure or live turn hook (mutually exclusive),
+the per-turn bounds, and an optional `SharedWake` whose strict registration target supplies the
+owner wake route when present. -/
 structure SessionOptions where
   hook : Option TurnHook := none
+  liveHook : Option LiveTurnHook := none
   turnConfig : TurnConfig := {}
   ownerWake : Option LeanIn.Runtime.SharedWake := none
 
@@ -157,7 +377,14 @@ structure TurnObservation where
   batchActionsHighWater : Nat := 0
   deferredPending : Nat := 0
   deferredApplied : Nat := 0
-  deriving Repr, DecidableEq, BEq
+  liveHookInvocations : Nat := 0
+  hookFailures : Nat := 0
+  lastHookError : Option DriverError := none
+  coalescedEmissions : Nat := 0
+  deriving Repr, BEq
+
+noncomputable instance : DecidableEq TurnObservation :=
+  fun a b => Classical.propDecidable (a = b)
 
 /-- Result of attempting to apply one stream action to the engine during a turn: applied with
 the engine actions it produced, or deferred with its typed cause. -/
@@ -377,8 +604,10 @@ def stepWith {m : Type → Type} [Monad m] (state : TurnState) (config : TurnCon
     let batch : TurnBatch :=
       { ownerLane := ownerLane
         now := now
+        wakes := []
         events := batchEvents
-        deferred := impl.pendingDeferred }
+        deferred := impl.pendingDeferred
+        readable := [] }
     let response? : Option TurnResponse :=
       match hook with
       | some hook => some (hook batch)

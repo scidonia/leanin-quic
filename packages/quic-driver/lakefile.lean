@@ -43,3 +43,17 @@ lean_exe «quic-driver-check» where
   srcDir := "check"
   extraDepTargets := #[`QuicDriverCheckSupport]
   moreLinkArgs := #["-lssl", "-lcrypto", "-luv"]
+
+/-- Support modules for the measurement harness under `bench/`. Not a default target. -/
+lean_lib QuicDriverBenchSupport where
+  srcDir := "bench"
+  globs := #[.one `QuicDriverBenchSupport, .submodules `Bench]
+
+/-- The measurement-only benchmark executable, rooted under `bench/`. It imports the public
+`QuicDriver`, `QuicCrypto`, and `QuicTls` modules and links OpenSSL and libuv with the same
+`moreLinkArgs` as `quic-driver-check`. Not part of the default build target. -/
+lean_exe «quic-driver-bench» where
+  root := `BenchMain
+  srcDir := "bench"
+  extraDepTargets := #[`QuicDriverBenchSupport]
+  moreLinkArgs := #["-lssl", "-lcrypto", "-luv"]

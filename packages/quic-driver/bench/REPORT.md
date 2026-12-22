@@ -1,0 +1,391 @@
+# Driver hot-path measurement report (work item M)
+
+This report records a measurement-only harness and the observed results on the current
+`packages/quic-driver` bytes. No production source, check contract, test, root file, or
+`lake-manifest.json` was changed.
+
+## Measurement state and environment
+
+- Repository: checkout on branch `wi/m-hotpath-measure`; base revision: `16ac1245e97ca7f000aaa15f94c6c17a53058f86`
+- Measurement revision: the working tree on that base, containing only the added
+  `packages/quic-driver/bench/` harness and the non-default bench targets in
+  `packages/quic-driver/lakefile.lean`.
+- Host: `guanyin`, Linux 6.18.68, `x86_64`, 32 logical CPUs.
+- Toolchain: Lean 4.35.0 (`leanprover/lean4:v4.35.0`) through the repository flake
+  (`nix develop "path:$PWD"`).
+- Clock: Lean `IO.monoNanosNow` (monotonic nanoseconds, host wall clock).
+- Recorded run configuration: `--legs=1,2,3,4,5`, `--warmup=50`, `--iterations=300`,
+  `--sizes=64,512,4096,16384` (the defaults).
+- Build tree: warmed incremental tree. The first bench build compiled the dependency graph from
+  scratch (`392` jobs); the bench modules were rebuilt after the final edits, and the canonical
+  command below ran `lake build quic-driver-bench` (up to date) before `bash bench/run.sh`.
+- All timings are host- and load-dependent observations, not fixed performance promises. Every
+  timing loop is bounded (warmup + measured iterations, bounded settle rounds, bounded read/drain
+  fuel, bounded clock advancement).
+
+## Canonical command and complete observed output
+
+Run from the repository root:
+
+```bash
+flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash -c \
+  'cd packages/quic-driver && lake build quic-driver-bench && bash bench/run.sh'
+```
+
+Observed exit status: `0`. Complete `BENCH` output captured from that run:
+
+```text
+BENCH_CONFIG legs=[1, 2, 3, 4, 5] warmup=50 iterations=300 sizes=[64, 512, 4096, 16384]
+BENCH leg=1 op=flush_empty warmup=50 iterations=300 count=300 total_ns=5391767 min_ns=17153 mean_ns=17972 median_ns=17513 p95_ns=19106 max_ns=73850
+BENCH leg=1 op=read_zero warmup=50 iterations=300 count=300 total_ns=6773695 min_ns=21541 mean_ns=22578 median_ns=22042 p95_ns=23525 max_ns=74191 delta_above_flush_mean_ns=4606 delta_above_flush_median_ns=4529
+BENCH leg=1 op=finish warmup=50 iterations=300 count=300 total_ns=56292432 min_ns=171547 mean_ns=187641 median_ns=185714 p95_ns=207415 max_ns=260627 delta_above_flush_mean_ns=169669 delta_above_flush_median_ns=168201
+BENCH leg=1 op=reset warmup=50 iterations=300 count=300 total_ns=67032208 min_ns=202636 mean_ns=223440 median_ns=222594 p95_ns=239256 max_ns=384833 delta_above_flush_mean_ns=205468 delta_above_flush_median_ns=205081
+BENCH leg=1 op=stopSending warmup=50 iterations=300 count=300 total_ns=83559925 min_ns=139366 mean_ns=278533 median_ns=275935 p95_ns=400163 max_ns=1107380 delta_above_flush_mean_ns=260561 delta_above_flush_median_ns=258422
+BENCH leg=1 op=flush_data warmup=50 iterations=300 count=300 total_ns=60915108 min_ns=177958 mean_ns=203050 median_ns=200702 p95_ns=223586 max_ns=254936 delta_above_flush_mean_ns=185078 delta_above_flush_median_ns=183189
+BENCH leg=1 op=read_data warmup=50 iterations=300 count=300 total_ns=196912723 min_ns=598760 mean_ns=656375 median_ns=647313 p95_ns=702297 max_ns=1005035 delta_above_flush_mean_ns=638403 delta_above_flush_median_ns=629800
+BENCH leg=1 op=openStream warmup=50 iterations=300 count=300 total_ns=21840252 min_ns=63872 mean_ns=72800 median_ns=71797 p95_ns=84391 max_ns=116332 delta_above_flush_mean_ns=54828 delta_above_flush_median_ns=54284
+BENCH leg=2 op=list_to_bytearray warmup=50 iterations=300 count=300 total_ns=259171 min_ns=791 mean_ns=863 median_ns=842 p95_ns=972 max_ns=1703 size=64 ns_per_byte_milli=13498 mib_per_s=70
+BENCH leg=2 op=bytearray_to_list warmup=50 iterations=300 count=300 total_ns=227993 min_ns=671 mean_ns=759 median_ns=751 p95_ns=852 max_ns=1052 size=64 ns_per_byte_milli=11874 mib_per_s=80
+BENCH leg=2 op=conversion_roundtrip warmup=50 iterations=300 count=300 total_ns=772162 min_ns=1893 mean_ns=2573 median_ns=2094 p95_ns=3266 max_ns=8065 size=64 ns_per_byte_milli=40216 mib_per_s=23
+BENCH leg=2 op=buffer_append_empty warmup=50 iterations=300 count=300 total_ns=27235 min_ns=20 mean_ns=90 median_ns=90 p95_ns=130 max_ns=371 size=64 buffer_bytes=0 copy_bytes=64
+BENCH leg=2 op=buffer_append_at_bound warmup=50 iterations=300 count=300 total_ns=24259572 min_ns=60355 mean_ns=80865 median_ns=79011 p95_ns=87206 max_ns=344486 size=64 buffer_bytes=16320 copy_bytes=16384
+BENCH leg=2 op=buffer_clear_flush warmup=50 iterations=300 count=300 total_ns=257436 min_ns=671 mean_ns=858 median_ns=831 p95_ns=1062 max_ns=5210 size=64 buffer_bytes=16384 flush_bytes=64 compare_bytes=64 drop_bytes=16320
+BENCH leg=2 op=list_to_bytearray warmup=50 iterations=300 count=300 total_ns=724929 min_ns=2044 mean_ns=2416 median_ns=2525 p95_ns=2615 max_ns=20269 size=512 ns_per_byte_milli=4719 mib_per_s=202
+BENCH leg=2 op=bytearray_to_list warmup=50 iterations=300 count=300 total_ns=518284 min_ns=1312 mean_ns=1727 median_ns=1703 p95_ns=1903 max_ns=6693 size=512 ns_per_byte_milli=3374 mib_per_s=282
+BENCH leg=2 op=conversion_roundtrip warmup=50 iterations=300 count=300 total_ns=1288707 min_ns=3908 mean_ns=4295 median_ns=4188 p95_ns=4318 max_ns=11812 size=512 ns_per_byte_milli=8390 mib_per_s=113
+BENCH leg=2 op=buffer_append_empty warmup=50 iterations=300 count=300 total_ns=6848 min_ns=20 mean_ns=22 median_ns=20 p95_ns=30 max_ns=140 size=512 buffer_bytes=0 copy_bytes=512
+BENCH leg=2 op=buffer_append_at_bound warmup=50 iterations=300 count=300 total_ns=19725646 min_ns=55966 mean_ns=65752 median_ns=65765 p95_ns=76295 max_ns=111923 size=512 buffer_bytes=15872 copy_bytes=16384
+BENCH leg=2 op=buffer_clear_flush warmup=50 iterations=300 count=300 total_ns=1558187 min_ns=4329 mean_ns=5193 median_ns=5100 p95_ns=5751 max_ns=41318 size=512 buffer_bytes=16384 flush_bytes=512 compare_bytes=512 drop_bytes=15872
+BENCH leg=2 op=list_to_bytearray warmup=50 iterations=300 count=300 total_ns=5397824 min_ns=16231 mean_ns=17992 median_ns=19086 p95_ns=19297 max_ns=38474 size=4096 ns_per_byte_milli=4392 mib_per_s=217
+BENCH leg=2 op=bytearray_to_list warmup=50 iterations=300 count=300 total_ns=5074111 min_ns=15840 mean_ns=16913 median_ns=16843 p95_ns=17363 max_ns=41829 size=4096 ns_per_byte_milli=4129 mib_per_s=230
+BENCH leg=2 op=conversion_roundtrip warmup=50 iterations=300 count=300 total_ns=11894650 min_ns=38002 mean_ns=39648 median_ns=39284 p95_ns=43532 max_ns=88769 size=4096 ns_per_byte_milli=9679 mib_per_s=98
+BENCH leg=2 op=buffer_append_empty warmup=50 iterations=300 count=300 total_ns=6229 min_ns=20 mean_ns=20 median_ns=20 p95_ns=30 max_ns=31 size=4096 buffer_bytes=0 copy_bytes=4096
+BENCH leg=2 op=buffer_append_at_bound warmup=50 iterations=300 count=300 total_ns=14813119 min_ns=40336 mean_ns=49377 median_ns=52119 p95_ns=62529 max_ns=93097 size=4096 buffer_bytes=12288 copy_bytes=16384
+BENCH leg=2 op=buffer_clear_flush warmup=50 iterations=300 count=300 total_ns=10500627 min_ns=32392 mean_ns=35002 median_ns=34375 p95_ns=38433 max_ns=66066 size=4096 buffer_bytes=16384 flush_bytes=4096 compare_bytes=4096 drop_bytes=12288
+BENCH leg=2 op=list_to_bytearray warmup=50 iterations=300 count=300 total_ns=18066594 min_ns=45687 mean_ns=60221 median_ns=71095 p95_ns=76686 max_ns=95522 size=16384 ns_per_byte_milli=3675 mib_per_s=259
+BENCH leg=2 op=bytearray_to_list warmup=50 iterations=300 count=300 total_ns=13198491 min_ns=42671 mean_ns=43994 median_ns=43403 p95_ns=47210 max_ns=83479 size=16384 ns_per_byte_milli=2685 mib_per_s=355
+BENCH leg=2 op=conversion_roundtrip warmup=50 iterations=300 count=300 total_ns=33786529 min_ns=109047 mean_ns=112621 median_ns=110189 p95_ns=123204 max_ns=168391 size=16384 ns_per_byte_milli=6873 mib_per_s=138
+BENCH leg=2 op=buffer_append_empty warmup=50 iterations=300 count=300 total_ns=6926 min_ns=10 mean_ns=23 median_ns=20 p95_ns=21 max_ns=832 size=16384 buffer_bytes=0 copy_bytes=16384
+BENCH leg=2 op=buffer_append_at_bound warmup=50 iterations=300 count=300 total_ns=8563 min_ns=20 mean_ns=28 median_ns=20 p95_ns=80 max_ns=341 size=16384 buffer_bytes=0 copy_bytes=16384
+BENCH leg=2 op=buffer_clear_flush warmup=50 iterations=300 count=300 total_ns=20150781 min_ns=64163 mean_ns=67169 median_ns=67178 p95_ns=72188 max_ns=80614 size=16384 buffer_bytes=16384 flush_bytes=16384 compare_bytes=16384 drop_bytes=0
+BENCH leg=2 op=live_view_roundtrip warmup=50 iterations=300 count=300 total_ns=220466524 min_ns=470857 mean_ns=734888 median_ns=711325 p95_ns=957794 max_ns=1127428 size=64 write_chunk_size=64 write_chunks=1 write_conversion_bytes=64 write_append_copy_bytes=64 flush_compare_bytes=64 flush_drop_bytes=0 read_conversion_bytes=64 account_total_bytes=256 ns_per_byte_milli=11482631
+BENCH leg=2 op=live_view_roundtrip warmup=50 iterations=300 count=300 total_ns=746941278 min_ns=968044 mean_ns=2489804 median_ns=2469213 p95_ns=3893597 max_ns=4589422 size=512 write_chunk_size=512 write_chunks=1 write_conversion_bytes=512 write_append_copy_bytes=512 flush_compare_bytes=512 flush_drop_bytes=0 read_conversion_bytes=512 account_total_bytes=2048 ns_per_byte_milli=4862898
+BENCH leg=2 op=live_view_roundtrip warmup=50 iterations=300 count=300 total_ns=7109423784 min_ns=4899252 mean_ns=23698079 median_ns=23738898 p95_ns=40305755 max_ns=44876761 size=4096 write_chunk_size=4096 write_chunks=1 write_conversion_bytes=4096 write_append_copy_bytes=4096 flush_compare_bytes=4096 flush_drop_bytes=0 read_conversion_bytes=4096 account_total_bytes=16384 ns_per_byte_milli=5785663
+BENCH leg=2 op=live_view_roundtrip warmup=50 iterations=300 count=300 total_ns=115542345643 min_ns=86854351 mean_ns=385141152 median_ns=380613168 p95_ns=648385936 max_ns=702385767 size=16384 write_chunk_size=4096 write_chunks=4 write_conversion_bytes=16384 write_append_copy_bytes=16384 flush_compare_bytes=16384 flush_drop_bytes=0 read_conversion_bytes=16384 account_total_bytes=65536 ns_per_byte_milli=23507150
+BENCH leg=3 op=live_workload warmup=50 iterations=300 chunks=16 chunk_bytes=4096 payload_bytes=65536 datagrams_sent_delta=33 datagrams_received_delta=33 bytes_sent_delta=66599 bytes_received_delta=987 owner_turns_delta=34 hook_invocations_delta=34 events_hw_before=1 events_hw_after=1 events_hw_delta=0 packets_hw_before=1 packets_hw_after=1 packets_hw_delta=0 actions_hw_before=0 actions_hw_after=0 actions_hw_delta=0 datagrams_sent_per_turn=0.971 datagrams_received_per_turn=0.971 datagrams_total_per_turn=1.941 bytes_sent_per_datagram=2018.152 bytes_received_per_datagram=29.909 wire_bytes_per_turn=1987.824 account_app_write_conversion_bytes=65536 account_app_write_append_copy_bytes=65536 account_app_flush_compare_bytes=65536 account_app_flush_drop_bytes=0 account_wire_sent_bytes=66599 account_wire_received_bytes=987
+BENCH leg=4 op=turn_no_hook warmup=50 iterations=300 count=300 total_ns=2176515 min_ns=2906 mean_ns=7255 median_ns=8175 p95_ns=10560 max_ns=18324 events=128 turns=2 ns_per_turn=3627.500 ns_per_event=56.680 events_hw=64 packets_hw=16 actions_hw=0 packets_per_turn=16.000 hook_invocations=0
+BENCH leg=4 op=turn_accept_hook warmup=50 iterations=300 count=300 total_ns=976412 min_ns=3026 mean_ns=3254 median_ns=3197 p95_ns=3496 max_ns=5610 events=128 turns=2 ns_per_turn=1627.000 ns_per_event=25.422 events_hw=64 packets_hw=16 actions_hw=4 packets_per_turn=16.000 hook_invocations=2 applied=8
+BENCH leg=4 op=turn_defer_hook warmup=50 iterations=300 count=300 total_ns=1001796 min_ns=3045 mean_ns=3339 median_ns=3276 p95_ns=3537 max_ns=6553 events=128 turns=2 ns_per_turn=1669.500 ns_per_event=26.086 events_hw=64 packets_hw=16 actions_hw=8 packets_per_turn=16.000 hook_invocations=2 deferred=8 deferred_pending=8
+BENCH leg=4 op=turn_defer_retry warmup=50 iterations=300 count=300 total_ns=139788 min_ns=441 mean_ns=465 median_ns=461 p95_ns=491 max_ns=551 events=2 turns=2 ns_per_turn=232.500 ns_per_event=232.500 deferred_per_cycle=4 retried_per_cycle=4 events_hw=64 packets_hw=16 actions_hw=4
+BENCH leg=4 op=live_turn_observation warmup=50 iterations=300 owner_turns_delta=10 hook_invocations_delta=10 events_hw_before=1 events_hw_after=1 packets_hw_before=1 packets_hw_after=1 actions_hw_before=1 actions_hw_after=1 events_cap=64 packets_cap=16 actions_cap=64
+BENCH leg=5 op=cancel_prefired warmup=50 iterations=300 count=300 total_ns=12268429 min_ns=39325 mean_ns=40894 median_ns=40027 p95_ns=47160 max_ns=64603 spawned_tasks=2 withdraw_roundtrips=1 floor_source=leg1 delta_above_floor_mean_ns=22922 delta_above_floor_median_ns=22514
+BENCH leg=5 op=cancel_after_park warmup=50 iterations=300 count=300 total_ns=13196883 min_ns=41919 mean_ns=43989 median_ns=42762 p95_ns=51087 max_ns=77057 spawned_tasks=2 withdraw_roundtrips=1 floor_source=leg1 delta_above_floor_mean_ns=26017 delta_above_floor_median_ns=25249
+BENCH leg=5 op=deadline_expiry warmup=50 iterations=300 count=300 total_ns=16890100 min_ns=50927 mean_ns=56300 median_ns=57269 p95_ns=63040 max_ns=86515 spawned_tasks=3 withdraw_roundtrips=1 deadline_ms=100 floor_source=leg1 delta_above_floor_mean_ns=38328 delta_above_floor_median_ns=39756
+```
+
+Per-leg invocation for focused reruns (each leg can be selected alone; `leg5` measures its own
+inline flush floor when leg 1 is not selected):
+
+```bash
+cd packages/quic-driver
+bash bench/run.sh --legs=1 --warmup=50 --iterations=300
+bash bench/run.sh --legs=2 --warmup=50 --iterations=300 --sizes=64,512,4096,16384
+bash bench/run.sh --legs=3 --warmup=50 --iterations=300
+bash bench/run.sh --legs=4 --warmup=50 --iterations=300
+bash bench/run.sh --legs=5 --warmup=50 --iterations=300
+```
+
+The direct executable form is `lake exe quic-driver-bench` with the five `QUIC_DRIVER_*`
+credential variables set; a missing variable exits nonzero naming that variable, for example:
+
+```text
+quic-driver-bench: required environment variable QUIC_DRIVER_CA is missing
+```
+
+## Leg findings
+
+### Leg 1 — per-operation command mailbox + `Task.Join` overhead
+
+Measured on established loopback pairs over a `HarnessClock` with a high idle timeout
+(`10000000 ms`) and peer `MAX_STREAMS` credit 4096 / data credit 16777216 bytes. Fresh seeded
+streams were prepared before timing; local close and owner-lane barriers were outside the timed
+region. The empty-command floor is `flush_empty`:
+
+| operation | median ns | mean ns | p95 ns | delta median above flush floor |
+| --- | ---: | ---: | ---: | ---: |
+| `flush_empty` (empty buffer command + Join floor) | 17,513 | 17,972 | 19,106 | — |
+| `read_zero` (maxBytes 0 command floor) | 22,042 | 22,578 | 23,525 | +4,529 |
+| `openStream` | 71,797 | 72,800 | 84,391 | +54,284 |
+| `finish` | 185,714 | 187,641 | 207,415 | +168,201 |
+| `flush_data` (16 bytes buffered + engine write) | 200,702 | 203,050 | 223,586 | +183,189 |
+| `reset` | 222,594 | 223,440 | 239,256 | +205,081 |
+| `stopSending` | 275,935 | 278,533 | 400,163 | +258,422 |
+| `read_data` (64 bytes available) | 647,313 | 656,375 | 702,297 | +629,800 |
+
+The `flush_empty` measurement is the measured empty command + `Task.Join` round-trip; it does
+not isolate every scheduler cost. Operation-specific engine work is included in each operation's
+own number and shown as the delta. `read_data` and `finish`/`reset`/`stopSending` carry the
+largest command-path cost in this leg.
+
+### Leg 2 — `List UInt8` ↔ `ByteArray` conversions and stream buffer copies
+
+Pure microbenchmarks (payload sizes 64, 512, 4096, 16384; payloads alternated per iteration to
+prevent the compiler from hoisting the conversion; each result is forced with an O(1) access
+before the stop reading). Observed medians:
+
+| operation | 64 B | 512 B | 4096 B | 16384 B |
+| --- | ---: | ---: | ---: | ---: |
+| `list_to_bytearray` (median ns) | 842 | 2,525 | 19,086 | 71,095 |
+| `bytearray_to_list` (median ns) | 751 | 1,703 | 16,843 | 43,403 |
+| `conversion_roundtrip` (median ns) | 2,094 | 4,188 | 39,284 | 110,189 |
+| `list_to_bytearray` (MiB/s) | 70 | 202 | 217 | 259 |
+| `bytearray_to_list` (MiB/s) | 80 | 282 | 230 | 355 |
+| `conversion_roundtrip` (MiB/s) | 23 | 113 | 98 | 138 |
+
+`StreamLocal` buffer copy pattern (reproducing `buffer ++ bytes`, `take`/`==`/`drop` within the
+16384-byte bound):
+
+| operation | 64 B | 512 B | 4096 B | 16384 B |
+| --- | ---: | ---: | ---: | ---: |
+| `buffer_append_empty` median ns (b=0) | 90 | 20 | 20 | 20 |
+| `buffer_append_at_bound` median ns (copy `b+n`) | 79,011 (b=16320) | 65,765 (b=15872) | 52,119 (b=12288) | 20 (b=0) |
+| `buffer_clear_flush` median ns (b=16384) | 831 | 5,100 | 34,375 | 67,178 |
+
+The empty-buffer append is the nil fast path (`[] ++ bytes` returns the right operand without
+copying), including at 16384 bytes where `b = 0`; the bounded-copy costs are the non-empty
+appends and full-buffer clears. `buffer_clear_flush` includes `take`, `==`, and `drop`; the
+`drop_bytes` column reports the accounted suffix bytes.
+
+Live directional-view integration used `writeView`/`readView` over loopback with exact
+byte-equality assertions per chunk and for the complete payload. Live payloads were transferred
+in chunks of at most 4096 bytes (write into an empty buffer, flush, server read via `readView`,
+with the client owner-lane barrier outside the timed region) so cold 16 KiB flushes do not hit
+the engine's initial congestion window refusal (`DriverError.engine .invalidState`). `write_chunks`
+is 1 for 64/512/4096 and 4 for 16384; accounted totals are preserved. The observed live
+round-trip medians are 0.71 ms (64 B), 2.47 ms (512 B), 23.7 ms (4096 B), and 380.6 ms
+(16384 B, 4 chunks). These live-loopback numbers sit on one long-lived pair/stream reused for
+350 warmup+measured iterations and include network/scheduling/connection state accumulated over
+the run; they are reported as observed end-to-end view costs and are not pure conversion costs.
+The pure conversion/append numbers above are the basis for conversion-cost comparisons.
+
+Deterministic copy/byte accounting formulas (validated on the crafted two-write example, 64 + 64
+bytes into an empty buffer):
+
+- conversion bytes for a write of `n`: `n` (`writeConversionBytes n = n`)
+- append copy bytes for a write of `n` to a buffer of `b`: `b + n`
+  (`writeAppendCopyBytes b n = b + n`)
+- flush clear of an `f`-byte prefix from a buffer of length `b`: `f` comparison bytes and
+  `b - f` drop bytes (`flushCompareBytes f = f`, `flushDropBytes b f = if b >= f then b - f else 0`)
+- validated example: conversions `64 + 64 = 128`; append copies `(0 + 64) + (64 + 64) = 192`;
+  full clear of `f = 128` from `b = 128`: compare 128, drop 0.
+- live datagram conversions: each wire byte crosses one list/array boundary in the selected
+  direction, accounted from `ConnectionObservation.bytesSent` and `bytesReceived`.
+- live view per payload size: write conversion `size`, append copy `size` (every chunk written
+  to an empty buffer), flush compare `size`, flush drop `0`, read conversion `size`;
+  `account_total_bytes = 4 * size`.
+
+### Leg 3 — datagram counts per turn and bytes copied
+
+One bounded live workload: 16 writes of 4096 bytes with flushes, server drain after each chunk,
+client finish, exact payload/FIN receipt, then bounded settle. Client hook: neutral
+`TurnHook` returning no actions. Observed deltas (client observation and turn counters):
+
+- payload bytes: 65536; received payload equals sent payload exactly
+- client datagrams sent: 33; received: 33
+- client wire bytes sent: 66599; received: 987
+- owner turns delta: 34; hook invocations delta: 34 (`hookInvocations == ownerTurns`)
+- high-water before/after: events 1/1, packets 1/1, actions 0/0 (the workload used a neutral
+  hook; the pure leg 4 exercises nonzero action high-water marks)
+- datagrams per owner turn: sent `0.971`, received `0.971`, total `1.941`
+- average wire bytes per datagram: sent `2018.152`, received `29.909`
+- wire bytes per owner turn: `1987.824`
+- accounted conversion/copy bytes for the run:
+  - application writes: conversion 65536, append copy 65536, flush compare 65536, flush drop 0
+    (16 chunks × 4096, each written into an empty buffer and flushed)
+  - wire sent bytes: 66599; wire received bytes: 987 (one list/array crossing per wire byte in
+    the selected direction)
+- protocol counters (`ConnectionObservation`) and turn counters (`TurnObservation`) are named
+  separately in the record; pure deterministic packet-event counts per bounded turn are reported
+  in leg 4 (`packets_per_turn=16.000`, high-water packets 16 at cap 16).
+
+### Leg 4 — turn dispatch/hook time and high-water marks
+
+Pure deterministic `TurnState.step` over 128 synthetic events (packet bytes, stream data,
+timer expiry, reset, stop) with `TurnConfig { maxEventsPerTurn := 64, maxPacketsPerTurn := 16,
+maxActionsPerTurn := 64 }`, two bounded turns to drain, excess events carried to the next turn:
+
+| mode | median ns / drain | mean ns / drain | ns/turn (mean) | ns/event (mean) | events_hw | packets_hw | actions_hw | hook_invocations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| no hook | 8,175 | 7,255 | 3,627.5 | 56.68 | 64 | 16 | 0 | 0 |
+| accept hook (4 actions/turn) | 3,197 | 3,254 | 1,627.0 | 25.42 | 64 | 16 | 4 | 2 |
+| defer hook (`TurnApply.refuse .capacity`) | 3,276 | 3,339 | 1,669.5 | 26.09 | 64 | 16 | 8 | 2 |
+| defer then retry (2-turn cycle) | 461 | 465 | 232.5 | 232.5 | 64 (borrowed) | 16 (borrowed) | 4 (borrowed) | — |
+
+The retry row's `events_hw`/`packets_hw`/`actions_hw` values (`64`/`16`/`4`) are borrowed from the
+drain-mode high-water state of the other leg-4 modes (the recorded output prints the same
+high-water fields on the retry record); they are not the retry cycle's own per-turn values. The
+retry cycle itself processes one deferred event per turn (`events=2` over `turns=2`, deferring 4
+actions on turn 1 and retrying/applying all 4 on turn 2).
+
+The no-hook line shows a noisy mean (`mean_ns=7255`, `median_ns=8175`, `min_ns=2906`); all
+high-water marks are bounded by their configured caps and events/packets/actions are nonzero in
+the hook modes as required (actions are zero for the no-hook and neutral-hook workloads). The
+defer mode reports 8 newly deferred outcomes and 8 still pending; the retry cycle defers 4
+actions on turn 1 and retries/applies all 4 on turn 2 with none pending. Idle turns were
+asserted to invoke no hook and leave zero observation; the first bounded turn asserts its batch
+respects both caps and partitions the event list. `packets_per_turn=16.000` is the pure packet
+event count per turn; live network datagrams per owner turn are recorded in leg 3 (`0.971`
+sent, `0.971` received, `1.941` total). Live hook test (4 chunks of 64 bytes, hook returning one
+bounded action) observed `owner_turns_delta=10`, `hook_invocations_delta=10`, and nonzero bounded
+high waters (events 1, packets 1, actions 1; caps 64/16/64). Live hook wall time is included in
+turn dispatch; only the pure leg measures dispatch directly.
+
+### Leg 5 — read cancel/deadline spawn race cost
+
+On an established pair with an open stream and no peer data, `StreamHandle.read?` with fresh
+stop tasks and a `HarnessClock`:
+
+| case | median ns | mean ns | p95 ns | delta median above leg-1 floor | spawned tasks | withdraw round-trips |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cancel_prefired` | 40,027 | 40,894 | 47,160 | +22,514 | 2 (reply + stop) | 1 |
+| `cancel_after_park` | 42,762 | 43,989 | 51,087 | +25,249 | 2 (reply + stop) | 1 |
+| `deadline_expiry` (100 ms configured virtual deadline) | 57,269 | 56,300 | 63,040 | +39,756 | 3 (reply + stop + expiry) | 1 |
+
+The leg-1 flush floor was 17,513 ns median / 17,972 ns mean (`floor_source=leg1`). Cancel cases
+asserted exact `DriverError.cancelled`, deadline asserted exact `DriverError.deadline`, zero
+pending `Runtime.Hooks` registrations after resolution, the stream handle staying open, and a
+successful positive-control `read?` after cancellation returning the exact payload with FIN
+(`"leg5-positive-control"`). The timed deadline settlement excludes the intentional 100 ms
+virtual wait (advanced on the harness clock after the deadline timer was armed) and includes
+the expiry wake, race resolution, and read-registration withdrawal.
+
+## Sanity-invariant results
+
+All invariant assertions passed in the canonical run (exit 0):
+
+- conversion results and view transfers are byte-identical to inputs; lengths match; the
+  accounting example matches the formulas;
+- live payloads received equal payloads sent; observation counters are nonzero and
+  `bytes >= datagrams` on active traffic; no unexpected close/error; connections stay
+  established through each leg's assertions and teardown;
+- per-turn high-water marks are bounded by the configured caps and nonzero where actions are
+  returned; excess events remain pending and are drained; idle turns invoke no hook;
+- cancel/deadline outcomes are the exact typed errors, zero pending hooks remain, the stream
+  stays usable, and the positive-control read consumes exact bytes;
+- every loop is bounded (warmup+iterations, settle rounds, read/drain fuel, clock advancement)
+  and teardown always runs (server/client shutdowns and server close resolve `.ok ()`; no
+  harness timers remain after teardown);
+- any invariant failure exits nonzero with the failing leg and context (for example the
+  missing-credential diagnostic above).
+
+## Verification and no-production-change confirmation
+
+- Canonical bench command (above): exit `0`, all 45 `BENCH` records plus `BENCH_CONFIG`
+  emitted, full output recorded verbatim in this report.
+- Driver package build and contract check:
+
+  ```bash
+  flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash -c \
+    'cd packages/quic-driver && lake build && lake exe quic-driver-check'
+  ```
+
+  Observed exit `0`: 22 contract groups (`ok   contract/...`), 215 cases, all passed
+  (`all checks passed` for every group: 23 + 15 + 5 + 3 + 5 + 164 = 215).
+- Root library build and check:
+
+  ```bash
+  flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash -c \
+    'lake build && lake exe quic-check'
+  ```
+
+  Observed exit `0`: 249 groups, 8124 cases, `all checks passed (8124 cases)`; root remains
+  FFI-free and unchanged.
+- No-production-change inspection:
+
+  ```bash
+  git diff -- packages/quic-driver/QuicDriver packages/quic-driver/check \
+    packages/quic-driver/tests lakefile.lean packages/quic-driver/lake-manifest.json
+  ```
+
+  Observed empty diff. `packages/quic-driver/lake-manifest.json` and root `lakefile.lean` are
+  unchanged. `lake build` default target still builds only `QuicDriver`; `quic-driver-bench` is
+  non-default and links the same `-lssl -lcrypto -luv` arguments as `quic-driver-check`.
+
+## Prioritized dominant costs (observed)
+
+1. **Live owner-lane read/wait path beats the empty-command floor by an order of magnitude.**
+   `read_data` median 647 µs and `read_data`/`finish`/`reset`/`stopSending`/`flush_data` are
+   186–278 µs, while the measured empty command + Join floor is 17.5 µs. The command channel
+   itself is cheap; the engine/owner-lane execution and reply path behind each stream command
+   carries the weight. `read_data` (a timed read of available bytes) is the single largest
+   per-operation driver command in leg 1.
+2. **16 KiB `List UInt8`/`ByteArray` conversions and buffer copies cost tens of microseconds.**
+   At 16384 bytes: `list_to_bytearray` median 71 µs, `bytearray_to_list` 43 µs, round-trip
+   110 µs; `buffer_append_at_bound` 52–79 µs for non-empty appends; `buffer_clear_flush` 67 µs.
+   These are comparable to or larger than the 17.5 µs command floor and roughly one-third of a
+   buffered flush (`200 µs`; 71 µs ≈ 0.35×) and about 10–17% of a timed read (`647 µs`; 71 µs
+   ≈ 0.11×, round-trip 110 µs ≈ 0.17×) at the same size.
+   `List` append on an empty buffer is a near-zero nil fast path (20 ns), so the copy cost is
+   in non-empty appends and clear/prefix comparisons, not the first write.
+3. **Loopback view round-trip adds scheduling/connection-state accumulation.** Reusing one
+   connection/stream over 350 warmup+measured iterations, observed view round-trip medians grew
+   from 0.71 ms (64 B) to 23.7 ms (4096 B) and 380.6 ms (16384 B in 4 chunks). This is an
+   end-to-end live-loopback measurement (scheduling, UDP, owner-lane barriers outside the timed
+   region, and accumulated connection state), not a pure conversion cost; it shows that live
+   orchestration, not just representation, dominates long warm sequences.
+4. **Turn dispatch is microseconds per turn; hook/deferral work is small at these bounds.**
+   Pure deterministic drain is ~3.3–3.6 µs/turn (roughly 25–57 ns/event) for 128 events at
+   caps 64/16/64, with the action-returning modes near 1.6–1.7 µs/turn in the recorded run;
+   deferral/retry is ~0.23 µs/turn in the two-turn cycle. High-water marks hit the event and
+   packet caps (64/16), while returned actions stayed at 4–8 per turn (cap 64). Live workload
+   saw 0.97 sent and 0.97 received datagrams per owner turn (~1.94 total), ~2018 wire bytes per
+   sent datagram and ~1988 wire bytes per turn.
+5. **Cancel/deadline races cost 40–57 µs, about 23–40 µs above the 17.5 µs command floor.**
+   Spawning 2 watchers (cancel) or 3 watchers (deadline), the leaf race, and one withdrawal
+   round-trip account for the delta; deadline adds the expiry watcher and settlement. All three
+   are far below the larger live read/flush costs but measurable relative to the empty command.
+
+## Decision input for item M
+
+Observed costs do not by themselves justify changing the pure core's `List UInt8`
+representation. At the recorded 16384-byte size, pure conversion/copy work is on the order of
+40–110 µs per operation, while owner-lane/engine commands on a live loopback pair are on the
+order of 18 µs for an empty command floor and 190–650 µs for buffered flush, finish/reset/stop,
+and available-data reads; live directional-view round-trips on a warm connection are larger
+still and dominated by orchestration/connection state. Addressing driver-level `ByteArray`
+chunks and reducing owner-lane/read/command round-trips therefore targets the larger observed
+costs first; pure-core representation work is justified only if later measurements, after
+owner-lane overhead is reduced or at larger payloads, show conversion/copy bytes dominating the
+end-to-end path. This is an inference from this host's bounded observations, not a universal
+performance claim.
+
+## Known limits
+
+- Loopback only (`127.0.0.1`), no public network; no sockets outside loopback.
+- Timings are host-, load-, and iteration-history-dependent; only the recorded run is reported,
+  and timing variation is reported rather than asserted against a fixed threshold.
+- Bounded default iterations (50 warmup, 300 measured) and fixed synthetic event/turn bounds;
+  results are not a universal compliance or throughput guarantee.
+- Live leg 2 view round-trips accumulate connection/stream state over the warm repeated stream;
+  pure microbenchmarks are the source for isolated conversion and copy costs. Live view writes
+  are capped at 4096-byte chunks to avoid cold-start congestion refusal while preserving total
+  byte accounting.
+- Copy/datagram accounting is deterministic from public operation sizes and public
+  observation/turn counters; it is not an internal production counter. A decisive claim needing
+  internal counters is outside this harness's boundary.
+- No claim is made that `flush_empty` isolates every scheduler cost; it is the measured empty
+  command + `Task.Join` round-trip.
+
+## Implementation deviations noted
+
+- The bench executable entry module is `bench/BenchMain.lean` (module `BenchMain`) rather than
+  `bench/Main.lean`: Lake rejects two executables sharing root module `Main` with
+  `quic-driver-check` in the same package.
+- `bench/QuicDriverBenchSupport.lean` is the support library root module, mirroring
+  `check/QuicDriverCheckSupport.lean`, so the precompiled-imports shared library carries its
+  expected initializer.
+- Leg 2 live transfers use bounded chunks (`min(size, 4096)`) and owner-lane barrier commands
+  outside timed regions; leg 1/leg 4/leg 5 insert owner-lane barriers after server-side awaits
+  because server operation completions can resume the caller on another carrier worker.
+- `leg5` measures its own inline flush floor when leg 1 is not selected; when leg 1 runs, it
+  reports deltas against leg 1's recorded floor (`floor_source=leg1` in the canonical output).

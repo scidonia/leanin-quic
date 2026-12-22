@@ -188,7 +188,57 @@ structure ConnectionObservation where
   peerStreamCreditUni : Option Nat := none
   /-- Number of stream-open requests parked in the bounded admission FIFO. -/
   pendingStreamOpens : Nat := 0
+  /-- Number of times an outgoing datagram reused a driver-owned owner-lane output buffer.
+  This counts driver buffer reuse only, not any allocation or copy inside LeanIn. -/
+  sendBufferReuses : Nat := 0
+  /-- Driver-owned count of per-operation cancellation arms registered on parked pending
+  entries: one for a stop observer and one for an absolute deadline arm. Re-arming the owner
+  select for already-parked arms and withdrawing an arm do not increment it; an immediate
+  operation and an already-fired stop/already-due deadline resolve before registration and leave
+  it unchanged. Counts driver registrations only, with no token/identity exposure. -/
+  cancelArmRegistrations : Nat := 0
   deriving Repr, DecidableEq, BEq
+
+/-- Why a live `TurnContext` stream operation could not be applied immediately. -/
+inductive OpDeferCause where
+  | streamFlowControl
+  | connectionFlowControl
+  | bufferCapacity
+  | streamLimit
+  | draining
+  | closed
+  | turnBudget
+  deriving Repr, DecidableEq, BEq
+
+/-- Outcome of a live `TurnContext` stream operation: applied with its result, deferred with a
+typed cause while the caller retains its input, or refused with a typed driver error. -/
+inductive StreamOp (α : Type) where
+  | ok (value : α)
+  | deferred (cause : OpDeferCause)
+  | refused (error : DriverError)
+  deriving Repr
+
+/-- Result of a live `TurnContext` write: bytes accepted in this call and whether a requested
+write-half FIN was applied. -/
+structure WriteAccepted where
+  accepted : Nat
+  finApplied : Bool
+  deriving Repr, DecidableEq, BEq
+
+/-- The outcome of a bounded ByteArray stream read: data with an optional FIN marker, or a peer
+reset or stop-sending notification with its application error code. -/
+inductive ReadBytesResult where
+  | data (bytes : ByteArray) (fin : Bool)
+  | reset (code : Nat)
+  | stopped (code : Nat)
+  deriving DecidableEq, BEq
+
+instance : Repr ReadBytesResult where
+  reprPrec result _ :=
+    match result with
+    | .data bytes fin => s!"ReadBytesResult.data {reprStr bytes.toList} {fin}"
+    | .reset code => s!"ReadBytesResult.reset {code}"
+    | .stopped code => s!"ReadBytesResult.stopped {code}"
 
 /-- The outcome of a bounded stream read: data with an optional FIN marker, or a peer reset or
 stop-sending notification with its application error code. -/
