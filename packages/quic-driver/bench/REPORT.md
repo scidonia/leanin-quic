@@ -814,7 +814,7 @@ Leg 1 medians (ns), same host and session:
 | `openStream` | 556,480 | 548,685 | -7,795 | -1.4% |
 
 `read_data` mean changed 1,436,635 → 1,484,651 ns (+48,016 ns, +3.3%), p95 1,483,096 →
-1,520,958 ns, min 1,372,756 → 1,440,665 ns, max 1,537,510 → 1,591,703 ns. The other leg-1
+1,520,958 ns, min 1,372,756 → 1,440,655 ns, max 1,537,510 → 1,591,703 ns. The other leg-1
 rows moved both directions with wide single-session variance (`flush_data` and `stopSending`
 show the largest increases; `openStream` is slightly lower), consistent with host/load noise
 on 50-iteration runs.
