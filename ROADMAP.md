@@ -88,13 +88,24 @@ legacy list `write`/`read`/`read?` convert at the compatibility edge, converts t
 deterministic `step` seam unchanged, and reuses a driver-owned owner-lane output buffer pool
 keyed by exact datagram length with additive `ConnectionObservation.sendBufferReuses`; LeanIn
 v0.29's `sendTo` copies each datagram synchronously into its native shim and exposes no native
-reusable/pinned output buffer, so reuse is driver-owned scratch only with no zero-copy claim,
-and leg 5 of the unchanged benchmark harness fails `DriverError.wrongLane` on
-`cancel_prefired` on both base and final. The driver's client connection is checked by 30
-behavior contract groups (273 cases, including a client Retry handshake over a Retry-issuing
-peer, the `BYTE1`–`BYTE12` ByteArray/read/output-buffer scenarios, and a compiled pinned-body
-machine check); the unchanged benchmark's before/after command and observed
-`live_view_roundtrip` medians are summarized in `README.md`.
+reusable/pinned output buffer, so reuse is driver-owned scratch only with no zero-copy claim.
+Cancelable reads and opens on the client owner lane use a one-shot completion and register
+their stop observer and optional absolute deadline on the owner-lane `Runtime.selectOwner` arm
+set instead of spawning a race task or allocating a reply `Task.Join`; the server driver loop
+uses the owner-lane arm set for parked read/open cancellation arms while its idle receive
+remains on the controlled stop-token receive when no retained or per-operation arms are
+pending (a hybrid park preserving existing turn timing), with command-join resolutions on the
+loop step's owner-lane route and the retained command wake, stop cancellation, and
+stop-transition errors on the captured strict owner push. Additive
+`ConnectionObservation.cancelArmRegistrations` counts per-operation cancellation arms
+registered on parked entries. The driver's client connection is checked by 31 behavior
+contract groups (279 cases, including a client Retry handshake over a Retry-issuing peer, the
+`BYTE1`–`BYTE12` ByteArray/read/output-buffer scenarios, the `CT1`–`CT6` cancellation
+scenarios, and a compiled pinned-body machine check); the unchanged benchmark's before/after
+command and observed `live_view_roundtrip` medians, and the CT `--legs=1,5 --warmup=10
+--iterations=50` cancellation medians (`cancel_prefired` 18,254 → 4,659 ns,
+`cancel_after_park` 21,000 → 25,369 ns, `deadline_expiry` 23,555 → 25,319 ns; hardcoded
+leg-5 labels are not implementation evidence), are summarized in `README.md`.
 The delivered independent OpenSSL QUIC peer
 interop package (`packages/quic-interop`)
 drives the delivered server driver against OpenSSL 3.5.8's independent `openssl s_client
@@ -858,7 +869,8 @@ against an independent QUIC peer.
   strict owner wake, synchronous non-reentrant turn hook, deterministic explicit-input step
   seam, owner-lane affinity and wrong-lane refusal, owner-routed control, and idempotent shared
   `ConnectionHandle` close with shared concurrent-shutdown completion. The driver server loop
-  remains on its controlled stop-token receive.
+  keeps its queue/mutex path and later CT adds owner-lane cancellation arms with the controlled
+  stop-token idle receive when no arms are pending.
   `quic-driver-check`, linked with `-lssl -lcrypto -luv`, runs 27 real loopback behavior
   contract groups (261 cases: the 14 base groups and 51 cases listed here, the 8 ST stream
   groups and 164 cases in Milestone 6, the 4 live groups and 41 cases in Milestone 7, and the
@@ -959,7 +971,8 @@ generic QUIC session and stream operations plus a synchronous owner-lane turn ho
   is not constructible over `Udp.PinnedClient`, so the session uses this constructible
   serialized owner-lane task and `MpscControl` actor shape rather than a compiled
   pinned-body `async def` machine, which remains a later optimization toward #188. The driver
-  server loop remains on its controlled stop-token receive.
+  server loop keeps its queue/mutex path and later CT adds owner-lane cancellation arms with the
+  controlled stop-token idle receive when no arms are pending.
   `QuicDriver/Turn.lean` defines the opaque `OwnerLane` (`OwnerLane.ofCurrent?`,
   `OwnerLane.same`; no token exposure), the bounded turn seam (`TurnEvent`, `TurnAction`,
   `DeferCause`, `DeferredOutcome`, `TurnBatch`, `TurnConfig`, `TurnHook`, `TurnResponse`),
@@ -1060,8 +1073,10 @@ Upstream adoption (not part of this roadmap JSON): LeanIn v0.28.1 (tag commit
 later moved the pin to v0.29.0. The SD wake module is
 replaced by `Runtime.selectOwner` owner-lane arms in the driver client session and the carrier
 client loop, and the ST write-view `close` mapping is replaced by `finish?`/`writeViewFinish`
-while `close` is local release with no wire frame. The carrier server loop and driver server
-loop remain on their stop-token receive. All three manifests pin LeanIn `v0.29.0` at rev
+while `close` is local release with no wire frame. The carrier server loop remains on its
+stop-token receive; the driver server loop keeps its controlled stop-token idle receive when
+no owner-lane cancellation arms are pending and, with CT, uses the owner-lane arm set for
+parked read/open cancellation arms. All three manifests pin LeanIn `v0.29.0` at rev
 `494592a7937e45527a676d200f78b5e298e671c5` and carry the inherited `«leanin-core»` path entry
 at `.lake/packages/leanin/leanin-core` with no explicit `leanin-core` require; fresh offline
 provisioning runs `lake build` and never `lake update`, which would regenerate the
@@ -1138,7 +1153,8 @@ operations, delivered by TC), issue #16 (per-operation cancellation tokens), and
    operations are totally ordered on the owner lane while cross-lane mailbox commands
    interleave at turn boundaries. Non-live sessions emit queued datagrams inline with a
    follow-up only on overflow and keep the pre-peer-transport-parameter queued open refusal
-   path; the server driver loop keeps its queue/mutex path and stop-token receive. The four
+   path; the server driver loop keeps its queue/mutex path and later CT adds owner-lane
+   cancellation arms with the controlled stop-token idle receive when no arms are pending. The four
    new behavior groups add `contract/drv-live-api1` (23 cases, `LAPI1`–`LAPI3`),
    `contract/drv-live-turn1` (7 cases, `LIVET1`–`LIVET7`), `contract/drv-live-ops1` (6 cases,
    `LIVOP1`–`LIVOP6`), and `contract/drv-lane1` (5 cases, `LDIR1`–`LDIR5`), 41 cases in total,
@@ -1166,9 +1182,28 @@ operations, delivered by TC), issue #16 (per-operation cancellation tokens), and
    `BYTE1`–`BYTE4`), `contract/drv-byte2` (5 cases, `BYTE5`–`BYTE9`), and
    `contract/drv-byte3` (3 cases, `BYTE10`–`BYTE12`) bring `quic-driver-check` to 30 groups
    and 273 cases.
-4. **CT — per-operation cancellation tokens.** Replace the spawned race task and `Join` in
-   `read?`/cancelable `open` with owner-lane arm registration (stop observer plus optional
-   absolute deadline) preserving the existing typed outcomes and no-loss semantics.
+4. **CT — per-operation cancellation tokens (delivered).** Cancelable `read?`/`readBytes?` and
+   `openStream?` register a stop observer (`SelectArm.cell` over the stop cell) and optional
+   absolute deadline (`SelectArm.deadline` at `clock.now + offset`) on the owner-lane
+   `Runtime.selectOwner` arm set and complete through a one-shot owner-route completion,
+   removing the spawned race tasks, `Leaf.race`, and reply `Task.Join` for pending read/open
+   on both client and server paths while preserving typed `.cancelled`/`.deadline`,
+   stream-cause and immediate-data outcomes, first-winner and late-signal inertness,
+   no-loss receive/credit/index semantics, and same-lane immediate resolution without arming
+   or allocation. The client session registers stop/deadline arms on its existing retained
+   actor arms; the server loop uses the owner-lane arm set for parked read/open cancellation
+   arms while its idle receive keeps the controlled stop-token receive when no retained or
+   per-operation arms are pending (a hybrid park preserving existing turn timing), with
+   command-join resolutions on the loop step's owner-lane route and the retained command
+   wake, stop cancellation, and stop-transition errors on the captured strict owner push.
+   Additive `ConnectionObservation.cancelArmRegistrations` counts per-operation cancellation
+   arms on parked entries (one for a stop arm plus one for a deadline arm; re-arm/withdrawal
+   do not increment; immediate operations leave it unchanged) for client and server
+   connections. Behavior contracts `contract/drv-st-cancel2` (`CT1`–`CT6`: stop-before-data,
+   deadline-before-data, data-before-stop/deadline, repeated/late calls, immediate-data fast
+   path, and close while parked) bring `quic-driver-check` to 31 groups and 279 cases; the
+   unchanged M harness `--legs=1,5 --warmup=10 --iterations=50` before/after run is green on
+   both sides and its observed medians are in `README.md`.
 
 ```json
 {
