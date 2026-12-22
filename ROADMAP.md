@@ -1205,7 +1205,7 @@ operations, delivered by TC), issue #16 (per-operation cancellation tokens), and
    unchanged M harness `--legs=1,5 --warmup=10 --iterations=50` before/after run is green on
    both sides and its observed medians are in `README.md`.
 
-```json
+```text
 {
   "version": 2,
   "collector": "dag/m8-fastpath",
@@ -1363,6 +1363,74 @@ operations, delivered by TC), issue #16 (per-operation cancellation tokens), and
         "full root and package gate green with loopback driver checks unchanged"
       ],
       "commit": "driver: use owner-lane arms for per-operation cancellation"
+    }
+  ]
+}
+```
+
+## Milestone 8 — client multi-connection owner-lane scale
+
+Milestone 7 made the single-connection client fast path usable for HTTP/3 adoption. The next
+client-side question is scale on one LeanIn owner lane: an HTTP/3 client with a connection pool
+or forwarding proxy may run many QUIC connections on one owner lane, and the single-connection
+benchmark from M says nothing about per-turn budgets, wake coalescing, or whether the client
+actor loop's immediate re-loop while pending work exists starves co-located connection actors.
+This milestone closes that gap for the client. LeanIn v0.29.3 (issue #19, eager send/receive
+and no-controls receive/settlement fast paths) is pinned once released; server-side live-turn
+parity (issue #20) follows the client work.
+
+1. **LS — client multi-connection owner-lane scaling and fairness (issue #18).** The benchmark
+   harness gains a multi-connection leg (N = 1 baseline, 16, and 64 client connections on a
+   single owner lane) with interleaved streams and forwarding-style piece loops (read -> owned
+   write to a paired stream or loopback peer) plus idle gaps. It records per-connection and
+   aggregate throughput, per-turn/per-packet latency p50/p99, wake counts, and RSS against the
+   single-connection baseline, verifies `TurnConfig` bounds are honoured per connection, and
+   observes whether a busy connection starves co-located actors. If starvation is observed, the
+   client session actor loop gains an explicit fairness point (one-turn-per-wake/yield to
+   `selectOwner`, or a per-lane round-robin) with a contract/check and re-measurement; the
+   server path and multi-worker UDP demux stay out of scope. The report is committed alongside
+   the benchmark and the full gate remains green. Tracked as issue #18.
+
+```json
+{
+  "version": 2,
+  "collector": "dag/m9-lane-scale",
+  "base": "origin/main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && lake exe quic-check && (test ! -f packages/quic-crypto/lakefile.lean || (cd packages/quic-crypto && lake build && lake exe quic-crypto-check)) && for d in packages/*leanin*; do [ -f \"$d/lakefile.lean\" ] || continue; (cd \"$d\" && lake build && lake exe \"$(basename \"$d\")-check\") || exit 1; done && (test ! -f packages/quic-tls/lakefile.lean || (cd packages/quic-tls && lake build && lake exe quic-tls-check)) && (test ! -f packages/quic-driver/lakefile.lean || (cd packages/quic-driver && lake build && lake exe quic-driver-check)) && (test ! -x packages/quic-interop/interop.sh || packages/quic-interop/interop.sh)'",
+  "interfaces": [],
+  "settlements": [],
+  "items": [
+    {
+      "id": "LS",
+      "title": "Client multi-connection owner-lane scaling and fairness",
+      "outcome": "A reproducible multi-connection benchmark measures 1, 16, and 64 client QUIC connections sharing one LeanIn owner lane with interleaved streams and forwarding-style piece loops, reporting per-connection and aggregate throughput, latency, wake counts, and RSS against the single-connection baseline; per-turn bounds are verified per connection; any starvation between co-located connection actors is fixed with an explicit fairness point in the client actor loop and a pinned contract, or the measurement establishes that none occurs.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/quic-driver/bench/",
+        "packages/quic-driver/QuicDriver/Session.lean",
+        "packages/quic-driver/QuicDriver/Turn.lean",
+        "packages/quic-driver/QuicDriver/Types.lean",
+        "packages/quic-driver/check/",
+        "packages/quic-driver/tests/driver-check.sh",
+        "packages/quic-driver/tests/driver-contract.md",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "documentation is shared surface; only one item in this milestone.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/ls-lane-scale",
+      "evidence": [
+        "benchmark command and observed output for N=1, 16, and 64 connections on one owner lane, with per-connection and aggregate throughput, latency p50/p99, wake counts, and RSS",
+        "report of equal-budget interleaving and bounded-turn observations, with a pinned contract if a fairness point is added to the client actor loop",
+        "full root and package gate green under the shared heavy-build lock and driver checks unchanged"
+      ],
+      "commit": "driver: measure and verify multi-connection owner-lane scaling"
     }
   ]
 }
