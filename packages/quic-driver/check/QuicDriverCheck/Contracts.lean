@@ -16,6 +16,9 @@ import QuicDriverCheck.Contracts.OwnershipBase
 import QuicDriverCheck.Contracts.OwnershipSurface
 import QuicDriverCheck.Contracts.StreamCause
 import QuicDriverCheck.Contracts.StreamCancelable
+import QuicDriverCheck.Contracts.StreamCancel2
+import QuicDriverCheck.Contracts.StreamCancel5
+import QuicDriverCheck.Contracts.StreamCancel6
 import QuicDriverCheck.Contracts.StreamAdmission
 import QuicDriverCheck.Contracts.StreamBackpressure
 import QuicDriverCheck.Contracts.StreamViews
@@ -46,6 +49,11 @@ def ownbaseGroup : CheckGroup :=
   { OwnershipBase.group with
       ioCases := OwnershipBase.group.ioCases ++ OwnershipSurface.ioCases }
 
+def cancelableGroup : CheckGroup :=
+  { StreamCancel2.group with
+      ioCases := StreamCancel2.group.ioCases ++ StreamCancel5.ioCases ++
+        StreamCancel6.ioCases }
+
 def groups : List CheckGroup :=
   [ Handshake.group, IdleTimeout.group, Close.group, Streams.group, FlowControl.group,
     ResetStop.group, ServerIsolation.group, Refusals.group, ServerClose.group, Retry.group,
@@ -53,7 +61,8 @@ def groups : List CheckGroup :=
     StreamCancelable.group, StreamAdmission.group, StreamBackpressure.group,
     StreamViews.group, StreamAdmissionOrder.group, ErrorSurface.group,
     MachinePinned.group, LiveApi.group, LiveTurn.group, LiveOps.group, Lane.group,
-    TerminalSemantics.group, BytePath.group, ByteRead.group, ByteOutput.group ]
+    TerminalSemantics.group, BytePath.group, ByteRead.group, ByteOutput.group,
+    cancelableGroup ]
 
 end Contracts
 end QuicDriverCheck

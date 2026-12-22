@@ -191,6 +191,12 @@ structure ConnectionObservation where
   /-- Number of times an outgoing datagram reused a driver-owned owner-lane output buffer.
   This counts driver buffer reuse only, not any allocation or copy inside LeanIn. -/
   sendBufferReuses : Nat := 0
+  /-- Driver-owned count of per-operation cancellation arms registered on parked pending
+  entries: one for a stop observer and one for an absolute deadline arm. Re-arming the owner
+  select for already-parked arms and withdrawing an arm do not increment it; an immediate
+  operation and an already-fired stop/already-due deadline resolve before registration and leave
+  it unchanged. Counts driver registrations only, with no token/identity exposure. -/
+  cancelArmRegistrations : Nat := 0
   deriving Repr, DecidableEq, BEq
 
 /-- Why a live `TurnContext` stream operation could not be applied immediately. -/
