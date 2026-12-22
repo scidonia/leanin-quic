@@ -793,6 +793,7 @@ structure CancelArm where
 
 private structure CompletionImpl (α : Type) where
   deliver : (LeanIn.Task.Item → BaseIO Unit) → Except DriverError α → IO Unit
+  consume : IO Bool
 
 private structure CompletionSpec (α : Type) where
   ty : Type
@@ -824,34 +825,44 @@ def ofStep {α : Type} (ctx : LeanIn.Task.Ctx)
   let state ← Std.Mutex.new
     (some (ctx, k) :
       Option (LeanIn.Task.Ctx × (Except DriverError α → LeanIn.Task.Ctx → IO Unit)))
+  let takeEntry : IO (Option
+      (LeanIn.Task.Ctx × (Except DriverError α → LeanIn.Task.Ctx → IO Unit))) :=
+    state.atomically do
+      let current ← get
+      match current with
+      | some entry =>
+          set (none : Option
+            (LeanIn.Task.Ctx × (Except DriverError α → LeanIn.Task.Ctx → IO Unit)))
+          pure (some entry)
+      | none => pure none
   pure (ofImpl
     { deliver := fun push result => do
-        let entry? ← state.atomically do
-          let current ← get
-          match current with
-          | some entry =>
-              set (none : Option
-                (LeanIn.Task.Ctx × (Except DriverError α → LeanIn.Task.Ctx → IO Unit)))
-              pure (some entry)
-          | none => pure none
-        match entry? with
+        match ← takeEntry with
         | some (ctx, k) =>
             let _ ← (push (LeanIn.Task.Item.ofDeferred ctx (fun ctx' => k result ctx')) :
               BaseIO Unit)
             pure ()
-        | none => pure () })
+        | none => pure ()
+      consume := do
+        let entry? ← takeEntry
+        pure entry?.isSome })
 
 /-- Deliver the result once through `push`; later deliveries are inert. -/
 def deliver {α : Type} (completion : Completion α)
     (push : LeanIn.Task.Item → BaseIO Unit) (result : Except DriverError α) : IO Unit :=
   (toImpl completion).deliver push result
 
+/-- Atomically take and clear the stored continuation, reporting whether this call claimed it.
+A consumed completion is inert to later `deliver`. -/
+def consume {α : Type} (completion : Completion α) : IO Bool :=
+  (toImpl completion).consume
+
 end Completion
 
 /-- Run `body` with the current `EAsync` continuation captured in a completion. If `body`
-finishes with `.error e`, resume the caller with `.error e`; if `body` returns `.ok ()`, the
-caller stays suspended until `completion.deliver` pushes the result. `body` must register the
-completion before returning `.ok ()`. -/
+finishes with `.error e`, consume the completion and resume the caller with `.error e`; if
+`body` returns `.ok ()`, the caller stays suspended until `completion.deliver` pushes the
+result. `body` must register the completion before returning `.ok ()`. -/
 def suspend {α : Type}
     (body : Completion α → LeanIn.Task.EAsync DriverError Unit) :
     LeanIn.Task.EAsync DriverError α :=
@@ -860,7 +871,9 @@ def suspend {α : Type}
     (body completion).step (fun result ctx' =>
       match result with
       | .ok () => pure ()
-      | .error error => k (.error error) ctx') ctx⟩
+      | .error error => do
+          let claimed ← Completion.consume completion
+          if claimed then k (.error error) ctx' else pure ()) ctx⟩
 
 /-- Check a cancelable caller's stop cell and convert its relative deadline once into an
 absolute `Quic.Time` arm payload; a resolved stop or already-due deadline fails before any

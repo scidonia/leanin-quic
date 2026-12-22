@@ -13,11 +13,18 @@ import LeanIn.Net.Udp
 # Server owner-lane loop and opaque handles
 
 The server loop runs on the same LeanIn owner lane that opened its endpoint. Each iteration
-drains queued server commands, advances due engine deadlines, or parks one controlled receive
-with the earliest connection deadline rounded up to a millisecond offset and a fresh stop handle.
-A command enqueued while the receive is parked cancels that stop handle, waking the owner-lane
-receive as `.cancelled`; the loop then drains commands without losing the wakeup. Datagram sends
-and endpoint closes happen only from this owner-lane loop.
+drains queued server commands, advances due engine deadlines, or parks for transport and
+operation work. When no parked read/open cancellation arm, retained receive arm, or retained
+deadline arm is present, it parks one controlled receive with a fresh stop handle and the
+earliest connection deadline; a command enqueued while parked cancels that stop handle, waking
+the receive as `.cancelled`, and the loop drains commands without losing the wakeup. When parked
+stop/deadline arms or retained owner-lane arms exist, the loop syncs the retained absolute
+engine-deadline arm, ensures the retained `Submitted.start` receive, installs a retained
+command-wake Join, and parks in `Runtime.selectOwner` over the submitted receive arm, command-wake
+Join arm, deadline arm, and pending stop/deadline arms. In that branch a command enqueued while
+parked resolves the command-wake Join (while an idle-park command cancels its stop handle), and a
+losing arm leaves the retained receive and its accepted datagram intact for the next select, with
+no loss. Datagram sends and endpoint closes happen only from this owner-lane loop.
 
 The client path is delegated to `QuicDriver.Session`, whose owner-lane actor retains one UDP
 receive, parks in `Runtime.selectOwner` over submitted receive, submitted mailbox-wake, and

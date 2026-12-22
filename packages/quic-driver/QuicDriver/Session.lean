@@ -417,8 +417,6 @@ private inductive Resolution where
       (result : Except DriverError Unit)
   | stream (join : LeanIn.Task.Join (Except DriverError Quic.StreamId))
       (result : Except DriverError Quic.StreamId)
-  | read (join : LeanIn.Task.Join (Except DriverError ReadBytesResult))
-      (result : Except DriverError ReadBytesResult)
   | streamCompletion (completion : Completion Quic.StreamId)
       (result : Except DriverError Quic.StreamId)
   | readCompletion (completion : Completion ReadBytesResult)
@@ -593,11 +591,6 @@ private def appendStreamResolution (control : ClientControl)
     (result : Except DriverError Quic.StreamId) : IO Unit :=
   recordResolution control (.stream join result)
 
-private def appendReadResolution (control : ClientControl)
-    (join : LeanIn.Task.Join (Except DriverError ReadBytesResult))
-    (result : Except DriverError ReadBytesResult) : IO Unit :=
-  recordResolution control (.read join result)
-
 private def appendStreamCompletionResolution (control : ClientControl)
     (completion : Completion Quic.StreamId)
     (result : Except DriverError Quic.StreamId) : IO Unit :=
@@ -612,7 +605,6 @@ private def resolveResolution (r : Resolution) : LeanIn.Task.EAsync DriverError 
   match r with
   | .unit join result => resolveJoinWithPush join result
   | .stream join result => resolveJoinWithPush join result
-  | .read join result => resolveJoinWithPush join result
   | .streamCompletion completion result => do
       let push ← resolvePushE
       liftIO (Completion.deliver completion push result)

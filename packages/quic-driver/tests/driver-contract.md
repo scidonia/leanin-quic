@@ -2499,8 +2499,7 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   connections stay `.established`, and a subsequent `read?` returns empty data without FIN
   (no duplicate bytes). Teardown resolves `.ok ()` with no harness timers remaining.
 - **Reachability / Base observation**: `red` at
-  `d99d13e173099730ae58a1c92dffefda921f035e`; revised CT3 assertion decision record:
-  `/home/maren/.omp/agent/retro-journal/2026-12-21-leanin-quic-m8-ct-ct3-rev.md`. Base
+  `d99d13e173099730ae58a1c92dffefda921f035e`; revised CT3 assertion decision record. Base
   `StreamCore.awaitReplyRace` (`Stream.lean:1303-1331`) lets the data reply win `Leaf.race`
   and cancels the losing expiry task, but `HarnessClock.clock.sleep` does not retire its
   harness timer (`Runtime/Clock.lean:284-296`), leaving the operation timer outstanding after
@@ -2614,8 +2613,7 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   info `{ errorCode := 0x42, frameType := none, reason := appbye, source := .peer }`; a stop
   fired late is inert; teardown resolves `.ok ()` with no harness timers remaining.
 - **Reachability / Base observation**: `red` at
-  `d99d13e173099730ae58a1c92dffefda921f035e`; revised CT6 assertion decision record:
-  `/home/maren/.omp/agent/retro-journal/2026-12-21-leanin-quic-m8-ct-ct6-rev.md`. Base server
+  `d99d13e173099730ae58a1c92dffefda921f035e`; revised CT6 assertion decision record. Base server
   `StreamHandle.readBytes?` has no direct backend and goes through `beginRead`/reply Join plus
   `StreamCore.awaitReplyRace` (`Stream.lean:1303-1331` before race removal);
   `HarnessClock.clock.sleep` arms the losing expiry timer (`Runtime/Clock.lean:284-296`). On
