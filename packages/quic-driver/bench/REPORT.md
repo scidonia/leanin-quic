@@ -708,3 +708,143 @@ build/check (31 groups/279 cases), the crypto/TLS/driver `contract-package.sh` a
 server->client=47 bytes`). `packages/quic-driver/tests/driver-check.sh`,
 `packages/quic-driver/tests/driver-contract.md`, and the 31-group/279-case driver register
 are unchanged.
+
+## PB receive-path before/after (LeanIn v0.29.0 → v0.30.0)
+
+This section records the PB receive-path before/after observation on the unchanged bench
+harness. No production API adoption, instrumentation, or harness code change was made;
+`git diff 32adc65 -- packages/quic-driver/bench/Bench packages/quic-driver/bench/BenchMain.lean packages/quic-driver/bench/run.sh` is empty for the measured tree.
+
+### Context
+
+- Host: `guanyin`, Linux 6.18.68, `x86_64`, 32 logical CPUs; same host and same session
+  for both sides, under the shared heavy-build lock with the lock released between legs.
+- Toolchain: Lean 4.35.0 (`leanprover/lean4:v4.35.0`) through the repository flake
+  (`nix develop "path:$PWD"`); clock Lean `IO.monoNanosNow` (monotonic nanoseconds).
+- Before: isolated base copy `/tmp/pb-before-base` at base revision
+  `32adc65b691e06104ab2c0bd5ab4ce707238ef23` with LeanIn v0.29.0 materialized at
+  `494592a7937e45527a676d200f78b5e298e671c5` (carrier lakefile/manifests pin v0.29.0); fresh
+  `lake build quic-driver-bench` (396 jobs).
+- After: worktree at commit `0aa17383d3331377a6a9342ce8af3f1081d99dd6` ("carrier: pin LeanIn
+  v0.30.0") with LeanIn v0.30.0 materialized at `6d07ef3f43296b257f7798846d05a051069c976c`;
+  `lake build quic-driver-bench` (402 jobs, warmed/rebuilt).
+- Selected receive-path rows: leg 1 `read_data` (timed driver read/consume path over prepared
+  bytes, with `read_zero`/`flush_data`/`flush_empty` context) and leg 3 `live_workload`
+  (live loopback receive counters). Both commands exited 0 on both sides.
+
+### Exact commands
+
+Before, from the isolated base copy:
+
+```bash
+flock /tmp/maren-heavy-build.lock nix develop "path:/tmp/pb-before-base" -c bash -c \
+  'cd packages/quic-driver && bash bench/run.sh --legs=1 --warmup=10 --iterations=50'
+flock /tmp/maren-heavy-build.lock nix develop "path:/tmp/pb-before-base" -c bash -c \
+  'cd packages/quic-driver && bash bench/run.sh --legs=3'
+```
+
+After, from the worktree:
+
+```bash
+flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash -c \
+  'cd packages/quic-driver && bash bench/run.sh --legs=1 --warmup=10 --iterations=50'
+flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash -c \
+  'cd packages/quic-driver && bash bench/run.sh --legs=3'
+```
+
+Observed exit statuses: `0` for all four invocations.
+
+### Complete observed output
+
+Before, leg 1 (exit `0`):
+
+```text
+BENCH_CONFIG legs=[1] warmup=10 iterations=50 sizes=[64, 512, 4096, 16384]
+BENCH leg=1 op=flush_empty warmup=10 iterations=50 count=50 total_ns=48216 min_ns=400 mean_ns=964 median_ns=491 p95_ns=2354 max_ns=3587
+BENCH leg=1 op=read_zero warmup=10 iterations=50 count=50 total_ns=285438 min_ns=4308 mean_ns=5708 median_ns=4950 p95_ns=7625 max_ns=33093 delta_above_flush_mean_ns=4744 delta_above_flush_median_ns=4459
+BENCH leg=1 op=finish warmup=10 iterations=50 count=50 total_ns=15427373 min_ns=298309 mean_ns=308547 median_ns=306654 p95_ns=323957 max_ns=340328 delta_above_flush_mean_ns=307583 delta_above_flush_median_ns=306163
+BENCH leg=1 op=reset warmup=10 iterations=50 count=50 total_ns=29036182 min_ns=563002 mean_ns=580723 median_ns=578342 p95_ns=608249 max_ns=619250 delta_above_flush_mean_ns=579759 delta_above_flush_median_ns=577851
+BENCH leg=1 op=stopSending warmup=10 iterations=50 count=50 total_ns=46406487 min_ns=408408 mean_ns=928129 median_ns=782551 p95_ns=1494277 max_ns=1495991 delta_above_flush_mean_ns=927165 delta_above_flush_median_ns=782060
+BENCH leg=1 op=flush_data warmup=10 iterations=50 count=50 total_ns=27816686 min_ns=366388 mean_ns=556333 median_ns=429288 p95_ns=757423 max_ns=788482 delta_above_flush_mean_ns=555369 delta_above_flush_median_ns=428797
+BENCH leg=1 op=read_data warmup=10 iterations=50 count=50 total_ns=71831755 min_ns=1372756 mean_ns=1436635 median_ns=1436166 p95_ns=1483096 max_ns=1537510 delta_above_flush_mean_ns=1435671 delta_above_flush_median_ns=1435675
+BENCH leg=1 op=openStream warmup=10 iterations=50 count=50 total_ns=27408893 min_ns=423957 mean_ns=548177 median_ns=556480 p95_ns=670558 max_ns=693040 delta_above_flush_mean_ns=547213 delta_above_flush_median_ns=555989
+```
+
+Before, leg 3 (exit `0`):
+
+```text
+BENCH_CONFIG legs=[3] warmup=50 iterations=300 sizes=[64, 512, 4096, 16384]
+BENCH leg=3 op=live_workload warmup=50 iterations=300 chunks=16 chunk_bytes=4096 payload_bytes=65536 datagrams_sent_delta=33 datagrams_received_delta=33 bytes_sent_delta=66599 bytes_received_delta=987 owner_turns_delta=33 hook_invocations_delta=33 events_hw_before=1 events_hw_after=2 events_hw_delta=1 packets_hw_before=1 packets_hw_after=1 packets_hw_delta=0 actions_hw_before=0 actions_hw_after=0 actions_hw_delta=0 datagrams_sent_per_turn=1.000 datagrams_received_per_turn=1.000 datagrams_total_per_turn=2.000 bytes_sent_per_datagram=2018.152 bytes_received_per_datagram=29.909 wire_bytes_per_turn=2048.061 account_app_write_conversion_bytes=65536 account_app_write_append_copy_bytes=65536 account_app_flush_compare_bytes=65536 account_app_flush_drop_bytes=0 account_wire_sent_bytes=66599 account_wire_received_bytes=987
+```
+
+After, leg 1 (exit `0`):
+
+```text
+BENCH_CONFIG legs=[1] warmup=10 iterations=50 sizes=[64, 512, 4096, 16384]
+BENCH leg=1 op=flush_empty warmup=10 iterations=50 count=50 total_ns=67328 min_ns=381 mean_ns=1346 median_ns=470 p95_ns=3407 max_ns=11351
+BENCH leg=1 op=read_zero warmup=10 iterations=50 count=50 total_ns=265413 min_ns=4498 mean_ns=5308 median_ns=5129 p95_ns=6934 max_ns=7163 delta_above_flush_mean_ns=3962 delta_above_flush_median_ns=4659
+BENCH leg=1 op=finish warmup=10 iterations=50 count=50 total_ns=19094878 min_ns=315791 mean_ns=381897 median_ns=343414 p95_ns=486157 max_ns=756231 delta_above_flush_mean_ns=380551 delta_above_flush_median_ns=342944
+BENCH leg=1 op=reset warmup=10 iterations=50 count=50 total_ns=34561308 min_ns=595565 mean_ns=691226 median_ns=630331 p95_ns=923559 max_ns=934110 delta_above_flush_mean_ns=689880 delta_above_flush_median_ns=629861
+BENCH leg=1 op=stopSending warmup=10 iterations=50 count=50 total_ns=56090582 min_ns=430260 mean_ns=1121811 median_ns=1110195 p95_ns=2167018 max_ns=2410874 delta_above_flush_mean_ns=1120465 delta_above_flush_median_ns=1109725
+BENCH leg=1 op=flush_data warmup=10 iterations=50 count=50 total_ns=30529293 min_ns=376478 mean_ns=610585 median_ns=726965 p95_ns=927898 max_ns=1322810 delta_above_flush_mean_ns=609239 delta_above_flush_median_ns=726495
+BENCH leg=1 op=read_data warmup=10 iterations=50 count=50 total_ns=74232581 min_ns=1440655 mean_ns=1484651 median_ns=1483366 p95_ns=1520958 max_ns=1591703 delta_above_flush_mean_ns=1483305 delta_above_flush_median_ns=1482896
+BENCH leg=1 op=openStream warmup=10 iterations=50 count=50 total_ns=27659668 min_ns=431262 mean_ns=553193 median_ns=548685 p95_ns=662913 max_ns=728699 delta_above_flush_mean_ns=551847 delta_above_flush_median_ns=548215
+```
+
+After, leg 3 (exit `0`):
+
+```text
+BENCH_CONFIG legs=[3] warmup=50 iterations=300 sizes=[64, 512, 4096, 16384]
+BENCH leg=3 op=live_workload warmup=50 iterations=300 chunks=16 chunk_bytes=4096 payload_bytes=65536 datagrams_sent_delta=33 datagrams_received_delta=33 bytes_sent_delta=66599 bytes_received_delta=987 owner_turns_delta=33 hook_invocations_delta=33 events_hw_before=1 events_hw_after=2 events_hw_delta=1 packets_hw_before=1 packets_hw_after=1 packets_hw_delta=0 actions_hw_before=0 actions_hw_after=0 actions_hw_delta=0 datagrams_sent_per_turn=1.000 datagrams_received_per_turn=1.000 datagrams_total_per_turn=2.000 bytes_sent_per_datagram=2018.152 bytes_received_per_datagram=29.909 wire_bytes_per_turn=2048.061 account_app_write_conversion_bytes=65536 account_app_write_append_copy_bytes=65536 account_app_flush_compare_bytes=65536 account_app_flush_drop_bytes=0 account_wire_sent_bytes=66599 account_wire_received_bytes=987
+```
+
+### Paired comparison
+
+Leg 1 medians (ns), same host and session:
+
+| operation | before median ns | after median ns | delta median ns | delta % |
+| --- | ---: | ---: | ---: | ---: |
+| `flush_empty` | 491 | 470 | -21 | -4.3% |
+| `read_zero` | 4,950 | 5,129 | +179 | +3.6% |
+| `finish` | 306,654 | 343,414 | +36,760 | +12.0% |
+| `reset` | 578,342 | 630,331 | +51,989 | +9.0% |
+| `stopSending` | 782,551 | 1,110,195 | +327,644 | +41.9% |
+| `flush_data` | 429,288 | 726,965 | +297,677 | +69.3% |
+| `read_data` | 1,436,166 | 1,483,366 | +47,200 | +3.3% |
+| `openStream` | 556,480 | 548,685 | -7,795 | -1.4% |
+
+`read_data` mean changed 1,436,635 → 1,484,651 ns (+48,016 ns, +3.3%), p95 1,483,096 →
+1,520,958 ns, min 1,372,756 → 1,440,665 ns, max 1,537,510 → 1,591,703 ns. The other leg-1
+rows moved both directions with wide single-session variance (`flush_data` and `stopSending`
+show the largest increases; `openStream` is slightly lower), consistent with host/load noise
+on 50-iteration runs.
+
+Leg 3 live receive counters were identical before and after:
+
+| counter | before | after |
+| --- | ---: | ---: |
+| `datagrams_sent_delta` | 33 | 33 |
+| `datagrams_received_delta` | 33 | 33 |
+| `bytes_sent_delta` | 66,599 | 66,599 |
+| `bytes_received_delta` | 987 | 987 |
+| `owner_turns_delta` | 33 | 33 |
+| `hook_invocations_delta` | 33 | 33 |
+| `datagrams_received_per_turn` | 1.000 | 1.000 |
+| `bytes_received_per_datagram` | 29.909 | 29.909 |
+| `wire_bytes_per_turn` | 2048.061 | 2048.061 |
+| `account_wire_received_bytes` | 987 | 987 |
+
+### Result and limits
+
+- The primary receive-path row, leg 1 `read_data` median, is 1,436,166 ns before and
+  1,483,366 ns after: a +47,200 ns (+3.3%) difference within host/load noise. No
+  performance-improvement claim is made from these observations.
+- Leg 3 live received datagram/byte/turn counters and per-turn/per-datagram ratios are
+  identical before and after.
+- Timings are host- and load-dependent observations from a single session of 50-iteration
+  leg-1 runs and the default leg-3 run; they are not universal performance promises or
+  thresholds. The unchanged harness's byte/FIN/teardown invariants are the assertions, and
+  all four runs exited `0`.
+- The harness bytes are identical before and after (`git diff 32adc65 -- packages/quic-driver/bench` empty
+  for the measured tree); no bench code, production API adoption, or instrumentation was
+  added.
