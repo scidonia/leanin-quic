@@ -476,7 +476,22 @@ with `--legs=1,5 --warmup=10 --iterations=50` under the host heavy-build lock:
 hardcoded in the unchanged harness and are not implementation evidence after CT. The full
 final-tree gate is green: root build and `quic-check` 8124 cases, crypto 457, LeanIn carrier
 1598, TLS 310 pure plus peer groups, driver 31 groups/279 cases, OpenSSL interop 47/47, and
-PKG1/FFI1.
+PKG1/FFI1. For LS (issue #18) the harness gains leg 6 (`--legs=6 --connections=N`): N client
+connections share one owner lane with a distinct loopback server lane, two paired
+bidirectional streams per connection, forwarding-style live-hook pieces with burst pending
+work and one bounded idle gap, recording per-connection and aggregate throughput, per-turn
+and per-packet latency p50/p99, wake counts, RSS, per-connection `TurnConfig` bound checks,
+and structural fairness observations. The stress workload observed pre-fix starvation from
+the client actor loop's immediate re-loop while pending work remained, so the client session
+actor loop now yields one owner-lane scheduling slice between busy turns when pending work
+remains; the FAIR1 contract at `packages/quic-driver/bench/tests/fairness-contract.md`
+(`bash packages/quic-driver/bench/run.sh --fairness-contract=FAIR1`) failed on the pre-fix
+benchmark commit with a two-turn same-connection run while the other connection was queued
+and passes on the fixed tree with a one-turn maximum. The post-fix N=1/16/64 run, the earlier
+starvation observation, and the complete per-connection results are recorded in
+`packages/quic-driver/bench/REPORT.md`; driver checks remain 31 groups/279 cases and the
+final gate is green (root 8124, crypto 457, LeanIn carrier 1598, TLS 310 pure plus peer
+groups, driver 31/279, interop 47/47, PKG1/FFI1).
 
 `packages/quic-interop` is a separate Lake package that requires the root `quic` package and
 `packages/quic-driver` by path (`../..`, `../quic-driver`), inherits the same pinned

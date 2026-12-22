@@ -1388,8 +1388,21 @@ parity (issue #20) follows the client work.
    observes whether a busy connection starves co-located actors. If starvation is observed, the
    client session actor loop gains an explicit fairness point (one-turn-per-wake/yield to
    `selectOwner`, or a per-lane round-robin) with a contract/check and re-measurement; the
-   server path and multi-worker UDP demux stay out of scope. The report is committed alongside
-   the benchmark and the full gate remains green. Tracked as issue #18.
+    server path and multi-worker UDP demux stay out of scope. The report is committed alongside
+    the benchmark and the full gate remains green. Tracked as issue #18.
+
+Status (LS delivered): leg 6 measures N=1, 16, and 64 client connections on one owner lane
+with a distinct server lane, two paired bidirectional streams per connection, forwarding-style
+live-hook pieces under bounded `TurnConfig` caps, burst pending work, and a bounded idle gap.
+The pre-fix stress run observes starvation between co-located connection actors at N=16 and
+N=64 (a busy actor re-loops while pending work remains), so the client session actor loop now
+yields one owner-lane scheduling slice after a busy turn when pending work remains. The FAIR1
+behavior contract in `packages/quic-driver/bench/tests/fairness-contract.md` fails at the
+pre-fix benchmark commit with a two-turn same-connection run while the other connection is
+queued and passes on the fixed tree with a one-turn maximum; post-fix N=1/16/64 measurements,
+per-connection and aggregate throughput, turn and packet latency p50/p99, wake counts, RSS,
+and per-connection bound checks are recorded in `packages/quic-driver/bench/REPORT.md`.
+`quic-driver-check` remains 31 groups/279 cases and the full root/package gate is green.
 
 ```json
 {
