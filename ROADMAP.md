@@ -1388,8 +1388,17 @@ parity (issue #20) follows the client work.
    observes whether a busy connection starves co-located actors. If starvation is observed, the
    client session actor loop gains an explicit fairness point (one-turn-per-wake/yield to
    `selectOwner`, or a per-lane round-robin) with a contract/check and re-measurement; the
-    server path and multi-worker UDP demux stay out of scope. The report is committed alongside
-    the benchmark and the full gate remains green. Tracked as issue #18.
+   server path and multi-worker UDP demux stay out of scope. The report is committed alongside
+   the benchmark and the full gate remains green. Tracked as issue #18.
+2. **PB — pin LeanIn v0.29.3 (issue #19; delivered before publication).** LeanIn v0.29.3 is
+   tagged (`e83aa820b12af55dc103430cdbb37ba3b8d097ae`) and folds the patch fast paths we asked
+   for: #295 owner-lane eager pinned send, #297 owner-lane eager pinned receive, and #300
+   no-controls owner-lane eager receive/settlement (our client retained-receive arm already
+   calls `recvFromWith?` with no controls). The pin bump updates the carrier lakefile and the
+   materialized manifests for `leanin-quic`, `quic-driver`, and `quic-interop`, the offline
+   dependency bundle and its absence/pin contracts, `PackageBoundary` expectations, PKG1 prose
+   and docs, with no API adoption. Verification is the full gate under the shared heavy-build
+   lock plus a receive-path benchmark leg before/after on the same host. Tracked as issue #19.
 
 Status (LS delivered): leg 6 measures N=1, 16, and 64 client connections on one owner lane
 with a distinct server lane, two paired bidirectional streams per connection, forwarding-style
@@ -1443,8 +1452,33 @@ and per-connection bound checks are recorded in `packages/quic-driver/bench/REPO
         "report of equal-budget interleaving and bounded-turn observations, with a pinned contract if a fairness point is added to the client actor loop",
         "full root and package gate green under the shared heavy-build lock and driver checks unchanged"
       ],
-      "commit": "driver: measure and verify multi-connection owner-lane scaling"
-    }
-  ]
-}
-```
+       "commit": "driver: measure and verify multi-connection owner-lane scaling"
+     },
+     {
+       "id": "PB",
+       "title": "Pin LeanIn v0.29.3",
+       "outcome": "The LeanIn dependency is pinned to v0.29.3 (e83aa820b12af55dc103430cdbb37ba3b8d097ae) across the carrier lakefile, materialized manifests for leanin-quic, quic-driver and quic-interop, the offline fixture bundle, and the pin/boundary contracts and PKG1 documentation; the full root and package gate is green under the shared heavy-build lock, and a receive-path benchmark leg records before/after measurements on the same host.",
+       "dependsOn": [],
+       "ownedPaths": [
+         "packages/leanin-quic/",
+         "packages/quic-driver/",
+         "packages/quic-interop/",
+         "README.md",
+         "AGENTS.md",
+         "ROADMAP.md"
+       ],
+       "overlap": "advisory",
+       "overlapNote": "per-connection manifests and docs are shared only with the completed LS item; PB lands after LS.",
+       "profile": "Assurance",
+       "workflow": "build-first",
+       "branch": "wi/pb-pin-0293",
+       "evidence": [
+         "pin and materialized manifest values v0.29.3 / e83aa820b12af55dc103430cdbb37ba3b8d097ae with updated offline fixture bundle and absence control for the old bundle",
+         "updated package boundary and PKG1 pin contracts green on the new pin",
+         "full root and package gate green under the shared heavy-build lock and receive-path benchmark before/after numbers on the same setup"
+       ],
+       "commit": "carrier: pin LeanIn v0.29.3"
+     }
+   ]
+ }
+ ```
