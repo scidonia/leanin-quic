@@ -44,11 +44,6 @@ private def scaleConfigOf (opts : Options) : ScaleConfig :=
 
 private def scaleChunkBytes : Nat := 512
 
-/-- Consecutive progress turns by other connections while a connection with queued work makes
-zero progress before the progress log reports starvation. A structural turn count, not a
-wall-clock threshold. -/
-private def starvationRunTurns : Nat := 4
-
 /-- Tight per-turn caps for the burst stress workload. One 1024-byte piece exceeds the 512-byte
 write cap, so it forwards in two chunks and the second chunk attempt defers with `.turnBudget`;
 data, write, ops, and readable caps are reachable within one burst turn. -/
@@ -97,6 +92,8 @@ private def pieceByteArray (connIndex pieceIndex pieceBytes : Nat) : ByteArray :
 
 private def boolText (value : Bool) : String :=
   if value then "true" else "false"
+
+private def natGtOne (value : Nat) : Bool := decide (value > 1)
 
 private def satSub (a b : Nat) : Nat :=
   if a >= b then a - b else 0
@@ -505,7 +502,14 @@ private structure ProgressTurn where
   piecesForwarded : Nat
   emitted : List Nat
   forwarded : List Nat
+  queued : List Bool
   deriving Repr
+
+private def listQueued : List Nat → List Nat → List Bool
+  | [], _ => []
+  | _, [] => []
+  | emitted :: emittedRest, forwarded :: forwardedRest =>
+      decide (emitted > forwarded) :: listQueued emittedRest forwardedRest
 
 private structure ProgressState where
   emitted : List Nat
@@ -547,9 +551,11 @@ private def recordProgressTurn (progress : Std.Mutex ProgressState) (turn : Prog
     let forwarded := listSetAt st.forwarded turn.connIndex
       (listGetAt st.forwarded turn.connIndex + turn.piecesForwarded)
     let recorded : ProgressTurn :=
-      { turn with emitted := st.emitted, forwarded := forwarded }
+      { turn with
+        emitted := st.emitted
+        forwarded := forwarded
+        queued := listQueued st.emitted forwarded }
     set { st with forwarded := forwarded, turns := recorded :: st.turns }
-
 private def recordServerFlush (progress : Std.Mutex ProgressState) (connections pieces : Nat) :
     IO Unit :=
   progress.atomically do
@@ -861,7 +867,7 @@ private def hookTurn (env : HookEnv) (stateRef : IO.Ref HookState)
                 stateRef.set finalState
                 recordProgressTurn env.progress
                   { connIndex := env.connIndex, piecesForwarded := fwdPieces,
-                    emitted := [], forwarded := [] }
+                    emitted := [], forwarded := [], queued := [] }
                 if (nextTurn || (pending.isSome && !finForwarded)) && !finForwarded then
                   TurnContext.requestTurn ctx
                 pure (.ok ())
@@ -1063,20 +1069,43 @@ private def awaitServerEstablished (clock : LeanIn.Runtime.Clock)
       pure ()
   pure established
 
-private structure StarvationAnalysis where
+private def otherConnectionQueued (turn : ProgressTurn) (connIndex : Nat) : Bool :=
+  let rec go (position : Nat) (remaining : List Bool) : Bool :=
+    match remaining with
+    | [] => false
+    | head :: tail =>
+        if position == connIndex then go (position + 1) tail
+        else if head then true
+        else go (position + 1) tail
+  go 0 turn.queued
+
+private structure FairnessAnalysis where
   perConnectionMaxWaitTurns : List (Nat × Nat)
   maxWaitTurns : Nat
+  perConnectionMaxRunTurns : List (Nat × Nat)
+  maxRunTurns : Nat
+  connectionsExceedingRunOne : Nat
+  repeatedRunWhileOtherQueued : Bool
   turnCount : Nat
 
-/-- Deterministic structural progress analysis over the ordered live-hook turn log. A connection
-is in a starvation wait run on a turn when it has server-emitted but unforwarded pieces, makes no
-piece progress on that turn, and another connection forwards a piece on that turn. The longest
-such run is reported per connection; `starvationRunTurns` is a turn count, not a wall clock. -/
-private def analyzeStarvation (connections : Nat) (turns : List ProgressTurn) :
-    StarvationAnalysis := Id.run do
-  let mut perConnection : List (Nat × Nat) := []
-  let mut overall := (0 : Nat)
+/-- Deterministic structural analysis over the ordered live-hook turn log.
+- Observational wait metric: a connection is in a wait run on a turn when it has server-emitted
+  but unforwarded pieces, makes no piece progress on that turn, and another connection forwards a
+  piece on that turn. Reported only as an observation, never as a pass/fail threshold.
+- Structural fairness metric: the longest run of consecutive live-hook turns by one connection
+  while at least one other connection has server-emitted but unforwarded pieces in that turn's
+  snapshot. Also counts connections whose run exceeds one and flags whether any such repeat
+  occurred. -/
+private def analyzeFairness (connections : Nat) (turns : List ProgressTurn) :
+    FairnessAnalysis := Id.run do
+  let mut perConnectionWait : List (Nat × Nat) := []
+  let mut perConnectionRun : List (Nat × Nat) := []
+  let mut overallWait := (0 : Nat)
+  let mut overallRun := (0 : Nat)
+  let mut exceedingOne := (0 : Nat)
   for connIndex in List.range connections do
+    let mut waitRun := (0 : Nat)
+    let mut waitBest := (0 : Nat)
     let mut run := (0 : Nat)
     let mut best := (0 : Nat)
     let mut previousForwarded := (0 : Nat)
@@ -1088,15 +1117,27 @@ private def analyzeStarvation (connections : Nat) (turns : List ProgressTurn) :
       let queuedAfter := emitted > forwarded
       let otherProgress := turn.connIndex != connIndex && turn.piecesForwarded > 0
       if !progressed && queuedBefore && queuedAfter && otherProgress then
+        waitRun := waitRun + 1
+        if waitRun > waitBest then waitBest := waitRun
+      else
+        waitRun := 0
+      previousForwarded := forwarded
+      if turn.connIndex == connIndex && otherConnectionQueued turn connIndex then
         run := run + 1
         if run > best then best := run
       else
         run := 0
-      previousForwarded := forwarded
-    perConnection := perConnection ++ [(connIndex, best)]
-    overall := Nat.max overall best
-  pure { perConnectionMaxWaitTurns := perConnection
-         maxWaitTurns := overall
+    perConnectionWait := perConnectionWait ++ [(connIndex, waitBest)]
+    perConnectionRun := perConnectionRun ++ [(connIndex, best)]
+    overallWait := Nat.max overallWait waitBest
+    overallRun := Nat.max overallRun best
+    if best > 1 then exceedingOne := exceedingOne + 1
+  pure { perConnectionMaxWaitTurns := perConnectionWait
+         maxWaitTurns := overallWait
+         perConnectionMaxRunTurns := perConnectionRun
+         maxRunTurns := overallRun
+         connectionsExceedingRunOne := exceedingOne
+         repeatedRunWhileOtherQueued := decide (overallRun > 1)
          turnCount := turns.length }
 
 private def leg6Program (e : LeanIn.Runtime.Executor 256) (files : ScaleCredentials)
@@ -1137,7 +1178,11 @@ private def leg6Program (e : LeanIn.Runtime.Executor 256) (files : ScaleCredenti
     , ("stress_workload", "burst_pending_chunked_deferral")
     , ("burst_pieces_per_round", toString config.piecesPerRound)
     , ("hook_chunk_bytes", toString scaleChunkBytes)
-    , ("starvation_run_turns_threshold", toString starvationRunTurns)
+    , ("fairness_metric_role", "observational_plus_structural_run")
+    , ("fairness_structural_metric",
+        "max_same_connection_run_turns_while_other_queued")
+    , ("fairness_observational_metrics",
+        "max_wait_turns_while_queued,progress_gap_distribution")
     , ("turn_max_events", toString turnConfig.maxEventsPerTurn)
     , ("turn_max_packets", toString turnConfig.maxPacketsPerTurn)
     , ("turn_max_actions", toString turnConfig.maxActionsPerTurn)
@@ -1474,9 +1519,13 @@ private def leg6Program (e : LeanIn.Runtime.Executor 256) (files : ScaleCredenti
           let progressTurns ← liftIO (progressState.atomically do
             let st ← get
             pure st.turns.reverse)
-          let starvation := analyzeStarvation connections progressTurns
+          let fairness := analyzeFairness connections progressTurns
           let waitTurnsFor (index : Nat) : Nat :=
-            match starvation.perConnectionMaxWaitTurns.find? (fun item => item.1 == index) with
+            match fairness.perConnectionMaxWaitTurns.find? (fun item => item.1 == index) with
+            | some item => item.2
+            | none => 0
+          let runTurnsFor (index : Nat) : Nat :=
+            match fairness.perConnectionMaxRunTurns.find? (fun item => item.1 == index) with
             | some item => item.2
             | none => 0
           let totalBytes := connections * config.piecesPerConnection * config.pieceBytes
@@ -1623,6 +1672,11 @@ private def leg6Program (e : LeanIn.Runtime.Executor 256) (files : ScaleCredenti
                       String.intercalate "," (result.progressSequence.map toString))
                   , ("progress_count", toString result.progressSequence.length)
                   , ("max_wait_turns_while_queued", toString (waitTurnsFor index))
+                  , ("max_same_connection_run_turns_while_other_queued",
+                      toString (runTurnsFor index))
+                  , ("same_connection_run_gt_1_while_other_queued",
+                      boolText (natGtOne (runTurnsFor index)))
+                  , ("fairness_metric_role", "observational_plus_structural_run")
                   , ("first_progress_offset_ns", toString firstOffset)
                   , ("last_progress_offset_ns", toString lastOffset)
                   , ("active_transfer_ns", toString activeTransferNs)
@@ -1691,7 +1745,9 @@ private def leg6Program (e : LeanIn.Runtime.Executor 256) (files : ScaleCredenti
             connResults.foldl (fun acc result => acc + result.deferrals) 0
           let deferralsBudgetTotal :=
             connResults.foldl (fun acc result => acc + result.deferralsTurnBudget) 0
-          let starvationObserved := starvation.maxWaitTurns >= starvationRunTurns
+          let perConnMaxRunString :=
+            String.intercalate ","
+              (fairness.perConnectionMaxRunTurns.map fun item => toString item.2)
           liftIO <| printEventRecord 6 "aggregate" 0 0
             [ ("connections", toString connections)
             , ("duplicate_server_connections_discarded",
@@ -1699,9 +1755,21 @@ private def leg6Program (e : LeanIn.Runtime.Executor 256) (files : ScaleCredenti
             , ("duplicate_server_connections_scope",
                 "setup_only_excluded_from_window")
             , ("stress_workload", "burst_pending_chunked_deferral")
-            , ("starvation_run_turns_threshold", toString starvationRunTurns)
-            , ("progress_log_turns", toString starvation.turnCount)
-            , ("max_wait_turns_while_queued", toString starvation.maxWaitTurns)
+            , ("fairness_metric_role", "observational_plus_structural_run")
+            , ("fairness_structural_metric",
+                "max_same_connection_run_turns_while_other_queued")
+            , ("fairness_observational_metrics",
+                "max_wait_turns_while_queued,progress_gap_distribution")
+            , ("progress_log_turns", toString fairness.turnCount)
+            , ("max_wait_turns_while_queued", toString fairness.maxWaitTurns)
+            , ("max_same_connection_run_turns_while_other_queued",
+                toString fairness.maxRunTurns)
+            , ("connections_exceeding_run_1_while_other_queued",
+                toString fairness.connectionsExceedingRunOne)
+            , ("same_connection_run_gt1_while_other_queued",
+                boolText fairness.repeatedRunWhileOtherQueued)
+            , ("per_connection_max_same_connection_run_turns_while_other_queued",
+                perConnMaxRunString)
             , ("stress_deferral_connections",
                 toString stressDeferralConnections)
             , ("stress_sustained_pending_connections",
@@ -1784,7 +1852,6 @@ private def leg6Program (e : LeanIn.Runtime.Executor 256) (files : ScaleCredenti
                 toString maxNoProgressGap)
             , ("zero_progress_connections", toString zeroProgress)
             , ("under_budget_connections", toString underBudget)
-            , ("starvation_observed", boolText starvationObserved)
             , ("rss_start_kb", toString rssStart.1)
             , ("rss_after_setup_kb", toString rssSetup.1)
             , ("rss_after_teardown_kb", toString rssEnd.1)

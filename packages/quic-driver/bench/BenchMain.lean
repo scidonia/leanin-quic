@@ -2,6 +2,7 @@ import Bench.Stats
 import Bench.Pure
 import Bench.Live
 import Bench.Scale
+import Bench.Fairness
 
 /-!
 # `quic-driver-bench`
@@ -15,7 +16,7 @@ sanity invariant. It changes no production driver behavior.
 open Bench
 
 private def usage : String :=
-  "usage: quic-driver-bench [--legs=1,2,3,4,5,6] [--warmup=<n>] [--iterations=<n>] [--sizes=<n,n,...>] [--connections=<n>]"
+  "usage: quic-driver-bench [--legs=1,2,3,4,5,6] [--warmup=<n>] [--iterations=<n>] [--sizes=<n,n,...>] [--connections=<n>] [--fairness-contract=FAIR1]"
 
 private def parsePositiveNat (name value : String) : Except String Nat :=
   match String.toNat? value with
@@ -108,15 +109,35 @@ private def runAllLegs (opts : Options) : IO Unit := do
           Bench.leg6Scenario opts
       | _ => pure ()
 
+private def fairnessContractArgs? (args : List String) : Option String :=
+  args.find? (fun arg => arg.startsWith "--fairness-contract=")
+
 def main (args : List String) : IO UInt32 := do
-  match parseArgs args ({ } : Options) with
-  | .error message =>
-      IO.eprintln s!"quic-driver-bench: {message}"
-      pure 2
-  | .ok opts =>
-      try
-        runAllLegs opts
-        pure 0
-      catch error =>
-        IO.eprintln s!"quic-driver-bench: {error}"
-        pure 1
+  match fairnessContractArgs? args with
+  | some arg =>
+      let value := (arg.drop 20).toString
+      if value != "FAIR1" then
+        IO.eprintln s!"quic-driver-bench: unsupported fairness contract '{value}'; choose FAIR1"
+        pure 2
+      else if args.any (fun other => other != arg) then
+        IO.eprintln "quic-driver-bench: --fairness-contract cannot be combined with other arguments"
+        pure 2
+      else
+        try
+          fairnessContractScenario
+          pure 0
+        catch error =>
+          IO.eprintln s!"quic-driver-bench: {error}"
+          pure 1
+  | none =>
+      match parseArgs args ({ } : Options) with
+      | .error message =>
+          IO.eprintln s!"quic-driver-bench: {message}"
+          pure 2
+      | .ok opts =>
+          try
+            runAllLegs opts
+            pure 0
+          catch error =>
+            IO.eprintln s!"quic-driver-bench: {error}"
+            pure 1
