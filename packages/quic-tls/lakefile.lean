@@ -6,7 +6,7 @@ The `quic-tls` package maps the pure `Quic` binding configuration to the `sc-tls
 handshake session (`Tls.Handshake`). The public `QuicTls` library exposes `QuicTls.Config`,
 `handshakeConfig`, `checkOfferedCipherSuites`, and `toNativeConfig`.
 
-The package requires the root `quic` package by path and pins `sc-tls-lean` at the `v0.8.0` tag.
+The package requires the root `quic` package by path and pins `sc-tls-lean` at the `v0.9.0` tag.
 The `quic-tls-check` executable links the OpenSSL libraries with `-lssl -lcrypto`; the
 dependency's OpenSSL `extern_lib` archive is linked automatically.
 -/

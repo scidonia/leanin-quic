@@ -4,7 +4,7 @@ open Lake DSL
 /-!
 The `leanin-quic` package drives the pure `Quic` connection engine over LeanIn's owner-pinned
 UDP datagram client on one owner lane. The package requires the root `quic` core from `../..`
-and LeanIn `v0.30.0`. `precompileImports := true` is needed because Lean 4.35 elaborates non-module
+and LeanIn `v0.34.1`. `precompileImports := true` is needed because Lean 4.35 elaborates non-module
 files whose imported modules carry `@[extern]`-backed initializers (LeanIn's `AtomicUInt64`).
 -/
 

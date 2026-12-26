@@ -848,3 +848,230 @@ Leg 3 live receive counters were identical before and after:
 - The harness bytes are identical before and after (`git diff 32adc65 -- packages/quic-driver/bench` empty
   for the measured tree); no bench code, production API adoption, or instrumentation was
   added.
+
+## PIN receive-path before/after (LeanIn v0.30.0 → v0.34.1; sc-tls-lean v0.8.0 → v0.9.0)
+
+### Setup and revisions
+
+- Before: isolated base copy at revision
+  `c0e1c747cc8051aea057573b5f2c1610e278fc1a` with LeanIn v0.30.0
+  `6d07ef3f43296b257f7798846d05a051069c976c` and `sc-tls-lean` v0.8.0
+  `766d720d0cc55416b634772b192f807265c2e6c2` materialized from its tracked fixture bundles.
+- After: worktree at branch `wi/pin-0341` with commits
+  `b08f25d0aa2958f9b0c3006072bdfa48cbda02a3` (carrier LeanIn v0.34.1) and
+  `4199423654271846ee1ed9d879f5c6a0161dceb7` (`sc-tls-lean` v0.9.0), with the driver/interop
+  manifest and fixture pin changes present in the worktree at measurement time (pin tree with
+  LeanIn v0.34.1 `8fd028ee28d00368e40c2fcfad1c31258f4ef099` and `sc-tls-lean` v0.9.0
+  `d6496a88f9a08288b9fb418a40144095175deb86`).
+- Host and session: `guanyin`, Linux 6.18.68 `x86_64`, 32 logical CPUs, same session
+  2026-12-26.
+- Toolchain: Lean 4.35.0 (`leanprover/lean4:v4.35.0`, observed as
+  `leanin-quic: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit
+  eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)`) through the repository flake
+  (`nix develop --offline`, the isolated copy before and the worktree after);
+  clock Lean `IO.monoNanosNow` (monotonic nanoseconds).
+- Build-tree state: before — isolated copy with dependency
+  checkouts in `.lake/packages/` (`leanin` at `6d07ef3f43296b257f7798846d05a051069c976c`,
+  `tls` at `766d720d0cc55416b634772b192f807265c2e6c2`, `sc-crypto-ffi` at
+  `8541e02454cc9202f4bc681607d2ef726efc6662`), and `lake build quic-driver-bench` completed
+  `402` jobs (the log contains `326` `Built` lines and `85` `Replayed` lines); after — warmed
+  incremental worktree tree with dependency checkouts in `.lake/packages/` (`leanin` at
+  `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, `tls` at
+  `d6496a88f9a08288b9fb418a40144095175deb86`, `sc-crypto-ffi` at
+  `8541e02454cc9202f4bc681607d2ef726efc6662`), and `lake build quic-driver-bench` completed
+  `402` jobs (the log contains `30` `Built` lines and `80` `Replayed` lines).
+- Run windows (UTC, 2026-12-26): before leg 1 build+run started `09:48:06`, before leg 3
+  started `09:50:39`, and before finished at `09:53:42`; after leg 1 ran `13:22:22`–`13:22:53`
+  and after leg 3 ran `13:23:02`–`13:23:06`.
+- Lock: each outer invocation ran under the shared `flock` heavy-build lock; the lock was
+  released between benchmark legs; no nested lock was used.
+- Offline dependency rewrites: before `GIT_CONFIG_COUNT=3` maps
+  `https://github.com/scidonia/sc-crypto-lean.git`, `.../sc-tls-lean.git`, and
+  `.../leanin.git` to local bare repositories materialized from the old fixture bundles;
+  after the same URLs map to local bare repositories materialized from the new fixture
+  bundles; both use `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`,
+  `GIT_ALLOW_PROTOCOL=file`, and `GIT_TERMINAL_PROMPT=0`. The exact URL rewrites are in
+  the command blocks below.
+- Harness bytes: `git diff c0e1c747cc8051aea057573b5f2c1610e278fc1a -- packages/quic-driver/bench/Bench packages/quic-driver/bench/BenchMain.lean packages/quic-driver/bench/run.sh`
+  = `empty (0 bytes)`.
+
+### Exact commands and exit statuses
+
+After commands ran from the worktree root, so `path:$PWD` resolves to that tree.
+
+Before, leg 1:
+
+```bash
+GIT_CONFIG_COUNT=3 \
+GIT_CONFIG_KEY_0="url.file:///tmp/pin-bare-base/crypto.git.insteadOf" \
+GIT_CONFIG_VALUE_0="https://github.com/scidonia/sc-crypto-lean.git" \
+GIT_CONFIG_KEY_1="url.file:///tmp/pin-bare-base/tls.git.insteadOf" \
+GIT_CONFIG_VALUE_1="https://github.com/scidonia/sc-tls-lean.git" \
+GIT_CONFIG_KEY_2="url.file:///tmp/pin-bare-base/leanin.git.insteadOf" \
+GIT_CONFIG_VALUE_2="https://github.com/scidonia/leanin.git" \
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 \
+flock /tmp/maren-heavy-build.lock nix develop --offline "path:/tmp/pin-before-base" -c bash -c \
+  'cd packages/quic-driver && lake build quic-driver-bench && bash bench/run.sh --legs=1 --warmup=10 --iterations=50'
+```
+
+- exit: `0`
+- output:
+
+```text
+BENCH_CONFIG legs=[1] warmup=10 iterations=50 sizes=[64, 512, 4096, 16384]
+BENCH leg=1 op=flush_empty warmup=10 iterations=50 count=50 total_ns=67978 min_ns=400 mean_ns=1359 median_ns=531 p95_ns=4128 max_ns=5731
+BENCH leg=1 op=read_zero warmup=10 iterations=50 count=50 total_ns=293123 min_ns=4569 mean_ns=5862 median_ns=5330 p95_ns=8175 max_ns=15359 delta_above_flush_mean_ns=4503 delta_above_flush_median_ns=4799
+BENCH leg=1 op=finish warmup=10 iterations=50 count=50 total_ns=16669078 min_ns=323246 mean_ns=333381 median_ns=329718 p95_ns=351750 max_ns=378380 delta_above_flush_mean_ns=332022 delta_above_flush_median_ns=329187
+BENCH leg=1 op=reset warmup=10 iterations=50 count=50 total_ns=36074392 min_ns=592188 mean_ns=721487 median_ns=629409 p95_ns=958987 max_ns=3518481 delta_above_flush_mean_ns=720128 delta_above_flush_median_ns=628878
+BENCH leg=1 op=stopSending warmup=10 iterations=50 count=50 total_ns=49263837 min_ns=437152 mean_ns=985276 median_ns=807217 p95_ns=1599095 max_ns=1697573 delta_above_flush_mean_ns=983917 delta_above_flush_median_ns=806686
+BENCH leg=1 op=flush_data warmup=10 iterations=50 count=50 total_ns=31168636 min_ns=395213 mean_ns=623372 median_ns=762081 p95_ns=891719 max_ns=933057 delta_above_flush_mean_ns=622013 delta_above_flush_median_ns=761550
+BENCH leg=1 op=read_data warmup=10 iterations=50 count=50 total_ns=81296595 min_ns=1483296 mean_ns=1625931 median_ns=1551495 p95_ns=2032832 max_ns=2563663 delta_above_flush_mean_ns=1624572 delta_above_flush_median_ns=1550964
+BENCH leg=1 op=openStream warmup=10 iterations=50 count=50 total_ns=28005382 min_ns=443324 mean_ns=560107 median_ns=559005 p95_ns=664466 max_ns=677511 delta_above_flush_mean_ns=558748 delta_above_flush_median_ns=558474
+```
+
+Before, leg 3:
+
+```bash
+GIT_CONFIG_COUNT=3 \
+GIT_CONFIG_KEY_0="url.file:///tmp/pin-bare-base/crypto.git.insteadOf" \
+GIT_CONFIG_VALUE_0="https://github.com/scidonia/sc-crypto-lean.git" \
+GIT_CONFIG_KEY_1="url.file:///tmp/pin-bare-base/tls.git.insteadOf" \
+GIT_CONFIG_VALUE_1="https://github.com/scidonia/sc-tls-lean.git" \
+GIT_CONFIG_KEY_2="url.file:///tmp/pin-bare-base/leanin.git.insteadOf" \
+GIT_CONFIG_VALUE_2="https://github.com/scidonia/leanin.git" \
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 \
+flock /tmp/maren-heavy-build.lock nix develop --offline "path:/tmp/pin-before-base" -c bash -c \
+  'cd packages/quic-driver && bash bench/run.sh --legs=3'
+```
+
+- exit: `0`
+- output:
+
+```text
+BENCH_CONFIG legs=[3] warmup=50 iterations=300 sizes=[64, 512, 4096, 16384]
+BENCH leg=3 op=live_workload warmup=50 iterations=300 chunks=16 chunk_bytes=4096 payload_bytes=65536 datagrams_sent_delta=33 datagrams_received_delta=33 bytes_sent_delta=66599 bytes_received_delta=987 owner_turns_delta=33 hook_invocations_delta=33 events_hw_before=1 events_hw_after=2 events_hw_delta=1 packets_hw_before=1 packets_hw_after=1 packets_hw_delta=0 actions_hw_before=0 actions_hw_after=0 actions_hw_delta=0 datagrams_sent_per_turn=1.000 datagrams_received_per_turn=1.000 datagrams_total_per_turn=2.000 bytes_sent_per_datagram=2018.152 bytes_received_per_datagram=29.909 wire_bytes_per_turn=2048.061 account_app_write_conversion_bytes=65536 account_app_write_append_copy_bytes=65536 account_app_flush_compare_bytes=65536 account_app_flush_drop_bytes=0 account_wire_sent_bytes=66599 account_wire_received_bytes=987
+```
+
+After, leg 1:
+
+```bash
+GIT_CONFIG_COUNT=3 \
+GIT_CONFIG_KEY_0="url.file:///tmp/pin-0341-deps/sc-crypto-lean.git.insteadOf" \
+GIT_CONFIG_VALUE_0="https://github.com/scidonia/sc-crypto-lean.git" \
+GIT_CONFIG_KEY_1="url.file:///tmp/pin-0341-deps/tls.git.insteadOf" \
+GIT_CONFIG_VALUE_1="https://github.com/scidonia/sc-tls-lean.git" \
+GIT_CONFIG_KEY_2="url.file:///tmp/pin-0341-deps/leanin.git.insteadOf" \
+GIT_CONFIG_VALUE_2="https://github.com/scidonia/leanin.git" \
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 \
+flock /tmp/maren-heavy-build.lock nix develop --offline "path:$PWD" -c bash -c \
+  'cd packages/quic-driver && lake build quic-driver-bench && bash bench/run.sh --legs=1 --warmup=10 --iterations=50'
+```
+
+- exit: `0`
+- output:
+
+```text
+BENCH_CONFIG legs=[1] warmup=10 iterations=50 sizes=[64, 512, 4096, 16384]
+BENCH leg=1 op=flush_empty warmup=10 iterations=50 count=50 total_ns=43793 min_ns=421 mean_ns=875 median_ns=501 p95_ns=1964 max_ns=3386
+BENCH leg=1 op=read_zero warmup=10 iterations=50 count=50 total_ns=244572 min_ns=4359 mean_ns=4891 median_ns=4839 p95_ns=5290 max_ns=6933 delta_above_flush_mean_ns=4016 delta_above_flush_median_ns=4338
+BENCH leg=1 op=finish warmup=10 iterations=50 count=50 total_ns=15023748 min_ns=294441 mean_ns=300474 median_ns=299371 p95_ns=309770 max_ns=321934 delta_above_flush_mean_ns=299599 delta_above_flush_median_ns=298870
+BENCH leg=1 op=reset warmup=10 iterations=50 count=50 total_ns=29126426 min_ns=566028 mean_ns=582528 median_ns=581537 p95_ns=599482 max_ns=610393 delta_above_flush_mean_ns=581653 delta_above_flush_median_ns=581036
+BENCH leg=1 op=stopSending warmup=10 iterations=50 count=50 total_ns=45057657 min_ns=405692 mean_ns=901153 median_ns=748696 p95_ns=1450673 max_ns=1462516 delta_above_flush_mean_ns=900278 delta_above_flush_median_ns=748195
+BENCH leg=1 op=flush_data warmup=10 iterations=50 count=50 total_ns=27124024 min_ns=357360 mean_ns=542480 median_ns=380054 p95_ns=741412 max_ns=752182 delta_above_flush_mean_ns=541605 delta_above_flush_median_ns=379553
+BENCH leg=1 op=read_data warmup=10 iterations=50 count=50 total_ns=69354522 min_ns=1341025 mean_ns=1387090 median_ns=1389467 p95_ns=1416449 max_ns=1424743 delta_above_flush_mean_ns=1386215 delta_above_flush_median_ns=1388966
+BENCH leg=1 op=openStream warmup=10 iterations=50 count=50 total_ns=25956080 min_ns=404160 mean_ns=519121 median_ns=512697 p95_ns=639888 max_ns=642314 delta_above_flush_mean_ns=518246 delta_above_flush_median_ns=512196
+```
+
+After, leg 3:
+
+```bash
+GIT_CONFIG_COUNT=3 \
+GIT_CONFIG_KEY_0="url.file:///tmp/pin-0341-deps/sc-crypto-lean.git.insteadOf" \
+GIT_CONFIG_VALUE_0="https://github.com/scidonia/sc-crypto-lean.git" \
+GIT_CONFIG_KEY_1="url.file:///tmp/pin-0341-deps/tls.git.insteadOf" \
+GIT_CONFIG_VALUE_1="https://github.com/scidonia/sc-tls-lean.git" \
+GIT_CONFIG_KEY_2="url.file:///tmp/pin-0341-deps/leanin.git.insteadOf" \
+GIT_CONFIG_VALUE_2="https://github.com/scidonia/leanin.git" \
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 \
+flock /tmp/maren-heavy-build.lock nix develop --offline "path:$PWD" -c bash -c \
+  'cd packages/quic-driver && bash bench/run.sh --legs=3'
+```
+
+- exit: `0`
+- output:
+
+```text
+BENCH_CONFIG legs=[3] warmup=50 iterations=300 sizes=[64, 512, 4096, 16384]
+BENCH leg=3 op=live_workload warmup=50 iterations=300 chunks=16 chunk_bytes=4096 payload_bytes=65536 datagrams_sent_delta=33 datagrams_received_delta=33 bytes_sent_delta=66599 bytes_received_delta=987 owner_turns_delta=33 hook_invocations_delta=33 events_hw_before=1 events_hw_after=2 events_hw_delta=1 packets_hw_before=1 packets_hw_after=1 packets_hw_delta=0 actions_hw_before=0 actions_hw_after=0 actions_hw_delta=0 datagrams_sent_per_turn=1.000 datagrams_received_per_turn=1.000 datagrams_total_per_turn=2.000 bytes_sent_per_datagram=2018.152 bytes_received_per_datagram=29.909 wire_bytes_per_turn=2048.061 account_app_write_conversion_bytes=65536 account_app_write_append_copy_bytes=65536 account_app_flush_compare_bytes=65536 account_app_flush_drop_bytes=0 account_wire_sent_bytes=66599 account_wire_received_bytes=987
+```
+
+### Paired comparison
+
+| leg / row | before | after | delta |
+| --- | ---: | ---: | ---: |
+| leg 1 `read_data` median (ns) | 1,551,495 | 1,389,467 | -162,028 (-10.4%) |
+| leg 1 `read_zero` median (ns) | 5,330 | 4,839 | -491 |
+| leg 1 `flush_data` median (ns) | 762,081 | 380,054 | -382,027 |
+| leg 1 `flush_empty` median (ns) | 531 | 501 | -30 |
+| leg 1 `openStream` median (ns) | 559,005 | 512,697 | -46,308 |
+| leg 1 `stopSending` median (ns) | 807,217 | 748,696 | -58,521 |
+| leg 3 `datagrams_sent_delta` | 33 | 33 | 0 |
+| leg 3 `datagrams_received_delta` | 33 | 33 | 0 |
+| leg 3 `bytes_sent_delta` | 66,599 | 66,599 | 0 |
+| leg 3 `bytes_received_delta` | 987 | 987 | 0 |
+| leg 3 `owner_turns_delta` | 33 | 33 | 0 |
+| leg 3 `hook_invocations_delta` | 33 | 33 | 0 |
+| leg 3 `datagrams_received_per_turn` | 1.000 | 1.000 | 0.000 |
+| leg 3 `bytes_received_per_datagram` | 29.909 | 29.909 | 0.000 |
+
+Leg-1 mean/p95/min/max rows (ns), all observed leg-1 operations (the operations in the table
+above plus `finish` and `reset`):
+
+| operation | before mean | before p95 | before min | before max | after mean | after p95 | after min | after max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `flush_empty` | 1,359 | 4,128 | 400 | 5,731 | 875 | 1,964 | 421 | 3,386 |
+| `read_zero` | 5,862 | 8,175 | 4,569 | 15,359 | 4,891 | 5,290 | 4,359 | 6,933 |
+| `finish` | 333,381 | 351,750 | 323,246 | 378,380 | 300,474 | 309,770 | 294,441 | 321,934 |
+| `reset` | 721,487 | 958,987 | 592,188 | 3,518,481 | 582,528 | 599,482 | 566,028 | 610,393 |
+| `stopSending` | 985,276 | 1,599,095 | 437,152 | 1,697,573 | 901,153 | 1,450,673 | 405,692 | 1,462,516 |
+| `flush_data` | 623,372 | 891,719 | 395,213 | 933,057 | 542,480 | 741,412 | 357,360 | 752,182 |
+| `read_data` | 1,625,931 | 2,032,832 | 1,483,296 | 2,563,663 | 1,387,090 | 1,416,449 | 1,341,025 | 1,424,743 |
+| `openStream` | 560,107 | 664,466 | 443,324 | 677,511 | 519,121 | 639,888 | 404,160 | 642,314 |
+
+Other observed rows: the `total_ns` values are in the complete output above; leg 3 also
+reported `events_hw_before=1`, `events_hw_after=2`, `events_hw_delta=1`,
+`packets_hw_before=1`, `packets_hw_after=1`, `packets_hw_delta=0`, `actions_hw_before=0`,
+`actions_hw_after=0`, `actions_hw_delta=0`, `datagrams_sent_per_turn=1.000`,
+`datagrams_total_per_turn=2.000`, `bytes_sent_per_datagram=2018.152`,
+`wire_bytes_per_turn=2048.061`, `account_app_write_conversion_bytes=65536`,
+`account_app_write_append_copy_bytes=65536`, `account_app_flush_compare_bytes=65536`,
+`account_app_flush_drop_bytes=0`, `account_wire_sent_bytes=66599`, and
+`account_wire_received_bytes=987`, identical before and after.
+
+### Result and limits
+
+- Observed result (honest, no performance-improvement claim unless directly observed):
+  leg 1 `read_data` median is 1,551,495 ns before and 1,389,467 ns after, a -162,028 ns
+  (-10.4%) difference observed in this single same-host session under the shared lock; the
+  other leg-1 medians also moved downward in the same observation (`flush_empty` 531→501,
+  `read_zero` 5,330→4,839, `finish` 329,718→299,371, `reset` 629,409→581,537, `stopSending`
+  807,217→748,696, `flush_data` 762,081→380,054, `openStream` 559,005→512,697). The
+  `read_data` mean/p95/min/max were 1,625,931/2,032,832/1,483,296/2,563,663 ns before and
+  1,387,090/1,416,449/1,341,025/1,424,743 ns after. Leg 3 live counters were identical
+  before and after: 33 datagrams sent and received, 66,599 bytes sent, 987 bytes received,
+  33 owner turns, 33 hook invocations, 1.000 datagrams received per turn, 2.000 total
+  datagrams per turn, and 29.909 bytes received per datagram. These are observations from
+  this session, not a performance-improvement promise.
+- Limits: before and after are separate single-session invocations on the same host under
+  the shared lock, with the lock released between legs; leg 1 used `--warmup=10
+  --iterations=50` and leg 3 used the default `--warmup=50 --iterations=300`. Timings are
+  host- and load-dependent observations, not universal thresholds or performance promises.
+  The harness asserts byte/FIN/teardown invariants rather than latency thresholds. No
+  lane-scaling leg (`--legs=6`) ran. The before side was an isolated copy at `c0e1c74`
+  without a `.git` directory; the after side was the worktree at branch `wi/pin-0341` with
+  the driver/interop manifest and fixture pin changes present in the worktree at
+  measurement time. Offline dependency rewrites pointed at local bare repositories; no
+  network was used.
+- The harness was unchanged; no lane-scaling leg (`--legs=6`) ran; before and after readings
+  were taken in the same host/session under the shared lock, with the lock released between
+  legs. These timings are host- and load-dependent observations, not universal thresholds.
