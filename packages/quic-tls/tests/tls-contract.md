@@ -80,6 +80,7 @@ package with the adapter package present.
   `bash packages/quic-tls/tests/contract-package.sh` from the repository root.
 - **Boundary**: the `packages/quic-tls` Lake package directory, `lakefile.lean`,
   `lean-toolchain`, `lake-manifest.json`, the tracked fixture bundle
+  `packages/quic-tls/tests/fixtures/sc-tls-lean-v0.9.0.bundle`, the absent superseded bundle
   `packages/quic-tls/tests/fixtures/sc-tls-lean-v0.8.0.bundle`, and the fresh temporary tree
   boundary `cd packages/quic-tls && lake build && lake exe quic-tls-check`; no network service
   is reachable.
@@ -89,20 +90,25 @@ package with the adapter package present.
   exist; package `lean-toolchain` is byte-identical to root `lean-toolchain` and equals
   `leanprover/lean4:v4.35.0`; package `lakefile.lean` sets `fixedToolchain := true`, contains
   the exact lines `require quic from "../.."` and
-  `require «tls» from git "https://github.com/scidonia/sc-tls-lean.git" @ "v0.8.0"`, does not
+  `require «tls» from git "https://github.com/scidonia/sc-tls-lean.git" @ "v0.9.0"`, does not
   name `openssl` in `moreLinkObjs`, and sets `moreLinkArgs := #["-lssl", "-lcrypto"]` in the
   `lean_exe «quic-tls-check»` block; `lake-manifest.json` is nonempty JSON containing exactly one
   git package object whose `"name"` is `"tls"`, `"url"` is
-  `"https://github.com/scidonia/sc-tls-lean.git"`, `"inputRev"` is `"v0.8.0"`, and `"rev"` is
-  `"766d720d0cc55416b634772b192f807265c2e6c2"`, and exactly one path package `"quic"` with
-  `"dir": "../.."`; the fixture bundle exists and is non-empty; `git bundle verify` passes and
-  `git bundle list-heads`/fetch shows `refs/tags/v0.8.0` at annotated tag object
-  `471e4248adc01cf087fbc3f1b77166dfad7f882b` peeling to
-  `766d720d0cc55416b634772b192f807265c2e6c2`; a temporary local bare repository materialized
-  from the bundle has `refs/heads/main` at the pinned commit and `HEAD` symbolic to
-  `refs/heads/main`; a fresh temporary copy of the worktree bytes excludes `.git` and `.lake` at
-  every depth and is verified identical to the worktree files; under `GIT_CONFIG_COUNT=1`,
-  `GIT_CONFIG_KEY_0="url.file://<bare>.insteadOf"`,
+  `"https://github.com/scidonia/sc-tls-lean.git"`, `"inputRev"` is `"v0.9.0"`, and `"rev"` is
+  `"d6496a88f9a08288b9fb418a40144095175deb86"`, and exactly one path package `"quic"` with
+  `"dir": "../.."`; the fixture bundle exists and is non-empty, the explicit `-e` control
+  confirms the bundle-existence detector reports the present
+  `sc-tls-lean-v0.9.0.bundle`, and the superseded `sc-tls-lean-v0.8.0.bundle` is absent;
+  `git bundle verify` passes and `git bundle list-heads` lists the annotated tag object
+  `784ccd30a9c99d6d81b90dce89d148e4ee5d7503` at `refs/tags/v0.9.0` and
+  `d6496a88f9a08288b9fb418a40144095175deb86` at `refs/heads/main`, both refs are fetched into a
+  temporary local bare repository, `HEAD` is symbolic to `refs/heads/main`, `refs/tags/v0.9.0`
+  resolves to the annotated tag object `784ccd30a9c99d6d81b90dce89d148e4ee5d7503` and peels to
+  commit `d6496a88f9a08288b9fb418a40144095175deb86`, and `refs/heads/main` resolves to that
+  pinned commit; a fresh temporary copy of the worktree bytes excludes `.git` and `.lake` at
+  every depth, is verified identical to the worktree files, contains byte-identical copies of
+  the fixture bundle and `tests/contract-package.sh`, and contains no `.git` or `.lake` path;
+  under `GIT_CONFIG_COUNT=1`, `GIT_CONFIG_KEY_0="url.file://<bare>.insteadOf"`,
   `GIT_CONFIG_VALUE_0="https://github.com/scidonia/sc-tls-lean.git"`,
   `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_ALLOW_PROTOCOL=file`, and
   `GIT_TERMINAL_PROMPT=0`, the positive control

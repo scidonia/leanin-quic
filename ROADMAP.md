@@ -44,8 +44,8 @@ pinned `sc-crypto-ffi` v0.2.0) supplies a concrete `Quic.CryptoPrimitives` plus 
 (AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305), AES-ECB/ChaCha20 header-protection blocks and
 OS random bytes; AES-256-GCM is on the package raw surface only, while the core's
 `CryptoPrimitives` interface maps AES-128-GCM and ChaCha20-Poly1305. The LeanIn carrier (Q6,
-`packages/leanin-quic`) is delivered over LeanIn v0.30.0 (tag commit
-`6d07ef3f43296b257f7798846d05a051069c976c`): client and server carrier on owner-pinned UDP
+`packages/leanin-quic`) is delivered over LeanIn v0.34.1 (tag commit
+`8fd028ee28d00368e40c2fcfad1c31258f4ef099`): client and server carrier on owner-pinned UDP
 endpoints, destination-CID demux, opaque connection and stream handles, explicit clock timers,
 close, typed errors, deterministic fake handshake and crypto seams, and a loopback UDP check.
 The client carrier loop uses the LeanIn #283 owner-lane arms (`Runtime.selectOwner` over a
@@ -53,7 +53,7 @@ retained `Submitted.start` UDP receive, a submitted `Mpsc.awaitOwner` mailbox wa
 strict `Mpsc.attachOwner` route, and an absolute `SelectArm.deadline` arm) with one retained
 receive and no per-command stop-token cancellation, while the server carrier loop keeps its
 stop-token receive. The delivered TLS handshake adapter (`packages/quic-tls`, over pinned
-`sc-tls-lean` v0.8.0) supplies a concrete IO `QuicTls.Adapter`/`QuicTls.adapter` over
+`sc-tls-lean` v0.9.0) supplies a concrete IO `QuicTls.Adapter`/`QuicTls.adapter` over
 `Tls.Handshake.Session` with phase-tagged handshake events, per-direction traffic secrets, the
 opaque `quic_transport_parameters` (0x39) slot, ALPN, mapped alerts, verification failures and
 `KeyUpdate`, and pure `QuicTls.Config`, mapping and `processNativeEvents` projection into
@@ -165,13 +165,14 @@ ordinary data and transition functions. The risk is concentrated elsewhere:
    (`Runtime.selectOwner` over `Submitted.start` receive/mailbox and `SelectArm.deadline` arms)
    and the #284 optional `ConnectedStream.finish?`; LeanIn v0.29.0 (tag commit
    `494592a7937e45527a676d200f78b5e298e671c5`) includes them. The carrier is pinned to LeanIn
-   v0.30.0. Remaining LeanIn wants are packet metadata
+   v0.34.1. Remaining LeanIn wants are packet metadata
    for ECN/path validation (`#239`) and batching/throughput (`#178`, `#240`, awaiting measured
    use).
    `sc-crypto-lean` v0.2.0 ships the HKDF/AEAD/header-protection/random primitives in
-   `sc-crypto-ffi`. `sc-tls-lean` v0.8.0 ships the record-free TLS 1.3 handshake session as
-   `Tls.Handshake` with an independent OpenSSL peer contract (tag `v0.8.0`, rev
-   `766d720d0cc55416b634772b192f807265c2e6c2`), pinned by `packages/quic-tls`. `sc-http-lean`
+   `sc-crypto-ffi`. `sc-tls-lean` v0.9.0 ships the record-free TLS 1.3 handshake session as
+   `Tls.Handshake` with an independent OpenSSL peer contract (tag `v0.9.0`, annotated tag
+   object `784ccd30a9c99d6d81b90dce89d148e4ee5d7503`, commit
+   `d6496a88f9a08288b9fb418a40144095175deb86`), pinned by `packages/quic-tls`. `sc-http-lean`
    lacks HTTP/3 and QPACK. Section 5 separates what genuinely does not exist from what exists
    but needs a spike or a doc.
 1. **HTTP/3 is separate work.** QPACK's dynamic table and blocking unidirectional streams are a
@@ -439,7 +440,7 @@ LeanIn status and remaining wants:
    owner-lane composition contract is documented (parked receive + `sendTo` + timer/command
    wakeups on the owner lane, no new helper). LeanIn v0.28.1 introduced the #283 owner-lane arms
    surface used by the carrier client loop and driver client session, and LeanIn v0.29.0
-   includes it. The carrier is pinned to LeanIn v0.30.0; `scidonia/leanin#209` covered the
+   includes it. The carrier is pinned to LeanIn v0.34.1; `scidonia/leanin#209` covered the
    `PinnedConn` analogue.
 1. **Packet metadata (ECN and path validation).** `RecvFrom` and `sendTo` carry no ECN
    codepoint and no local destination address, so ACK_ECN/congestion feedback and connection
@@ -502,8 +503,9 @@ over `Tls.Handshake.Session` with pure configuration and event/error mapping and
 thin `Tls.Quic` convenience over the raw session could live in either repository later; it is
 not the primitive.
 
-Implementation status: `sc-tls-lean` v0.8.0 (tag `v0.8.0`, rev
-`766d720d0cc55416b634772b192f807265c2e6c2`) exports `Tls.Handshake` (`Phase`
+Implementation status: `sc-tls-lean` v0.9.0 (tag `v0.9.0`, annotated tag object
+`784ccd30a9c99d6d81b90dce89d148e4ee5d7503`, commit
+`d6496a88f9a08288b9fb418a40144095175deb86`) exports `Tls.Handshake` (`Phase`
 plaintext/early/handshake/application, `Role`, `Direction`, `CipherSuite`, `Secret`, `Complete`,
 `Event.output/secret/complete`, error taxonomy with `keyUpdate`, `Config` defaulting to the
 SHA-256 suites, `Session.new/feed/drive/drain/abort/free`) and an independent OpenSSL peer
@@ -748,7 +750,7 @@ PA's codec repair is delivered, and the connection engine is the only pure item 
 follow without the runtime adapters; it is now delivered.
 
 The crypto FFI adapter (`packages/quic-crypto`), LeanIn carrier (`packages/leanin-quic`), and TLS
-handshake adapter (`packages/quic-tls`, pinned to `sc-tls-lean` v0.8.0) are delivered with
+handshake adapter (`packages/quic-tls`, pinned to `sc-tls-lean` v0.9.0) are delivered with
 injectable fake handshake and crypto seams; the loopback connection driver is delivered as
 `packages/quic-driver` in Milestone 5, while HTTP/3 remains in `sc-http-lean`.
 
@@ -758,7 +760,7 @@ Milestone 3 delivered the pure connection engine. Milestone 4 adds the runtime p
 boundaries while keeping the `Quic` library FFI-free: the concrete crypto primitive adapter
 (`packages/quic-crypto`), the LeanIn UDP carrier (`packages/leanin-quic`), and the concrete TLS
 adapter (`packages/quic-tls`). Each is a separate Lake package under `packages/` pinning a
-published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.30.0; `sc-tls-lean` v0.8.0). All
+published sibling release (`sc-crypto-ffi` v0.2.0; LeanIn v0.34.1; `sc-tls-lean` v0.9.0). All
 three adapter packages are delivered; the loopback connection driver (`packages/quic-driver`) is
 delivered in Milestone 5 over them, and HTTP/3 stays in `sc-http-lean`.
 
@@ -785,8 +787,8 @@ delivered in Milestone 5 over them, and HTTP/3 stays in `sc-http-lean`.
   (`Quic.Connection.Engine.Retry`) over that AES-128-GCM Retry Integrity Tag primitive.
 
 - **CA — LeanIn UDP carrier (delivered).** `packages/leanin-quic` requires the root `quic`
-  package and pins LeanIn v0.30.0 (git `https://github.com/scidonia/leanin.git`, tag commit
-  `6d07ef3f43296b257f7798846d05a051069c976c`). The carrier, driver, and interop manifests
+  package and pins LeanIn v0.34.1 (git `https://github.com/scidonia/leanin.git`, tag commit
+  `8fd028ee28d00368e40c2fcfad1c31258f4ef099`). The carrier, driver, and interop manifests
   carry the inherited `«leanin-core»` path entry at `.lake/packages/leanin/leanin-core` with no
   explicit `leanin-core` require. Its `LeaninQuic` package runs the pure connection
   engine over `Udp.PinnedClient` on one owner lane with explicit `Runtime.Clock` timers,
@@ -804,8 +806,9 @@ delivered in Milestone 5 over them, and HTTP/3 stays in `sc-http-lean`.
   `lakefile.lean` remain free of LeanIn and FFI imports.
 
 - **TA — TLS adapter (delivered).** `packages/quic-tls` requires the root `quic` package from
-  `../..` and pins `sc-tls-lean` v0.8.0 (git `https://github.com/scidonia/sc-tls-lean.git`,
-  manifest rev `766d720d0cc55416b634772b192f807265c2e6c2`). Its public `QuicTls` library
+  `../..` and pins `sc-tls-lean` v0.9.0 (git `https://github.com/scidonia/sc-tls-lean.git`,
+  annotated tag object `784ccd30a9c99d6d81b90dce89d148e4ee5d7503`, manifest rev
+  `d6496a88f9a08288b9fb418a40144095175deb86`). Its public `QuicTls` library
   exposes `QuicTls.Config`, `handshakeConfig`, `checkOfferedCipherSuites`, `toNativeConfig`,
   `Error` with `toTlsError`/`toHandshakeError`/`closeCode`, the phase, direction, suite, event
   and error mappings, and `processNativeEvents`; `QuicTls.Adapter` and `QuicTls.adapter`
@@ -843,8 +846,11 @@ against an independent QUIC peer.
 - **E2E — Loopback connection driver (delivered, package `packages/quic-driver`).** The
   package requires the root `quic` core and the three delivered adapter packages by path
   (`../quic-crypto`, `../leanin-quic`, `../quic-tls`) and pins `sc-crypto-ffi` v0.2.0, LeanIn
-  v0.30.0, and `sc-tls-lean` v0.8.0 in its manifest, with three tracked offline dependency
-  fixture bundles (the LeanIn bundle is `leanin-v0.30.0.bundle`). Its `QuicDriver` library
+  v0.34.1, and `sc-tls-lean` v0.9.0 in its manifest, with three tracked offline dependency
+  fixture bundles (the LeanIn bundle is `leanin-v0.34.1.bundle` and the `sc-tls-lean` bundle
+  is `sc-tls-lean-v0.9.0.bundle`, with the superseded `leanin-v0.30.0.bundle`,
+  `leanin-v0.29.0.bundle`, `leanin-v0.28.1.bundle`, `leanin-v0.27.0.bundle`, and
+  `sc-tls-lean-v0.8.0.bundle` absent). Its `QuicDriver` library
   exposes typed `DriverError` (including
   `wrongLane`, `turnReentrant`, `ownerWakeUnavailable`, and `ownerWakeRefused`),
   `TlsCredentials`, `ClientConfig`, `ServerConfig` (with deterministic
@@ -908,8 +914,8 @@ against an independent QUIC peer.
   remain FFI-free and green.
 - **IX — Independent OpenSSL QUIC peer interop (delivered, package `packages/quic-interop`).**
   The package requires the root `quic` package and `packages/quic-driver` by path (`../..`,
-  `../quic-driver`), inherits the driver's pinned `sc-crypto-ffi` v0.2.0, LeanIn v0.30.0, and
-  `sc-tls-lean` v0.8.0 manifest pins, and carries no separate `PKG1`/`FFI1` scripts or offline
+  `../quic-driver`), inherits the driver's pinned `sc-crypto-ffi` v0.2.0, LeanIn v0.34.1, and
+  `sc-tls-lean` v0.9.0 manifest pins, and carries no separate `PKG1`/`FFI1` scripts or offline
   dependency fixture bundles. Its `quic-interop-server` executable (`-lssl -lcrypto -luv`)
   drives the delivered `QuicDriver.Server.start` with `QuicCrypto.primitives`, real
   `QuicTls.adapter`, live `LeanIn.Runtime.Clock.live`, ALPN `h3`, and environment-configured
@@ -1076,11 +1082,11 @@ client loop, and the ST write-view `close` mapping is replaced by `finish?`/`wri
 while `close` is local release with no wire frame. The carrier server loop remains on its
 stop-token receive; the driver server loop keeps its controlled stop-token idle receive when
 no owner-lane cancellation arms are pending and, with CT, uses the owner-lane arm set for
-parked read/open cancellation arms. All three manifests pin LeanIn `v0.30.0` at rev
-`6d07ef3f43296b257f7798846d05a051069c976c` and carry the inherited `«leanin-core»` path entry
+parked read/open cancellation arms. All three manifests pin LeanIn `v0.34.1` at rev
+`8fd028ee28d00368e40c2fcfad1c31258f4ef099` and carry the inherited `«leanin-core»` path entry
 at `.lake/packages/leanin/leanin-core` with no explicit `leanin-core` require; fresh offline
 provisioning runs `lake build` and never `lake update`, which would regenerate the
-cross-package path. The LeanIn pin is `v0.30.0`.
+cross-package path. The LeanIn pin is `v0.34.1`.
 
 ## Milestone 7 — fast path for H3 adoption
 
@@ -1431,6 +1437,42 @@ a +47,200 ns (+3.3%) difference within host/load noise, and identical leg 3 live
 counters (33 datagrams, 987 bytes, 33 turns); the complete commands, output, and limits are in
 `packages/quic-driver/bench/REPORT.md`, and the observation is not a performance-improvement
 claim.
+
+Status (PIN delivered): LeanIn is pinned to v0.34.1 (tag commit
+`8fd028ee28d00368e40c2fcfad1c31258f4ef099`) across the carrier `lakefile.lean` and the
+materialized `lake-manifest.json` files of `leanin-quic`, `quic-driver`, and `quic-interop`,
+and `sc-tls-lean` is pinned to v0.9.0 (annotated tag object
+`784ccd30a9c99d6d81b90dce89d148e4ee5d7503`, commit
+`d6496a88f9a08288b9fb418a40144095175deb86`) across the `quic-tls` `lakefile.lean` and the
+materialized `lake-manifest.json` files of `quic-tls`, `quic-driver`, and `quic-interop`,
+with no explicit `leanin-core` require, no `lake update`, and no API adoption. The offline
+fixture bundles `packages/quic-driver/tests/fixtures/leanin-v0.34.1.bundle`,
+`packages/quic-driver/tests/fixtures/sc-tls-lean-v0.9.0.bundle`, and
+`packages/quic-tls/tests/fixtures/sc-tls-lean-v0.9.0.bundle` replace the superseded
+`leanin-v0.30.0.bundle` and per-package `sc-tls-lean-v0.8.0.bundle` files, which are absent
+alongside `leanin-v0.29.0.bundle`, `leanin-v0.28.1.bundle`, and `leanin-v0.27.0.bundle`; the
+pin/boundary contracts verify the new tags, annotated tag object, peel commits, `leanin-core`
+tree, absence controls with same-run positive `-e` controls, and materialized dependency
+HEADs. The full root and package gate, all eight package contract scripts, and interop
+contract scenarios IX1–IX4 and IX6 are green with counts root 249 groups/8124 cases,
+`packages/quic-crypto` 26 groups/457 cases, `packages/leanin-quic` 84 groups/1598 cases
+(`c1-package-pin` 23, `c1-pure-core-boundary` 5), `packages/quic-tls` 310 pure cases in 17
+groups plus 12 peer-exchange groups (34 cases), `packages/quic-driver` 31 groups/279 cases,
+and interop 47/47 bytes. Interop contract scenario IX5 remains a pre-existing failure at
+base `c0e1c74`: `ROADMAP.md` carries two byte-identical historical milestone gate entries
+and IX5 asserts exactly one, so IX5 fails on both the base and pin trees; it is not a pin
+regression. Before/after
+receive-path measurements under the unchanged driver bench harness on the same host and
+session (`guanyin`, Linux 6.18.68 `x86_64`, 32 logical CPUs, same session 2026-12-26 under
+the shared heavy-build lock) give leg 1 `read_data` median 1,551,495 ns before
+(base `c0e1c74`, LeanIn v0.30.0) and 1,389,467 ns after (LeanIn v0.34.1), a -162,028 ns
+(-10.4%) difference observed in this single same-host session, with host/load caveats and
+no performance-improvement promise, and leg 3 live received counters identical before and
+after (33 datagrams sent and received, 66,599 bytes sent, 987 bytes received, 33 owner
+turns, 33 hook invocations, 1.000 datagrams received per turn, 2.000 total datagrams per
+turn, 29.909 bytes received per datagram); the complete commands, output, and limits are
+in `packages/quic-driver/bench/REPORT.md`, and the observation is not a
+performance-improvement claim.
 
 ```json
 {

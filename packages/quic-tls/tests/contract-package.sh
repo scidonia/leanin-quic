@@ -7,11 +7,13 @@ cd "$root"
 
 pkg="packages/quic-tls"
 manifest="$pkg/lake-manifest.json"
-bundle_rel="packages/quic-tls/tests/fixtures/sc-tls-lean-v0.8.0.bundle"
+bundle_rel="packages/quic-tls/tests/fixtures/sc-tls-lean-v0.9.0.bundle"
 abs_bundle="$root/$bundle_rel"
+old_bundle_rel="packages/quic-tls/tests/fixtures/sc-tls-lean-v0.8.0.bundle"
+abs_old_bundle="$root/$old_bundle_rel"
 script_rel="packages/quic-tls/tests/contract-package.sh"
-pinned_rev="766d720d0cc55416b634772b192f807265c2e6c2"
-tag_object="471e4248adc01cf087fbc3f1b77166dfad7f882b"
+pinned_rev="d6496a88f9a08288b9fb418a40144095175deb86"
+tag_object="784ccd30a9c99d6d81b90dce89d148e4ee5d7503"
 
 fail() {
   printf 'FAIL PKG1: %s\n' "$*" >&2
@@ -42,9 +44,9 @@ grep -Eq '^[[:space:]]*fixedToolchain[[:space:]]*:=[[:space:]]*true[[:space:]]*$
 grep -Fxq 'require quic from "../.."' "$pkg/lakefile.lean" ||
   fail 'packages/quic-tls/lakefile.lean does not contain the line require quic from "../.."'
 
-grep -Fxq 'require «tls» from git "https://github.com/scidonia/sc-tls-lean.git" @ "v0.8.0"' \
+grep -Fxq 'require «tls» from git "https://github.com/scidonia/sc-tls-lean.git" @ "v0.9.0"' \
   "$pkg/lakefile.lean" ||
-  fail 'packages/quic-tls/lakefile.lean does not contain the exact «tls» v0.8.0 git require'
+  fail 'packages/quic-tls/lakefile.lean does not contain the exact «tls» v0.9.0 git require'
 
 if grep -E 'moreLinkObjs' "$pkg/lakefile.lean" | grep -qi 'openssl'; then
   fail "packages/quic-tls/lakefile.lean names openssl in moreLinkObjs"
@@ -89,8 +91,8 @@ entry = matches[0]
 expected = {
     "type": "git",
     "url": "https://github.com/scidonia/sc-tls-lean.git",
-    "inputRev": "v0.8.0",
-    "rev": "766d720d0cc55416b634772b192f807265c2e6c2",
+    "inputRev": "v0.9.0",
+    "rev": "d6496a88f9a08288b9fb418a40144095175deb86",
 }
 for key, value in expected.items():
     if entry.get(key) != value:
@@ -115,6 +117,10 @@ if quic_entry.get("type") != "path" or quic_entry.get("dir") != "../..":
 PY
 
 [[ -s "$abs_bundle" ]] || fail "fixture bundle $bundle_rel is missing or empty"
+[[ -e "$abs_bundle" ]] ||
+  fail "control failed: bundle existence detector did not report $bundle_rel"
+[[ ! -e "$abs_old_bundle" ]] ||
+  fail "superseded fixture bundle $old_bundle_rel is still present"
 
 workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
@@ -128,25 +134,25 @@ git -C "$bare" bundle verify "$abs_bundle" >/dev/null 2>&1 ||
 bundle_heads="$(git -C "$bare" bundle list-heads "$abs_bundle")" ||
   fail "git bundle list-heads failed for $bundle_rel"
 printf '%s\n' "$bundle_heads" |
-  grep -Fxq "$tag_object refs/tags/v0.8.0" ||
-  fail "bundle does not list annotated tag object $tag_object at refs/tags/v0.8.0"
+  grep -Fxq "$tag_object refs/tags/v0.9.0" ||
+  fail "bundle does not list annotated tag object $tag_object at refs/tags/v0.9.0"
 printf '%s\n' "$bundle_heads" |
   grep -Fxq "$pinned_rev refs/heads/main" ||
   fail "bundle does not list refs/heads/main at $pinned_rev"
 git -C "$bare" fetch "$abs_bundle" \
-  refs/tags/v0.8.0:refs/tags/v0.8.0 \
+  refs/tags/v0.9.0:refs/tags/v0.9.0 \
   refs/heads/main:refs/heads/main >/dev/null 2>&1 ||
-  fail "could not fetch refs/tags/v0.8.0 and refs/heads/main from $bundle_rel into the temporary bare repository"
+  fail "could not fetch refs/tags/v0.9.0 and refs/heads/main from $bundle_rel into the temporary bare repository"
 git -C "$bare" symbolic-ref HEAD refs/heads/main ||
   fail "could not point HEAD at refs/heads/main in the temporary bare repository"
-observed_tag_object="$(git -C "$bare" rev-parse refs/tags/v0.8.0)" ||
-  fail "could not read refs/tags/v0.8.0 in the temporary bare repository"
+observed_tag_object="$(git -C "$bare" rev-parse refs/tags/v0.9.0)" ||
+  fail "could not read refs/tags/v0.9.0 in the temporary bare repository"
 [[ "$observed_tag_object" == "$tag_object" ]] ||
-  fail "bundle tag v0.8.0 object is $observed_tag_object, expected $tag_object"
-tag_commit="$(git -C "$bare" rev-parse 'refs/tags/v0.8.0^{commit}')" ||
-  fail "could not peel refs/tags/v0.8.0 in the temporary bare repository"
+  fail "bundle tag v0.9.0 object is $observed_tag_object, expected $tag_object"
+tag_commit="$(git -C "$bare" rev-parse 'refs/tags/v0.9.0^{commit}')" ||
+  fail "could not peel refs/tags/v0.9.0 in the temporary bare repository"
 [[ "$tag_commit" == "$pinned_rev" ]] ||
-  fail "bundle tag v0.8.0 peels to $tag_commit, expected $pinned_rev"
+  fail "bundle tag v0.9.0 peels to $tag_commit, expected $pinned_rev"
 main_rev="$(git -C "$bare" rev-parse refs/heads/main)" ||
   fail "could not read refs/heads/main in the temporary bare repository"
 [[ "$main_rev" == "$pinned_rev" ]] ||

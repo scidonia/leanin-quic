@@ -69,15 +69,15 @@ git_expected = {
     "tls": {
         "url": "https://github.com/scidonia/sc-tls-lean.git",
         "subDir": None,
-        "inputRev": "v0.8.0",
-        "rev": "766d720d0cc55416b634772b192f807265c2e6c2",
+        "inputRev": "v0.9.0",
+        "rev": "d6496a88f9a08288b9fb418a40144095175deb86",
         "inherited": True,
     },
     "leanin": {
         "url": "https://github.com/scidonia/leanin.git",
         "subDir": None,
-        "inputRev": "v0.30.0",
-        "rev": "6d07ef3f43296b257f7798846d05a051069c976c",
+        "inputRev": "v0.34.1",
+        "rev": "8fd028ee28d00368e40c2fcfad1c31258f4ef099",
         "inherited": True,
     },
 }
@@ -161,15 +161,15 @@ git_expected = {
     "tls": {
         "url": "https://github.com/scidonia/sc-tls-lean.git",
         "subDir": None,
-        "inputRev": "v0.8.0",
-        "rev": "766d720d0cc55416b634772b192f807265c2e6c2",
+        "inputRev": "v0.9.0",
+        "rev": "d6496a88f9a08288b9fb418a40144095175deb86",
         "inherited": True,
     },
     "leanin": {
         "url": "https://github.com/scidonia/leanin.git",
         "subDir": None,
-        "inputRev": "v0.30.0",
-        "rev": "6d07ef3f43296b257f7798846d05a051069c976c",
+        "inputRev": "v0.34.1",
+        "rev": "8fd028ee28d00368e40c2fcfad1c31258f4ef099",
         "inherited": True,
     },
 }
@@ -248,16 +248,24 @@ fi
 
 for bundle in \
   "$fixtures/sc-crypto-lean-v0.2.0.bundle" \
-  "$fixtures/sc-tls-lean-v0.8.0.bundle" \
-  "$fixtures/leanin-v0.30.0.bundle"; do
+  "$fixtures/sc-tls-lean-v0.9.0.bundle" \
+  "$fixtures/leanin-v0.34.1.bundle"; do
   [[ -s "$bundle" ]] || fail "fixture bundle $bundle is missing or empty"
 done
+[[ -e "$fixtures/leanin-v0.34.1.bundle" ]] ||
+  fail "control failed: bundle existence detector did not report $fixtures/leanin-v0.34.1.bundle"
+[[ -e "$fixtures/sc-tls-lean-v0.9.0.bundle" ]] ||
+  fail "control failed: bundle existence detector did not report $fixtures/sc-tls-lean-v0.9.0.bundle"
 [[ ! -e "$fixtures/leanin-v0.29.0.bundle" ]] ||
   fail "superseded fixture bundle $fixtures/leanin-v0.29.0.bundle is still present"
 [[ ! -e "$fixtures/leanin-v0.28.1.bundle" ]] ||
   fail "superseded fixture bundle $fixtures/leanin-v0.28.1.bundle is still present"
 [[ ! -e "$fixtures/leanin-v0.27.0.bundle" ]] ||
   fail "older superseded fixture bundle $fixtures/leanin-v0.27.0.bundle is still present"
+[[ ! -e "$fixtures/leanin-v0.30.0.bundle" ]] ||
+  fail "superseded fixture bundle $fixtures/leanin-v0.30.0.bundle is still present"
+[[ ! -e "$fixtures/sc-tls-lean-v0.8.0.bundle" ]] ||
+  fail "superseded fixture bundle $fixtures/sc-tls-lean-v0.8.0.bundle is still present"
 command -v git >/dev/null 2>&1 || fail "git is required to prepare the offline fixture repositories"
 
 workdir="$(mktemp -d)"
@@ -297,12 +305,64 @@ prepare_bare() {
     fail "temporary bare repository $bare refs/heads/main is $main_rev, expected $pinned"
 }
 
+prepare_bare_tls() {
+  local bare="$1"
+  local bundle="$2"
+  local tag="$3"
+  local tag_object="$4"
+  local pinned="$5"
+  git init --bare "$bare" >/dev/null 2>&1 ||
+    fail "could not create temporary bare repository $bare"
+  git -C "$bare" bundle verify "$bundle" >/dev/null 2>&1 ||
+    fail "git bundle verify failed for $bundle"
+  local heads
+  heads="$(git -C "$bare" bundle list-heads "$bundle")" ||
+    fail "git bundle list-heads failed for $bundle"
+  printf '%s\n' "$heads" | grep -Fxq "${tag_object} refs/tags/${tag}" ||
+    fail "bundle $bundle does not list ${tag_object} refs/tags/${tag}"
+  printf '%s\n' "$heads" | grep -Fxq "${pinned} refs/heads/main" ||
+    fail "bundle $bundle does not list ${pinned} refs/heads/main"
+  git -C "$bare" fetch "$bundle" "refs/tags/${tag}:refs/tags/${tag}" \
+    "refs/heads/main:refs/heads/main" >/dev/null 2>&1 ||
+    fail "could not fetch refs/tags/${tag} and refs/heads/main from $bundle into $bare"
+  git -C "$bare" symbolic-ref HEAD refs/heads/main ||
+    fail "could not point HEAD at refs/heads/main in $bare"
+  local tag_type
+  tag_type="$(git -C "$bare" cat-file -t "refs/tags/${tag}")" ||
+    fail "could not read object type of refs/tags/${tag} in $bare"
+  [[ "$tag_type" == "tag" ]] ||
+    fail "bundle $bundle tag ${tag} object type is $tag_type, expected tag"
+  local tag_object_rev
+  tag_object_rev="$(git -C "$bare" rev-parse "refs/tags/${tag}")" ||
+    fail "could not resolve refs/tags/${tag} in $bare"
+  [[ "$tag_object_rev" == "$tag_object" ]] ||
+    fail "bundle $bundle tag ${tag} resolves to $tag_object_rev, expected $tag_object"
+  local tag_commit
+  tag_commit="$(git -C "$bare" rev-parse "refs/tags/${tag}^{commit}")" ||
+    fail "could not peel refs/tags/${tag} in $bare"
+  [[ "$tag_commit" == "$pinned" ]] ||
+    fail "bundle $bundle tag ${tag} peels to $tag_commit, expected $pinned"
+  local main_rev
+  main_rev="$(git -C "$bare" rev-parse refs/heads/main)" ||
+    fail "could not read refs/heads/main in $bare"
+  [[ "$main_rev" == "$pinned" ]] ||
+    fail "temporary bare repository $bare refs/heads/main is $main_rev, expected $pinned"
+}
+
 prepare_bare "$bare_crypto" "$root/$fixtures/sc-crypto-lean-v0.2.0.bundle" "v0.2.0" \
   "8541e02454cc9202f4bc681607d2ef726efc6662"
-prepare_bare "$bare_tls" "$root/$fixtures/sc-tls-lean-v0.8.0.bundle" "v0.8.0" \
-  "766d720d0cc55416b634772b192f807265c2e6c2"
-prepare_bare "$bare_leanin" "$root/$fixtures/leanin-v0.30.0.bundle" "v0.30.0" \
-  "6d07ef3f43296b257f7798846d05a051069c976c"
+prepare_bare_tls "$bare_tls" "$root/$fixtures/sc-tls-lean-v0.9.0.bundle" "v0.9.0" \
+  "784ccd30a9c99d6d81b90dce89d148e4ee5d7503" \
+  "d6496a88f9a08288b9fb418a40144095175deb86"
+prepare_bare "$bare_leanin" "$root/$fixtures/leanin-v0.34.1.bundle" "v0.34.1" \
+  "8fd028ee28d00368e40c2fcfad1c31258f4ef099"
+git -C "$bare_leanin" bundle list-heads "$root/$fixtures/leanin-v0.34.1.bundle" |
+  grep -Fxq "8fd028ee28d00368e40c2fcfad1c31258f4ef099 refs/tags/v0.34.1" ||
+  fail "bundle $fixtures/leanin-v0.34.1.bundle does not bind 8fd028ee28d00368e40c2fcfad1c31258f4ef099 to refs/tags/v0.34.1"
+leanin_tag_type="$(git -C "$bare_leanin" cat-file -t refs/tags/v0.34.1)" ||
+  fail "could not read object type of refs/tags/v0.34.1 in $bare_leanin"
+[[ "$leanin_tag_type" == "commit" ]] ||
+  fail "bundle $fixtures/leanin-v0.34.1.bundle tag v0.34.1 object type is $leanin_tag_type, expected commit"
 
 git_env=(
   env

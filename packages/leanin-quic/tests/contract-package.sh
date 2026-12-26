@@ -7,11 +7,12 @@ cd "$root"
 
 pkg="packages/leanin-quic"
 manifest="$pkg/lake-manifest.json"
-fixture_bundle="packages/quic-driver/tests/fixtures/leanin-v0.30.0.bundle"
+fixture_bundle="packages/quic-driver/tests/fixtures/leanin-v0.34.1.bundle"
 removed_bundle="packages/quic-driver/tests/fixtures/leanin-v0.29.0.bundle"
 old_bundle="packages/quic-driver/tests/fixtures/leanin-v0.28.1.bundle"
 older_bundle="packages/quic-driver/tests/fixtures/leanin-v0.27.0.bundle"
-pinned_rev="6d07ef3f43296b257f7798846d05a051069c976c"
+superseded_bundle="packages/quic-driver/tests/fixtures/leanin-v0.30.0.bundle"
+pinned_rev="8fd028ee28d00368e40c2fcfad1c31258f4ef099"
 workdir=""
 
 cleanup() {
@@ -73,8 +74,8 @@ has_trimmed_line "$pkg/lakefile.lean" 'precompileImports := true' ||
   fail "packages/leanin-quic/lakefile.lean does not set precompileImports := true"
 has_trimmed_line "$pkg/lakefile.lean" 'require quic from "../.."' ||
   fail "packages/leanin-quic/lakefile.lean does not contain require quic from \"../..\""
-has_trimmed_line "$pkg/lakefile.lean" 'require leanin from git "https://github.com/scidonia/leanin.git" @ "v0.30.0"' ||
-  fail "packages/leanin-quic/lakefile.lean does not pin leanin v0.30.0"
+has_trimmed_line "$pkg/lakefile.lean" 'require leanin from git "https://github.com/scidonia/leanin.git" @ "v0.34.1"' ||
+  fail "packages/leanin-quic/lakefile.lean does not pin leanin v0.34.1"
 if grep -Eq '^[[:space:]]*require[[:space:]]+«leanin-core»|^[[:space:]]*require[[:space:]]+leanin-core([[:space:]]|$)' "$pkg/lakefile.lean"; then
   fail "packages/leanin-quic/lakefile.lean must not add an explicit require «leanin-core»"
 fi
@@ -175,7 +176,7 @@ if git_entry.get("name") != "leanin":
 expected_git = {
     "url": "https://github.com/scidonia/leanin.git",
     "subDir": None,
-    "inputRev": "v0.30.0",
+    "inputRev": "v0.34.1",
     "rev": pinned_rev,
     "inherited": False,
 }
@@ -193,6 +194,8 @@ PY
   fail "superseded fixture bundle $old_bundle is still present"
 [[ ! -e "$older_bundle" ]] ||
   fail "older superseded fixture bundle $older_bundle is still present"
+[[ ! -e "$superseded_bundle" ]] ||
+  fail "superseded fixture bundle $superseded_bundle is still present"
 command -v git >/dev/null 2>&1 || fail "git is required to prepare the offline leanin fixture repository"
 
 workdir="$(mktemp -d)"
@@ -203,22 +206,22 @@ git -C "$bare_leanin" bundle verify "$root/$fixture_bundle" >/dev/null 2>&1 ||
   fail "git bundle verify failed for $fixture_bundle"
 heads="$(git -C "$bare_leanin" bundle list-heads "$root/$fixture_bundle")" ||
   fail "git bundle list-heads failed for $fixture_bundle"
-printf '%s\n' "$heads" | grep -Eq ' refs/tags/v0\.30\.0$' ||
-  fail "bundle $fixture_bundle does not list refs/tags/v0.30.0"
-git -C "$bare_leanin" fetch "$root/$fixture_bundle" "refs/tags/v0.30.0:refs/tags/v0.30.0" >/dev/null 2>&1 ||
-  fail "could not fetch refs/tags/v0.30.0 from $fixture_bundle into $bare_leanin"
+printf '%s\n' "$heads" | grep -Eq ' refs/tags/v0\.34\.1$' ||
+  fail "bundle $fixture_bundle does not list refs/tags/v0.34.1"
+git -C "$bare_leanin" fetch "$root/$fixture_bundle" "refs/tags/v0.34.1:refs/tags/v0.34.1" >/dev/null 2>&1 ||
+  fail "could not fetch refs/tags/v0.34.1 from $fixture_bundle into $bare_leanin"
 git -C "$bare_leanin" update-ref refs/heads/main "$pinned_rev" ||
   fail "could not set refs/heads/main to $pinned_rev in $bare_leanin"
 git -C "$bare_leanin" symbolic-ref HEAD refs/heads/main ||
   fail "could not point HEAD at refs/heads/main in $bare_leanin"
-tag_commit="$(git -C "$bare_leanin" rev-parse "refs/tags/v0.30.0^{commit}")" ||
-  fail "could not peel refs/tags/v0.30.0 in $bare_leanin"
+tag_commit="$(git -C "$bare_leanin" rev-parse "refs/tags/v0.34.1^{commit}")" ||
+  fail "could not peel refs/tags/v0.34.1 in $bare_leanin"
 [[ "$tag_commit" == "$pinned_rev" ]] ||
-  fail "bundle $fixture_bundle tag v0.30.0 peels to $tag_commit, expected $pinned_rev"
-git -C "$bare_leanin" ls-tree -d --name-only "refs/tags/v0.30.0^{tree}" |
+  fail "bundle $fixture_bundle tag v0.34.1 peels to $tag_commit, expected $pinned_rev"
+git -C "$bare_leanin" ls-tree -d --name-only "refs/tags/v0.34.1^{tree}" |
   grep -Fxq 'leanin-core' ||
   fail "bundle $fixture_bundle tree does not contain the leanin-core package directory"
-git -C "$bare_leanin" cat-file -e "refs/tags/v0.30.0:leanin-core/lakefile.lean" 2>/dev/null ||
+git -C "$bare_leanin" cat-file -e "refs/tags/v0.34.1:leanin-core/lakefile.lean" 2>/dev/null ||
   fail "bundle $fixture_bundle tree does not contain leanin-core/lakefile.lean"
 
 build_env=(

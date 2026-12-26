@@ -31,13 +31,13 @@ which of the two ran.
   pinned manifest, offline fixture bundle, fresh package build and check) and
   `bash packages/quic-crypto/tests/contract-root-ffi-free.sh` (FFI1: required root paths and
   approved-path drift checks, and root paths free of FFI imports or `@[extern]`).
-- The LeanIn carrier is a separate package, `packages/leanin-quic` (LeanIn v0.30.0 pinned,
-  tag commit `6d07ef3f43296b257f7798846d05a051069c976c`). Build and check it with
+- The LeanIn carrier is a separate package, `packages/leanin-quic` (LeanIn v0.34.1 pinned,
+  tag commit `8fd028ee28d00368e40c2fcfad1c31258f4ef099`). Build and check it with
   `nix develop "path:$PWD" -c bash -c 'cd packages/leanin-quic && lake build && lake exe leanin-quic-check'`;
   the package builds `LeaninQuic` and the executable covers deterministic fake handshake and
   crypto seams plus a loopback UDP exchange (1598 cases, including `c1-package-pin` 23,
   `c1-pure-core-boundary` 5, and `slice1-client-arms` 18). The carrier, driver, and interop
-  manifests pin `leanin` at v0.30.0 and carry the inherited `«leanin-core»` path entry at
+  manifests pin `leanin` at v0.34.1 and carry the inherited `«leanin-core»` path entry at
   `.lake/packages/leanin/leanin-core`; no package adds an explicit `leanin-core` require. The
   client carrier loop parks in
   `Runtime.selectOwner` over a retained `Submitted.start` UDP receive (`recvFromWith?` with
@@ -47,8 +47,9 @@ which of the two ran.
   per-command stop-token cancellation or `.busy`, while the server carrier loop keeps its
   stop-token receive.
 - `packages/quic-tls` is a separate Lake package that requires the root `quic` package and
-  pins `sc-tls-lean` v0.8.0 (git `https://github.com/scidonia/sc-tls-lean.git`, manifest rev
-  `766d720d0cc55416b634772b192f807265c2e6c2`): build and check it with
+  pins `sc-tls-lean` v0.9.0 (git `https://github.com/scidonia/sc-tls-lean.git`, annotated tag
+  object `784ccd30a9c99d6d81b90dce89d148e4ee5d7503`, manifest rev
+  `d6496a88f9a08288b9fb418a40144095175deb86`): build and check it with
   `nix develop "path:$PWD" -c bash -c 'cd packages/quic-tls && lake build && lake exe quic-tls-check'`
   (310 pure cases in 17 groups, followed by 12 independent-peer groups run through
   `tests/peer-exchange.sh` against an OpenSSL QUIC-TLS C peer over loopback with credentials
@@ -66,10 +67,12 @@ which of the two ran.
   `@[extern]`, with root `lake build` and `quic-check` green).
 - `packages/quic-driver` is a separate Lake package that requires the root `quic` package and
   the three adapter packages by path (`../quic-crypto`, `../leanin-quic`, `../quic-tls`) and
-  pins `sc-crypto-ffi` v0.2.0, LeanIn v0.30.0, and `sc-tls-lean` v0.8.0 in its manifest, with
+  pins `sc-crypto-ffi` v0.2.0, LeanIn v0.34.1, and `sc-tls-lean` v0.9.0 in its manifest, with
   three tracked offline dependency fixture bundles under `tests/fixtures/` (the LeanIn bundle
-  is `leanin-v0.30.0.bundle`, with the superseded `leanin-v0.29.0.bundle`,
-  `leanin-v0.28.1.bundle`, and `leanin-v0.27.0.bundle` absent): build and check it
+  is `leanin-v0.34.1.bundle` and the `sc-tls-lean` bundle is
+  `sc-tls-lean-v0.9.0.bundle`, with the superseded `leanin-v0.30.0.bundle`,
+  `leanin-v0.29.0.bundle`, `leanin-v0.28.1.bundle`, `leanin-v0.27.0.bundle`, and
+  `sc-tls-lean-v0.8.0.bundle` absent): build and check it
   with
   `nix develop "path:$PWD" -c bash -c 'cd packages/quic-driver && lake build && lake exe quic-driver-check'`
   (31 behavior contract groups, 279 cases, through `tests/driver-check.sh`, which generates
@@ -312,7 +315,7 @@ which of the two ran.
   build` and `quic-check` green).
 - `packages/quic-interop` is a separate Lake package that requires the root `quic` package and
   `packages/quic-driver` by path (`../..`, `../quic-driver`), inherits the driver's pinned
-  `sc-crypto-ffi` v0.2.0, LeanIn v0.30.0, and `sc-tls-lean` v0.8.0 manifest pins, and carries
+  `sc-crypto-ffi` v0.2.0, LeanIn v0.34.1, and `sc-tls-lean` v0.9.0 manifest pins, and carries
   no separate `PKG1`/`FFI1` scripts or offline dependency fixture bundles: build and check it
   with
   `nix develop "path:$PWD" -c bash -c 'bash packages/quic-interop/interop.sh'`
@@ -403,7 +406,7 @@ which of the two ran.
   AES-ECB/ChaCha20 header-protection blocks and OS random bytes; AES-256-GCM is on the package
   raw surface only, while the core's `CryptoPrimitives` interface maps AES-128-GCM and
   ChaCha20-Poly1305. The LeanIn carrier (Q6, `packages/leanin-quic`) is delivered over LeanIn
-  v0.30.0 (tag commit `6d07ef3f43296b257f7798846d05a051069c976c`): a client and server carrier
+  v0.34.1 (tag commit `8fd028ee28d00368e40c2fcfad1c31258f4ef099`): a client and server carrier
   on owner-pinned UDP endpoints with destination-CID demux,
   opaque connection and stream handles (`read`/`write`/`flush`/`close` plus
   `finish`/`reset`/`stopSending`), explicit clock timers, close, and typed errors, with
@@ -413,7 +416,7 @@ which of the two ran.
   `Mpsc.attachOwner` route, and an absolute deadline arm) with one retained receive and no
   per-command stop-token cancellation, while the server carrier loop keeps its stop-token
   receive. The
-  delivered TLS handshake adapter (`packages/quic-tls`, over pinned `sc-tls-lean` v0.8.0)
+  delivered TLS handshake adapter (`packages/quic-tls`, over pinned `sc-tls-lean` v0.9.0)
   exposes a concrete IO `QuicTls.Adapter`/`adapter` over `Tls.Handshake.Session` with pure
   `Config` and event/error mapping and `processNativeEvents` projection into `Quic.Tls`, no
   pure `Quic.Handshake` value, and independent OpenSSL peer exchanges with runtime-generated
@@ -515,7 +518,7 @@ which of the two ran.
 - `packages/` holds separate runtime packages: `packages/quic-crypto` is the delivered crypto FFI
   adapter exposing `QuicCrypto`; `packages/quic-tls` is the delivered TLS handshake adapter
   exposing `QuicTls`; `packages/leanin-quic/` is the delivered LeanIn carrier package
-  exposing `LeaninQuic` (LeanIn v0.30.0 pinned): a client and server carrier over
+  exposing `LeaninQuic` (LeanIn v0.34.1 pinned): a client and server carrier over
   `Udp.PinnedClient` on one owner lane, destination-CID demux, opaque connection and stream
   handles, explicit clock timers, close, and typed errors, with deterministic fake handshake
   and crypto seams and a loopback check under its `tests/`; the client carrier loop uses #283

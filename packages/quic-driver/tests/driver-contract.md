@@ -1476,50 +1476,74 @@ provisioning boundary, and the FFI-free root `Quic` package with the driver pres
   `lake-manifest.json`, `QuicDriver.lean`, `QuicDriver/Types.lean`, `QuicDriver/Bridge.lean`,
   `QuicDriver/Loop.lean`, `QuicDriver/Carrier.lean`, `check/QuicDriverCheck.lean`,
   `check/QuicDriverCheckSupport.lean`, `check/Main.lean`,
-  `check/QuicDriverCheck/Contracts.lean`, `check/QuicDriverCheck/Contracts/*.lean`,
-  `tests/driver-check.sh`, `tests/driver-contract.md`, `tests/contract-package.sh`,
-  `tests/contract-root-ffi-free.sh`, and the three fixture bundles); package
-  `lean-toolchain` is byte-identical to root `lean-toolchain` and equals
-  `leanprover/lean4:v4.35.0`; package `lakefile.lean` sets `fixedToolchain := true` and
-  `precompileImports := true`, has exact require lines `require quic from "../.."`,
+  `check/QuicDriverCheck/Contracts.lean`, at least one
+  `check/QuicDriverCheck/Contracts/*.lean` module, `tests/driver-check.sh`,
+  `tests/driver-contract.md`, `tests/contract-package.sh`,
+  `tests/contract-root-ffi-free.sh`, and the three fixture bundles
+  `sc-crypto-lean-v0.2.0.bundle`, `sc-tls-lean-v0.9.0.bundle`, and
+  `leanin-v0.34.1.bundle`); package `lean-toolchain` is byte-identical to root `lean-toolchain`
+  and equals `leanprover/lean4:v4.35.0`; package `lakefile.lean` sets `fixedToolchain := true`
+  and `precompileImports := true`, has exact require lines `require quic from "../.."`,
   `require «quic-crypto» from "../quic-crypto"`, `require «leanin-quic» from "../leanin-quic"`,
   and `require «quic-tls» from "../quic-tls"`, declares `lean_lib QuicDriver` and
   `lean_exe «quic-driver-check»`, sets `moreLinkArgs := #["-lssl", "-lcrypto", "-luv"]` in
-  the executable block, and does not name `openssl` in `moreLinkObjs`;
+  the executable block, and does not name `openssl` in `moreLinkObjs` (a temporary probe
+  confirms the `moreLinkObjs`/`openssl` pipeline flags a matching probe file);
   `lake-manifest.json` parses with four direct path entries (`quic` `../..`,
   `«quic-crypto»` `../quic-crypto`, `«leanin-quic»` `../leanin-quic`, `«quic-tls»`
   `../quic-tls`, each `inherited: false` and `copy: false`), one inherited path entry
   `«leanin-core»` (`dir: ".lake/packages/leanin/leanin-core"`, `inherited: true`,
   `copy: false`, `configFile: "lakefile.lean"`, with no cross-package cache path), and
-  exactly three transitive git entries `inherited: true` with exact URLs, subdirectories,
-  input revs, and revisions: `«sc-crypto-ffi»`
-  (`https://github.com/scidonia/sc-crypto-lean.git`, `packages/sc-crypto-ffi`, `v0.2.0`,
+  exactly three transitive git entries `inherited: true` with exact URLs, subdirectories
+  (`packages/sc-crypto-ffi` for `«sc-crypto-ffi»`, `None` for `tls` and `leanin`), input
+  revs, and revisions: `«sc-crypto-ffi»`
+  (`https://github.com/scidonia/sc-crypto-lean.git`, `v0.2.0`,
   `8541e02454cc9202f4bc681607d2ef726efc6662`), `tls`
-  (`https://github.com/scidonia/sc-tls-lean.git`, `v0.8.0`,
-  `766d720d0cc55416b634772b192f807265c2e6c2`), and `leanin`
-  (`https://github.com/scidonia/leanin.git`, `v0.30.0`,
-  `6d07ef3f43296b257f7798846d05a051069c976c`); the fixture bundles `sc-crypto-lean-v0.2.0.bundle`,
-  `sc-tls-lean-v0.8.0.bundle`, and `leanin-v0.30.0.bundle` exist and are non-empty, the
-  superseded `leanin-v0.29.0.bundle` and `leanin-v0.28.1.bundle` and older
-  `leanin-v0.27.0.bundle` are absent,
-  `git bundle verify` passes, the bundle tags peel to those exact pinned commits, and the
-  LeanIn bundle tree contains `leanin-core/lakefile.lean`; a
-  fresh temporary copy of the worktree excludes `.git` and `.lake` at every depth and is
-  byte-identical to the worktree files (excluding `.git`/`.lake`); three bare repositories
-  are created from the bundles; under `GIT_CONFIG_COUNT=3` with each git URL rewritten via
-  `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` to `file://<bare>`, plus
-  `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_ALLOW_PROTOCOL=file`, and
+  (`https://github.com/scidonia/sc-tls-lean.git`, `v0.9.0`,
+  `d6496a88f9a08288b9fb418a40144095175deb86`), and `leanin`
+  (`https://github.com/scidonia/leanin.git`, `v0.34.1`,
+  `8fd028ee28d00368e40c2fcfad1c31258f4ef099`); the fixture bundles
+  `sc-crypto-lean-v0.2.0.bundle`, `sc-tls-lean-v0.9.0.bundle`, and
+  `leanin-v0.34.1.bundle` exist and are non-empty, explicit `-e` controls confirm the
+  bundle-existence detector reports the present `leanin-v0.34.1.bundle` and
+  `sc-tls-lean-v0.9.0.bundle`, and the superseded `leanin-v0.29.0.bundle`,
+  `leanin-v0.28.1.bundle`, `leanin-v0.27.0.bundle`, `leanin-v0.30.0.bundle`, and
+  `sc-tls-lean-v0.8.0.bundle` are absent; three temporary bare repositories are created from
+  the bundles: the `sc-crypto-ffi`, `tls`, and `leanin` repositories pass `git bundle verify`,
+  list the expected refs, fetch the tag, point `HEAD` at `refs/heads/main`, and verify the
+  tag peel and `refs/heads/main` equal the pinned commits; the `leanin` bundle lists
+  `8fd028ee28d00368e40c2fcfad1c31258f4ef099 refs/tags/v0.34.1`, has lightweight tag object
+  type `commit`, and its tree contains `leanin-core` and `leanin-core/lakefile.lean`; the
+  `tls` bundle lists annotated tag object
+  `784ccd30a9c99d6d81b90dce89d148e4ee5d7503` at `refs/tags/v0.9.0` and
+  `d6496a88f9a08288b9fb418a40144095175deb86` at `refs/heads/main`, fetches both refs, checks
+  `refs/tags/v0.9.0` `cat-file -t` is `tag`, resolves to the tag object, peels to
+  `d6496a88f9a08288b9fb418a40144095175deb86`, and checks `refs/heads/main` equals that
+  commit; a fresh temporary copy of the worktree excludes `.git` and `.lake` at every depth,
+  is byte-identical to the worktree files (excluding `.git`/`.lake`), contains byte-identical
+  copies of the three fixture bundles and `tests/contract-package.sh`, contains none of the
+  five superseded bundles, and contains no `.git` or `.lake` path (temporary probe `.git` and
+  `.lake` directories confirm the find expression reports them); under `GIT_CONFIG_COUNT=3`
+  with each git URL rewritten via `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` to `file://<bare>`,
+  plus `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_ALLOW_PROTOCOL=file`, and
   `GIT_TERMINAL_PROMPT=0`, positive controls resolve `git ls-remote <url> refs/heads/main`
-  to each pinned revision and the negative control `git ls-remote
-  https://example.invalid/...` fails; fresh offline provisioning runs `lake build && lake
-  exe quic-driver-check` (never `lake update`, which would regenerate the cross-package
-  cache path) and exits 0 with output containing a line starting `ok   ` and a line
-  starting `all checks passed (`; the fresh copy's materialized dependency checkouts at
+  to each pinned revision (`8541e02454cc9202f4bc681607d2ef726efc6662`,
+  `d6496a88f9a08288b9fb418a40144095175deb86`,
+  `8fd028ee28d00368e40c2fcfad1c31258f4ef099`) and the negative control `git ls-remote
+  https://example.invalid/quic-driver.git refs/heads/main` fails; fresh offline provisioning
+  runs `lake build && lake exe quic-driver-check` (the build command is rejected if it
+  invokes `lake update`, which would regenerate the cross-package cache path) and exits 0
+  with output containing a line starting `ok   ` and a line starting `all checks passed (`;
+  the fresh copy's materialized dependency checkouts at
   `packages/quic-driver/.lake/packages/{sc-crypto-ffi,leanin,tls}` have HEADs equal to the
-  pinned revisions and the bundled `leanin-core` package is materialized at
-  `packages/quic-driver/.lake/packages/leanin/leanin-core`, while the three manifests retain
-  their exact bytes after the build; temporary directories and files are removed on exit.
-  The fixture bundles are offline source fixtures for the exact pinned dependencies.
+  pinned revisions (`sc-crypto-ffi:8541e02454cc9202f4bc681607d2ef726efc6662`,
+  `leanin:8fd028ee28d00368e40c2fcfad1c31258f4ef099`,
+  `tls:d6496a88f9a08288b9fb418a40144095175deb86`) and the bundled `leanin-core` package is
+  materialized at `packages/quic-driver/.lake/packages/leanin/leanin-core` with
+  `lakefile.lean` and `LeanInCore.lean`, while `packages/quic-driver/lake-manifest.json`,
+  `packages/leanin-quic/lake-manifest.json`, and `packages/quic-interop/lake-manifest.json`
+  retain their exact bytes after the build; temporary directories and files are removed on
+  exit. The fixture bundles are offline source fixtures for the exact pinned dependencies.
 - **Focused command**:
   ```bash
   bash packages/quic-driver/tests/contract-package.sh
