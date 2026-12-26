@@ -8,7 +8,10 @@ cd "$root"
 pkg="packages/quic-driver"
 manifest="$pkg/lake-manifest.json"
 fixtures="$pkg/tests/fixtures"
-fixture_bundle="$fixtures/leanin-v0.30.0.bundle"
+fixture_bundle="$fixtures/leanin-v0.34.1.bundle"
+tls_bundle="$fixtures/sc-tls-lean-v0.9.0.bundle"
+previous_bundle="$fixtures/leanin-v0.30.0.bundle"
+old_tls_bundle="$fixtures/sc-tls-lean-v0.8.0.bundle"
 removed_bundle="$fixtures/leanin-v0.29.0.bundle"
 superseded_bundle="$fixtures/leanin-v0.28.1.bundle"
 old_bundle="$fixtures/leanin-v0.27.0.bundle"
@@ -49,18 +52,24 @@ for path in \
   "$pkg/tests/contract-package.sh" \
   "$pkg/tests/contract-root-ffi-free.sh" \
   "$fixtures/sc-crypto-lean-v0.2.0.bundle" \
-  "$fixtures/sc-tls-lean-v0.8.0.bundle" \
+  "$tls_bundle" \
   "$fixture_bundle"; do
   [[ -f "$path" ]] || fail "$path is missing"
 done
 [[ -e "$fixture_bundle" ]] ||
   fail "control failed: bundle existence detector did not report $fixture_bundle"
+[[ -e "$tls_bundle" ]] ||
+  fail "control failed: bundle existence detector did not report $tls_bundle"
 [[ ! -e "$removed_bundle" ]] ||
   fail "superseded fixture bundle $removed_bundle is still present"
 [[ ! -e "$superseded_bundle" ]] ||
   fail "superseded fixture bundle $superseded_bundle is still present"
 [[ ! -e "$old_bundle" ]] ||
   fail "older superseded fixture bundle $old_bundle is still present"
+[[ ! -e "$previous_bundle" ]] ||
+  fail "superseded fixture bundle $previous_bundle is still present"
+[[ ! -e "$old_tls_bundle" ]] ||
+  fail "superseded fixture bundle $old_tls_bundle is still present"
 
 [[ -n "$(find "$pkg/check/QuicDriverCheck/Contracts" -maxdepth 1 -name '*.lean' -print -quit)" ]] ||
   fail "$pkg/check/QuicDriverCheck/Contracts has no Lean modules"
@@ -149,14 +158,14 @@ git_expected = {
     "tls": {
         "url": "https://github.com/scidonia/sc-tls-lean.git",
         "subDir": None,
-        "inputRev": "v0.8.0",
-        "rev": "766d720d0cc55416b634772b192f807265c2e6c2",
+        "inputRev": "v0.9.0",
+        "rev": "d6496a88f9a08288b9fb418a40144095175deb86",
     },
     "leanin": {
         "url": "https://github.com/scidonia/leanin.git",
         "subDir": None,
-        "inputRev": "v0.30.0",
-        "rev": "6d07ef3f43296b257f7798846d05a051069c976c",
+        "inputRev": "v0.34.1",
+        "rev": "8fd028ee28d00368e40c2fcfad1c31258f4ef099",
     },
 }
 
@@ -210,7 +219,7 @@ PY
 
 for bundle in \
   "$fixtures/sc-crypto-lean-v0.2.0.bundle" \
-  "$fixtures/sc-tls-lean-v0.8.0.bundle" \
+  "$tls_bundle" \
   "$fixture_bundle"; do
   [[ -s "$bundle" ]] || fail "fixture bundle $bundle is missing or empty"
 done
@@ -253,16 +262,68 @@ prepare_bare() {
     fail "temporary bare repository $bare refs/heads/main is $main_rev, expected $pinned"
 }
 
+prepare_bare_tls() {
+  local bare="$1"
+  local bundle="$2"
+  local tag="$3"
+  local tag_object="$4"
+  local pinned="$5"
+  git init --bare "$bare" >/dev/null 2>&1 ||
+    fail "could not create temporary bare repository $bare"
+  git -C "$bare" bundle verify "$bundle" >/dev/null 2>&1 ||
+    fail "git bundle verify failed for $bundle"
+  local heads
+  heads="$(git -C "$bare" bundle list-heads "$bundle")" ||
+    fail "git bundle list-heads failed for $bundle"
+  printf '%s\n' "$heads" | grep -Fxq "${tag_object} refs/tags/${tag}" ||
+    fail "bundle $bundle does not list ${tag_object} refs/tags/${tag}"
+  printf '%s\n' "$heads" | grep -Fxq "${pinned} refs/heads/main" ||
+    fail "bundle $bundle does not list ${pinned} refs/heads/main"
+  git -C "$bare" fetch "$bundle" "refs/tags/${tag}:refs/tags/${tag}" \
+    "refs/heads/main:refs/heads/main" >/dev/null 2>&1 ||
+    fail "could not fetch refs/tags/${tag} and refs/heads/main from $bundle into $bare"
+  git -C "$bare" symbolic-ref HEAD refs/heads/main ||
+    fail "could not point HEAD at refs/heads/main in $bare"
+  local tag_type
+  tag_type="$(git -C "$bare" cat-file -t "refs/tags/${tag}")" ||
+    fail "could not read object type of refs/tags/${tag} in $bare"
+  [[ "$tag_type" == "tag" ]] ||
+    fail "bundle $bundle tag ${tag} object type is $tag_type, expected tag"
+  local tag_object_rev
+  tag_object_rev="$(git -C "$bare" rev-parse "refs/tags/${tag}")" ||
+    fail "could not resolve refs/tags/${tag} in $bare"
+  [[ "$tag_object_rev" == "$tag_object" ]] ||
+    fail "bundle $bundle tag ${tag} resolves to $tag_object_rev, expected $tag_object"
+  local tag_commit
+  tag_commit="$(git -C "$bare" rev-parse "refs/tags/${tag}^{commit}")" ||
+    fail "could not peel refs/tags/${tag} in $bare"
+  [[ "$tag_commit" == "$pinned" ]] ||
+    fail "bundle $bundle tag ${tag} peels to $tag_commit, expected $pinned"
+  local main_rev
+  main_rev="$(git -C "$bare" rev-parse refs/heads/main)" ||
+    fail "could not read refs/heads/main in $bare"
+  [[ "$main_rev" == "$pinned" ]] ||
+    fail "temporary bare repository $bare refs/heads/main is $main_rev, expected $pinned"
+}
+
 prepare_bare "$bare_crypto" "$root/$fixtures/sc-crypto-lean-v0.2.0.bundle" "v0.2.0" \
   "8541e02454cc9202f4bc681607d2ef726efc6662"
-prepare_bare "$bare_tls" "$root/$fixtures/sc-tls-lean-v0.8.0.bundle" "v0.8.0" \
-  "766d720d0cc55416b634772b192f807265c2e6c2"
-prepare_bare "$bare_leanin" "$root/$fixture_bundle" "v0.30.0" \
-  "6d07ef3f43296b257f7798846d05a051069c976c"
-git -C "$bare_leanin" ls-tree -d --name-only "refs/tags/v0.30.0^{tree}" |
+prepare_bare_tls "$bare_tls" "$root/$tls_bundle" "v0.9.0" \
+  "784ccd30a9c99d6d81b90dce89d148e4ee5d7503" \
+  "d6496a88f9a08288b9fb418a40144095175deb86"
+prepare_bare "$bare_leanin" "$root/$fixture_bundle" "v0.34.1" \
+  "8fd028ee28d00368e40c2fcfad1c31258f4ef099"
+git -C "$bare_leanin" bundle list-heads "$root/$fixture_bundle" |
+  grep -Fxq "8fd028ee28d00368e40c2fcfad1c31258f4ef099 refs/tags/v0.34.1" ||
+  fail "bundle $fixture_bundle does not bind 8fd028ee28d00368e40c2fcfad1c31258f4ef099 to refs/tags/v0.34.1"
+leanin_tag_type="$(git -C "$bare_leanin" cat-file -t refs/tags/v0.34.1)" ||
+  fail "could not read object type of refs/tags/v0.34.1 in $bare_leanin"
+[[ "$leanin_tag_type" == "commit" ]] ||
+  fail "bundle $fixture_bundle tag v0.34.1 object type is $leanin_tag_type, expected commit"
+git -C "$bare_leanin" ls-tree -d --name-only "refs/tags/v0.34.1^{tree}" |
   grep -Fxq 'leanin-core' ||
   fail "bundle $fixture_bundle tree does not contain the leanin-core package directory"
-git -C "$bare_leanin" cat-file -e "refs/tags/v0.30.0:leanin-core/lakefile.lean" 2>/dev/null ||
+git -C "$bare_leanin" cat-file -e "refs/tags/v0.34.1:leanin-core/lakefile.lean" 2>/dev/null ||
   fail "bundle $fixture_bundle tree does not contain leanin-core/lakefile.lean"
 
 mkdir -p "$tree" || fail "could not create temporary worktree copy"
@@ -273,8 +334,8 @@ diff -qr --exclude=.git --exclude=.lake "$root" "$tree" >/dev/null 2>&1 ||
 cmp -s "$root/$fixtures/sc-crypto-lean-v0.2.0.bundle" \
   "$tree/$fixtures/sc-crypto-lean-v0.2.0.bundle" ||
   fail "temporary worktree copy does not contain an identical sc-crypto bundle"
-cmp -s "$root/$fixtures/sc-tls-lean-v0.8.0.bundle" \
-  "$tree/$fixtures/sc-tls-lean-v0.8.0.bundle" ||
+cmp -s "$root/$tls_bundle" \
+  "$tree/$tls_bundle" ||
   fail "temporary worktree copy does not contain an identical sc-tls bundle"
 cmp -s "$root/$fixture_bundle" \
   "$tree/$fixture_bundle" ||
@@ -285,6 +346,10 @@ cmp -s "$root/$fixture_bundle" \
   fail "temporary worktree copy still contains superseded bundle $superseded_bundle"
 [[ ! -e "$tree/$old_bundle" ]] ||
   fail "temporary worktree copy still contains older superseded bundle $old_bundle"
+[[ ! -e "$tree/$previous_bundle" ]] ||
+  fail "temporary worktree copy still contains superseded bundle $previous_bundle"
+[[ ! -e "$tree/$old_tls_bundle" ]] ||
+  fail "temporary worktree copy still contains superseded bundle $old_tls_bundle"
 cmp -s "$root/$pkg/tests/contract-package.sh" "$tree/$pkg/tests/contract-package.sh" ||
   fail "temporary worktree copy does not contain an identical contract-package.sh"
 probe_git="$workdir/find-probe-git"
@@ -319,8 +384,8 @@ control_urls=(
 )
 control_revs=(
   "8541e02454cc9202f4bc681607d2ef726efc6662"
-  "766d720d0cc55416b634772b192f807265c2e6c2"
-  "6d07ef3f43296b257f7798846d05a051069c976c"
+  "d6496a88f9a08288b9fb418a40144095175deb86"
+  "8fd028ee28d00368e40c2fcfad1c31258f4ef099"
 )
 for index in 0 1 2; do
   url="${control_urls[$index]}"
@@ -368,8 +433,8 @@ printf '%s\n' "$build_output" | grep -E '^all checks passed \(' >/dev/null ||
 
 for dep_spec in \
   "sc-crypto-ffi:8541e02454cc9202f4bc681607d2ef726efc6662" \
-  "leanin:6d07ef3f43296b257f7798846d05a051069c976c" \
-  "tls:766d720d0cc55416b634772b192f807265c2e6c2"; do
+  "leanin:8fd028ee28d00368e40c2fcfad1c31258f4ef099" \
+  "tls:d6496a88f9a08288b9fb418a40144095175deb86"; do
   dep_name="${dep_spec%%:*}"
   dep_pin="${dep_spec#*:}"
   dep_dir="$tree/packages/quic-driver/.lake/packages/$dep_name"
