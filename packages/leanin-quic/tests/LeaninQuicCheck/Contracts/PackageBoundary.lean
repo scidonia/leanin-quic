@@ -330,7 +330,7 @@ def packageBoundaryContractGroups : IO (List CheckGroup) := do
           line == s!"lean_lib {name}" || line.startsWith s!"lean_lib {name} "
       let rootHasNoLeaninRequirement := !hasLeaninRequirement rootLakefile
       let leaninRequirementControl :=
-        "lean_lib Quic\nrequire leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.30.0\"\n"
+        "lean_lib Quic\nrequire leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.34.1\"\n"
       let leaninRequirementDetectorPositive := hasLeaninRequirement leaninRequirementControl
       let coreRequirementControl :=
         "require «leanin-core» from git \"https://github.com/scidonia/leanin.git\" / \"leanin-core\"\n"
@@ -353,9 +353,9 @@ def packageBoundaryContractGroups : IO (List CheckGroup) := do
             (hasExactLine pkgLakefile "fixedToolchain := true"),
           checkBool "package lakefile requires quic from ../.."
             (hasExactLine pkgLakefile "require quic from \"../..\""),
-          checkBool "package lakefile requires leanin from git at v0.30.0"
+          checkBool "package lakefile requires leanin from git at v0.34.1"
             (hasExactLine pkgLakefile
-              "require leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.30.0\""),
+              "require leanin from git \"https://github.com/scidonia/leanin.git\" @ \"v0.34.1\""),
           checkBool "package lakefile does not explicitly require «leanin-core», and the core-require detector flags a require control while the current lakefile is negative"
             (!hasLeaninCoreRequirement pkgLakefile && coreRequirementDetectorPositive),
           checkBool "package lakefile declares lean_exe «leanin-quic-check»"
@@ -366,7 +366,7 @@ def packageBoundaryContractGroups : IO (List CheckGroup) := do
           checkEq "lake-manifest.json top-level name is «leanin-quic»"
             (some "«leanin-quic»") manifestTopName?,
           checkEq "leanin manifest rev equals pinned revision"
-            (some "6d07ef3f43296b257f7798846d05a051069c976c") leaninRev?,
+            (some "8fd028ee28d00368e40c2fcfad1c31258f4ef099") leaninRev?,
           checkEq "leanin manifest inputRev equals lakefile required tag"
             leaninTag? leaninInputRev?,
           checkEq "leanin manifest URL equals pinned repository"

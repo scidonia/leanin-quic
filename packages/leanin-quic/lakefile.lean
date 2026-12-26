@@ -12,7 +12,7 @@ package «leanin-quic» where
   fixedToolchain := true
   precompileImports := true
 
-require leanin from git "https://github.com/scidonia/leanin.git" @ "v0.30.0"
+require leanin from git "https://github.com/scidonia/leanin.git" @ "v0.34.1"
 require quic from "../.."
 
 /-- The carrier library. Its root module is `LeaninQuic`; the submodule glob covers every module
