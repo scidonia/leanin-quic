@@ -19,7 +19,7 @@ package «quic-tls» where
   fixedToolchain := true
 
 require quic from "../.."
-require «tls» from git "https://github.com/scidonia/sc-tls-lean.git" @ "v0.8.0"
+require «tls» from git "https://github.com/scidonia/sc-tls-lean.git" @ "v0.9.0"
 
 /-- The public TLS binding configuration mapping library, rooted at `QuicTls`. -/
 @[default_target]
